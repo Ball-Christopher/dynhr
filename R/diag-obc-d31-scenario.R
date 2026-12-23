@@ -373,6 +373,8 @@ d31_obc_scenario_comparison <- function(pf_constrained    = NULL,
     ss_res <- solve_steady_state(model, compiled, full, verbose = FALSE)
     if (!isTRUE(ss_res$converged))
       return(none("steady state did not converge", "ss_failed"))
+    ## parameters computed by steady_state_model, not their .mod placeholders
+    full <- params <- ss_res$params %||% full
     sys <- extract_system_matrices_fast(cache_system_structure(compiled),
                                         ss_res$ss, full)
     dr_slack <- .solve_from_system(sys, model, compiled, ss_res$ss, full, FALSE)
@@ -388,6 +390,11 @@ d31_obc_scenario_comparison <- function(pf_constrained    = NULL,
   ys_v <- if (is.null(ys)) rep(0, length(endo)) else as.numeric(ys)[seq_along(endo)]
   names(ys_v) <- endo
 
+  ## bounds written in terms of parameters, at `params`
+  obc_specs <- .obc_specs_at(obc_specs, params)
+  if (is.null(obc_specs))
+    return(none("a constraint bound has no finite value at `params`",
+                "bad_bound"))
   cvar  <- vapply(obc_specs, function(s) endo[s$var_idx], character(1))
   cbnd  <- vapply(obc_specs, function(s) as.numeric(s$bound), numeric(1))
   cop   <- vapply(obc_specs, function(s) s$op, character(1))

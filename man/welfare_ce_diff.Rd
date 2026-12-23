@@ -11,7 +11,8 @@ welfare_ce_diff(
   params = NULL,
   consumption_variable = NULL,
   planner_objective = NULL,
-  verbose = FALSE
+  verbose = FALSE,
+  discount = NULL
 )
 }
 \arguments{
@@ -37,6 +38,10 @@ the model. If \code{NULL}, attempts to auto-detect from common names
 extracted from the result objects.}
 
 \item{verbose}{Print additional information.}
+
+\item{discount}{Discount factor applied to both regimes.
+\code{NULL} (default) takes it from the results; it is an error when
+neither carries one or when they disagree.}
 }
 \value{
 A list with:
@@ -67,6 +72,15 @@ where \eqn{W_A} and \eqn{W_B} are unconditional welfare values under
 regimes A and B, \eqn{\beta} is the discount factor, \eqn{\partial u / \partial c}
 is the marginal utility of consumption at the steady state, and
 \eqn{c_{ss}} is steady-state consumption.
+
+When a planner objective is available, an OSR or discretionary
+result is evaluated on it, so both regimes are ranked by the same
+criterion.  A \code{ramsey_model()} result stores no unconditional welfare;
+it is computed from the decision rules, which requires a linear model and a
+quadratic objective (an error otherwise).  The steady-state value is never
+used in its place.  The model behind a Ramsey result must leave the
+instrument free (no policy equation).  Note that Ramsey policy maximises conditional welfare,
+so another rule can do better on the unconditional criterion.
 }
 \examples{
 \dontrun{

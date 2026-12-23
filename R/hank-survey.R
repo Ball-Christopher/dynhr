@@ -79,13 +79,17 @@
 #'   an intercept column, stratum indicator columns, or continuous
 #'   covariates).
 #' @param X Numeric length-p vector of known population control totals: the
-#'   calibration constraint solved for is \code{Sum_i w_i* z_i = X}.
+#'   calibration constraint solved for is \code{Sum_i w_i* z_i = X}. A named
+#'   \code{X} is matched to \code{colnames(Z)}; an unnamed one is taken in
+#'   column order.
 #' @param method Calibration distance: \code{"greg"} (chi-square / linear,
 #'   closed-form) or \code{"entropy"} (Kullback-Leibler / raking, Newton
 #'   iteration). Partial matching via \code{\link{match.arg}}.
-#' @param tol Convergence tolerance on \code{max(abs(Sum_i w_i* z_i - X))} for
-#'   \code{method = "entropy"}. Ignored (constraint is exact to machine
-#'   precision) for \code{method = "greg"}.
+#' @param tol Convergence tolerance for \code{method = "entropy"}: each
+#'   constraint's residual relative to
+#'   \code{Sum_i w_i |z_ij| + |X_j|}. Ignored for \code{method = "greg"}
+#'   (exact to machine precision). Targets that no positive weights can
+#'   reproduce are an error.
 #' @param maxit Maximum Newton iterations for \code{method = "entropy"}.
 #'   Ignored for \code{method = "greg"}.
 #'
@@ -150,9 +154,18 @@ hank_calibrate_weights <- function(d, Z, X,
 
   d <- as.numeric(d)
   Z <- as.matrix(Z)
-  X <- as.numeric(X)
   N <- length(d)
   p <- ncol(Z)
+  ## A named X is matched to the columns of Z, never read by position.
+  if (!is.null(names(X)) && any(nzchar(names(X)))) {
+    cn <- colnames(Z)
+    if (is.null(cn) || anyNA(cn) || !all(nzchar(cn)) || anyDuplicated(cn))
+      .dynhr_abort("hank_calibrate_weights(): `X` is named, so every column ",
+                   "of `Z` needs a distinct name (or pass `X` unnamed, in ",
+                   "column order).", class = "dynhr_error_names")
+    X <- .match_by_name(X, cn, "X", "hank_calibrate_weights()")
+  }
+  X <- as.numeric(X)
 
   if (nrow(Z) != N)
     stop(sprintf(
@@ -165,15 +178,20 @@ hank_calibrate_weights <- function(d, Z, X,
   if (any(!is.finite(d)) || any(d <= 0))
     stop("hank_calibrate_weights(): all entries of d must be finite and > 0.")
 
-  ## Weighted cross-product T = Sum_i d_i z_i z_i' (p x p), and the total gap
-  ## X - Sum_i d_i z_i.  Both methods need T (entropy: as the Newton Hessian
-  ## at lambda = 0 is not required, but the greg branch needs T^{-1} and the
-  ## rcond guard below applies to that same matrix shape/conditioning issue
-  ## that would also afflict a degenerate Newton Hessian in the entropy case;
-  ## checking it once up front fails loud for both methods on a rank-deficient
-  ## Z, mirroring the rcond guard in hank_model_irf(), R/hank-model.R).
+  if (any(!is.finite(Z)) || any(!is.finite(X)))
+    stop("hank_calibrate_weights(): Z and X must be finite.")
+
+  ## Weighted cross-product T = Sum_i d_i z_i z_i' (p x p). Its columns are
+  ## scaled to unit diagonal before it is tested or inverted, so the units of
+  ## the calibration variables do not matter.
   Tmat <- crossprod(Z, d * Z)
-  rc <- rcond(Tmat)
+  unit <- function(M) {
+    s <- sqrt(diag(M))
+    s[!(s > 0)] <- 1
+    list(s = s, M = M / tcrossprod(s))
+  }
+  Tu <- unit(Tmat)
+  rc <- rcond(Tu$M)
   if (!is.finite(rc) || rc < 1e-10)
     stop(sprintf(paste0(
       "hank_calibrate_weights(): the calibration cross-product matrix ",
@@ -181,52 +199,76 @@ hank_calibrate_weights <- function(d, Z, X,
       "Z is likely rank-deficient (e.g. a duplicated or collinear column). ",
       "Remove redundant calibration variables and retry."), rc))
 
-  gap <- X - as.numeric(crossprod(Z, d))
-
   if (method == "greg") {
-    lambda <- as.numeric(solve(Tmat, gap))          # length-p multiplier
+    gap <- X - as.numeric(crossprod(Z, d))
+    lambda <- as.numeric(solve(Tu$M, gap / Tu$s) / Tu$s)    # length-p multiplier
     g <- 1 + as.numeric(Z %*% lambda)
     w <- d * g
     converged <- TRUE
   } else {
-    ## Entropy / raking: Newton iteration on lambda solving
-    ##   Sum_i d_i exp(z_i' lambda) z_i = X
-    ## Start at lambda = 0 (w = d), gradient = Sum_i d_i z_i - X = -gap,
-    ## Hessian = Sum_i d_i z_i z_i' = Tmat at lambda = 0.
+    ## Entropy / raking: minimise the convex dual
+    ##   f(lambda) = Sum_i d_i exp(z_i' lambda) - X' lambda,
+    ## whose gradient is Sum_i w_i z_i - X, by Newton with backtracking.
     lambda <- rep(0, p)
+    ## When the constant is in the span of Z the total mass is fixed by X:
+    ## start from d rescaled to that total.
+    u <- as.numeric(qr.coef(qr(Z), rep(1, N)))
+    u[is.na(u)] <- 0
+    if (max(abs(Z %*% u - 1)) < 1e-8) {
+      total <- sum(u * X)
+      if (total <= 0)
+        stop("hank_calibrate_weights(): the totals are infeasible: they imply ",
+             "a non-positive population, and entropy weights are positive.")
+      lambda <- u * log(total / sum(d))
+    }
+    infeasible <- function(why)
+      stop("hank_calibrate_weights(): no positive weights were found that ",
+           "reproduce X (", why, "); the totals are likely infeasible for ",
+           "this sample. Use method = \"greg\" or check X.", call. = FALSE)
+    state <- function(l) {
+      w <- d * exp(as.numeric(Z %*% l))
+      resid <- as.numeric(crossprod(Z, w)) - X
+      size <- as.numeric(crossprod(abs(Z), w)) + abs(X)
+      list(w = w, resid = resid, value = sum(w) - sum(X * l),
+           rel = max(abs(resid) / pmax(size, .Machine$double.xmin)))
+    }
+    cur <- state(lambda)
     converged <- FALSE
     for (it in seq_len(maxit)) {
-      eta <- as.numeric(Z %*% lambda)
-      w <- d * exp(eta)
-      resid <- as.numeric(crossprod(Z, w)) - X       # Sum_i w_i z_i - X
-      if (max(abs(resid)) < tol) {
+      if (cur$rel < tol) {
         converged <- TRUE
         break
       }
-      H <- crossprod(Z, w * Z)                        # Sum_i w_i z_i z_i'
-      rc_h <- rcond(H)
-      if (!is.finite(rc_h) || rc_h < 1e-10)
-        stop(sprintf(paste0(
-          "hank_calibrate_weights(): the entropy Newton Hessian became ",
-          "numerically singular (rcond = %.2e) at iteration %d; Z is ",
-          "likely rank-deficient (e.g. a duplicated or collinear column)."),
-          rc_h, it))
-      step <- solve(H, resid)
-      lambda <- lambda - step
+      H <- unit(crossprod(Z, cur$w * Z))
+      rc_h <- rcond(H$M)
+      if (!is.finite(rc_h) || rc_h < 1e-13)
+        infeasible("the weights concentrate on too few units")
+      step <- as.numeric(solve(H$M, cur$resid / H$s) / H$s)
+      slope <- sum(cur$resid * step)
+      t <- 1
+      repeat {
+        new <- state(lambda - t * step)
+        ## Close to the solution the dual value is flat to round-off, so a
+        ## smaller residual is accepted too.
+        if (is.finite(new$value) && is.finite(new$rel) &&
+            (new$value <= cur$value - 1e-4 * t * slope || new$rel < cur$rel))
+          break
+        t <- t / 2
+        if (t < 1e-12) infeasible("the line search cannot make progress")
+      }
+      lambda <- lambda - t * step
+      cur <- new
     }
-    ## Final weights at the (possibly non-converged) lambda.
-    eta <- as.numeric(Z %*% lambda)
-    w <- d * exp(eta)
-    if (!converged) {
-      resid <- as.numeric(crossprod(Z, w)) - X
+    converged <- converged || cur$rel < tol
+    w <- cur$w
+    if (!converged)
       .dynhr_warn(sprintf(paste0(
         "hank_calibrate_weights(): entropy/raking Newton iteration did not ",
-        "converge within maxit = %d steps (max|residual| = %.3e, tol = ",
-        "%.3e). Returning the best-effort weights from the final ",
+        "converge within maxit = %d steps (largest relative residual = %.3e, ",
+        "tol = %.3e). Returning the best-effort weights from the final ",
         "iteration; treat 'converged = FALSE' as a signal to raise maxit ",
         "or inspect Z/X for near-infeasibility."),
-        maxit, max(abs(resid)), tol))
-    }
+        maxit, cur$rel, tol))
   }
 
   ## Plug-in variance-style handle: dispersion of Z around its

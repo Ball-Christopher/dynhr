@@ -131,6 +131,8 @@
 #' @return The field value (\code{NULL} when absent)
 #' @noRd
 .dm_get <- function(x, name) {
+  ## Positional access (`x[[1L]]`, which str() uses) reads the stored element.
+  if (!is.character(name)) return(.subset2(x, name))
   spec <- .subset2(x, "spec")
   switch(name,
     model       = spec$model$mod,
@@ -695,8 +697,8 @@ update.dynhr_model <- function(object, model = NULL, data = NULL,
                  "at the ", if (identical(at, "mode")) "posterior mode"
                  else "posterior mean", ".",
                  class = "dynhr_error_dm_solve_failed")
-  p <- ss$params %||% p
-  dr <- solve_perturbation(dm$model, dm$compiled, ss$ss, p,
+  p <- .params_at_ss(dm$model, p, ss$params)
+  dr <- solve_perturbation(dm$model, dm$compiled, ss, p,
                            order = as.integer(order), ...)
   ss$values <- ss$values %||% ss$ss
   list(steady = ss, solution = dr, params = p)
@@ -714,9 +716,10 @@ update.dynhr_model <- function(object, model = NULL, data = NULL,
   if (!identical(at, "params")) return(.dm_solve_at(dm, at, ord, verb))
   ss <- solve_steady(dm$compiled, dm$params, endo_names = dm$model$var_names,
                      exo_names = dm$model$varexo_names, verbose = FALSE)
-  list(solution = solve_perturbation(dm$model, dm$compiled, ss$values,
-                                     dm$params, order = ord),
-       params = dm$params)
+  p <- .params_at_ss(dm$model, dm$params, ss$params)
+  list(solution = solve_perturbation(dm$model, dm$compiled, ss, p,
+                                     order = ord),
+       params = p)
 }
 
 
@@ -770,10 +773,11 @@ dm_solve <- function(dm, order = 1L, at = c("params", "mode", "posterior_mean"),
                          endo_names = dm$model$var_names,
                          exo_names  = dm$model$varexo_names,
                          verbose    = FALSE)
+    p <- .params_at_ss(dm$model, dm$params, ss$params)
     pt <- list(steady = ss,
-               solution = solve_perturbation(dm$model, dm$compiled, ss$values,
-                                             dm$params, order = order, ...),
-               params = dm$params)
+               solution = solve_perturbation(dm$model, dm$compiled, ss, p,
+                                             order = order, ...),
+               params = p)
   } else {
     pt <- .dm_solve_at(dm, at, order, "dm_solve", ...)
   }

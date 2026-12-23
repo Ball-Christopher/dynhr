@@ -252,18 +252,32 @@ ramsey_regime_independent <- function(model,
     stop("At least two regimes required for Markov-switching Ramsey.")
   }
 
-  regime_names <- names(regime_defs) %||% paste0("regime", seq_len(n_regimes))
+  regime_names <- names(regime_defs) %||%
+    vapply(seq_len(n_regimes),
+           function(k) regime_defs[[k]]$name %||% paste0("regime", k),
+           character(1))
+  if (anyDuplicated(regime_names))
+    .dynhr_abort("ramsey_regime_independent: regime names are duplicated (",
+                 paste(regime_names, collapse = ", "), ").",
+                 class = "dynhr_error_names")
 
   # Validate transition matrix
   if (nrow(transition_matrix) != n_regimes || ncol(transition_matrix) != n_regimes) {
     stop(sprintf("transition_matrix must be %d x %d.", n_regimes, n_regimes))
   }
-  if (is.null(rownames(transition_matrix))) {
-    rownames(transition_matrix) <- regime_names
-  }
-  if (is.null(colnames(transition_matrix))) {
-    colnames(transition_matrix) <- regime_names
-  }
+  ## Named rows / columns are matched to the regimes; unnamed are in order.
+  ## names on one side only are the order of both sides
+  row_labels <- rownames(transition_matrix) %||% colnames(transition_matrix)
+  col_labels <- colnames(transition_matrix) %||% rownames(transition_matrix)
+  order_of <- function(labels, arg)
+    as.integer(.match_by_name(
+      stats::setNames(seq_len(n_regimes), labels), regime_names, arg,
+      "ramsey_regime_independent"))
+  transition_matrix <- transition_matrix[
+    order_of(row_labels, "rownames(transition_matrix)"),
+    order_of(col_labels, "colnames(transition_matrix)"),
+    drop = FALSE]
+  dimnames(transition_matrix) <- list(regime_names, regime_names)
 
   # Check rows sum to 1
   row_sums <- rowSums(transition_matrix)

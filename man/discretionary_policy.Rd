@@ -16,7 +16,8 @@ discretionary_policy(
   max_iter = 1000L,
   tol = 1e-12,
   ramsey_result = NULL,
-  verbose = FALSE
+  verbose = FALSE,
+  policy_equation = NULL
 )
 }
 \arguments{
@@ -32,7 +33,12 @@ instrument variable(s) (e.g., \code{"i"}, or \code{c("i", "tau")} for a
 planner with two instruments -- Dynare's
 \code{discretionary_policy(instruments = (i, tau))}). Each instrument is
 either free (the model has one equation fewer per instrument) or pinned by
-its own policy equation, which is dropped before solving. \code{NULL}
+its own policy equation, which is dropped before solving. The equation
+dropped is, in this order: the one(s) named in \code{policy_equation};
+else the one tagged \code{[policy_equation = 'x']} for instrument
+\code{x}; else the one whose left-hand side is \code{x} alone
+(\code{x = ...}). If none or more than one qualifies the call errors and
+lists the candidates. \code{NULL}
 (default) takes the \code{instruments} option of the \code{.mod}'s
 \code{discretionary_policy} command.}
 
@@ -69,6 +75,11 @@ is raised otherwise).}
 welfare comparison against Ramsey-optimal commitment.}
 
 \item{verbose}{Print progress messages.}
+
+\item{policy_equation}{For a square model: the policy equations to drop,
+one per instrument, as equation names (the \code{[name = '...']} tag) or
+positions in the \code{model} block. \code{NULL} (default) identifies them
+as described under \code{policy_instrument}.}
 }
 \value{
 An object of class \code{dynhr_discretionary_result} with:

@@ -199,7 +199,11 @@
                       prior_lower, prior_upper),
     numeric(1))
   dxg  <- diff(grid)[1]
-  logZ_quad <- .logsumexp(loglik_grid + logprior_grid) + log(dxg)
+  ## One convention for every number: the prior renormalised to its bounds,
+  ## which is what SMC draws from. log_prior() does not renormalise, so the
+  ## log prior mass comes off the quadrature, THAMES and Laplace values.
+  log_mass  <- .prior_log_mass(prior_spec(m), "sigma_eps")$log_mass
+  logZ_quad <- .logsumexp(loglik_grid + logprior_grid) + log(dxg) - log_mass
 
   ## ---- real pipeline: mode + (numerical, since the model is diffuse-init
   ## and posterior_hessian's analytic exact-Hessian path explicitly excludes
@@ -221,6 +225,7 @@
 
   list(
     truth          = logZ_quad,
+    log_mass       = log_mass,
     T_obs          = T_obs,
     prior_sd       = prior_sd,
     m              = m,
@@ -462,7 +467,7 @@
                         n_draws = sp$n_mcmc_draws, n_warmup = sp$n_mcmc_warmup,
                         verbose = FALSE)
       res <- thames_mdd_from_chains(ch)
-      list(estimate = res$log_mdd, se = res$se)
+      list(estimate = res$log_mdd - sp$log_mass, se = res$se)
     },
 
     "local_level::smc" = {
@@ -473,7 +478,7 @@
     },
 
     "local_level::laplace" = {
-      val <- laplace_log_marglik(sp$mf)
+      val <- laplace_log_marglik(sp$mf) - sp$log_mass
       list(estimate = val, se = NA_real_)
     },
 
@@ -527,7 +532,8 @@
 #'     (default 800-point grid) of prior x exact diffuse-KF likelihood, built
 #'     from the SAME \code{\link{kalman_filter}}/prior-density primitives the
 #'     pipeline uses, independent of \code{run_mode_finding()}'s internal
-#'     wiring. This is the rung that exercises the real estimation
+#'     wiring. Truth and every estimate use the prior renormalised to its bounds
+#'     [\code{prior_lower}, \code{prior_upper}]. This is the rung that exercises the real estimation
 #'     machinery rather than hand-rolled closures. Supports a \code{T_obs} VECTOR
 #'     (sample-size ladder, for showing the Laplace residual shrink with T)
 #'     and/or a \code{prior_sd} vector (prior-scale sensitivity ladder); the two

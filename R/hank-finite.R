@@ -129,6 +129,7 @@ hank_finite_mod <- function(ks, rho_z, sigma_z, path = NULL, order = 1L,
     stop("hank_finite_mod(): `ks` must be a hank_ks object.")
   instrument <- match.arg(instrument)
   captax <- instrument == "captax"
+  if (!captax) .hank_refuse_tax(ks, "hank_finite_mod")
   if (!captax && !is.null(tau_rule))
     stop("hank_finite_mod(): `tau_rule` requires instrument = \"captax\".")
 

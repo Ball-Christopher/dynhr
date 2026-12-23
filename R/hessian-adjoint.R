@@ -382,7 +382,7 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
     self <- sys.function()
     args <- mget(names(formals(self)))
     args$t2_method <- .ph_auto_t2_method(
-      compiled, param_names[!(param_names %in% model$varexo_names)])
+      compiled, param_names[param_names %in% model$param_names])
     H <- withCallingHandlers(
       do.call(self, args),
       dynhr_warning_hessian_t2_failed = function(w) tryInvokeRestart("muffleWarning"))
@@ -564,19 +564,18 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
   }
 
   ## ------------------------------------------------------------------
-  ## Classify param_names into structural (move the decision rule) vs
-  ## stderr/sigma-like (move ONLY Sigma_e). The naming convention an
-  ## estimated shock std is given is the BARE shock name itself (Dynare
-  ## `stderr <shock>`; see .apply_theta_to_params / make_log_posterior /
-  ## .get_shock_stderr Priority 0) -- matched here by `nm %in% exo`. A
-  ## structural parameter that ALSO only moves Sigma_e (e.g. ireland_2004's
-  ## `sig_a`, declared in `parameters` and referenced only via
-  ## `stderr sig_a;`) is NOT caught by this name test, but it IS present in
-  ## `model$param_values` / `names(params)`, so solution_derivatives()
-  ## handles it without error (its structural blocks come back exactly
-  ## zero via the ordinary FD path) -- unchanged, existing behaviour.
+  ## Classify param_names into structural (model parameters: they can move the
+  ## decision rule) vs shock-covariance entries (they move ONLY Sigma_e): a
+  ## shock stderr under the bare shock name (Dynare `stderr <shock>`; see
+  ## .apply_theta_to_params / .get_shock_stderr Priority 0), a correlation
+  ## under its "corr a,b" key, and any other name the model does not declare
+  ## as a parameter. Only structural names may reach solution_derivatives() /
+  ## .solution_adjoint_hessian(): a non-parameter name there made the whole
+  ## second-order solution term zero, for every parameter. A declared
+  ## parameter that only moves Sigma_e (ireland_2004's `sig_a`, referenced
+  ## only via `stderr sig_a;`) stays structural; its solution blocks are zero.
   ## ------------------------------------------------------------------
-  is_sig       <- param_names %in% exo
+  is_sig       <- !(param_names %in% model$param_names)
   sig_names    <- param_names[is_sig]
   struct_names <- param_names[!is_sig]
 
@@ -621,6 +620,19 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
                            param_names = struct_names, obs_vars = obs_vars),
     error = function(e) .dynhr_reraise_bug(e, NULL)
   ) else NULL
+  ## Parameters whose solution derivatives are missing: their rows below hold
+  ## no curvature from the solution. Say so rather than return them as flat.
+  sd_failed <- if (is.null(sd2) && !(t2_method %in% d2x_free_methods))
+    struct_names
+  else
+    struct_names[!vapply(struct_names, function(nm)
+      isTRUE(sd1$derivs[[nm]]$ok), logical(1))]
+  if (length(sd_failed) > 0L)
+    .dynhr_warn("posterior_hessian(", t2_method, "): the derivatives of the ",
+                "solution could not be formed; the Hessian omits the ",
+                "solution's curvature for ",
+                paste(sd_failed, collapse = ", "), ".", call. = FALSE,
+                class = "dynhr_warning_hessian_t2_failed")
 
   ## ------------------------------------------------------------------
   ## dSigma_e and d2Sigma_e by FD of .get_shock_cov.
@@ -638,14 +650,16 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
   h_vec <- h_Sigma_e * pmax(abs(base_val), 1e-4)
   names(h_vec) <- param_names
 
-  ## Single-step Sigma_e at theta +/- h_i (for dSigma_e and d2Sigma_e).
+  ## Single-step Sigma_e at theta +/- h_i (for dSigma_e and d2Sigma_e). A
+  ## steady_state_model-computed parameter in the shocks block moves too.
+  se_at <- function(p) .get_shock_cov(model, exo, .ssm_consistent_params(model, p))
   Se_p <- Se_m <- vector("list", np); names(Se_p) <- names(Se_m) <- param_names
   for (i in seq_len(np)) {
     nm <- param_names[i]; h <- h_vec[i]
     pp <- params; pm <- params
     pp[nm] <- base_val[[nm]] + h; pm[nm] <- base_val[[nm]] - h
-    Se_p[[nm]] <- .get_shock_cov(model, exo, pp)
-    Se_m[[nm]] <- .get_shock_cov(model, exo, pm)
+    Se_p[[nm]] <- se_at(pp)
+    Se_m[[nm]] <- se_at(pm)
   }
   Se0 <- ss0$Sigma_e
 
@@ -672,10 +686,10 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
         pm <- params; pm[nm_i] <- base_val[[nm_i]] + hi; pm[nm_j] <- base_val[[nm_j]] - hj
         mp <- params; mp[nm_i] <- base_val[[nm_i]] - hi; mp[nm_j] <- base_val[[nm_j]] + hj
         mm <- params; mm[nm_i] <- base_val[[nm_i]] - hi; mm[nm_j] <- base_val[[nm_j]] - hj
-        Se_pp <- .get_shock_cov(model, exo, pp)
-        Se_pm <- .get_shock_cov(model, exo, pm)
-        Se_mp <- .get_shock_cov(model, exo, mp)
-        Se_mm <- .get_shock_cov(model, exo, mm)
+        Se_pp <- se_at(pp)
+        Se_pm <- se_at(pm)
+        Se_mp <- se_at(mp)
+        Se_mm <- se_at(mm)
         d2Se[[key]] <- (Se_pp - Se_pm - Se_mp + Se_mm) / (4 * hi * hj)
       }
     }
@@ -809,6 +823,8 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
   ## needs compile_model(param_deriv = "second"); "fd" is the stencil
   ## fallback; NA when sd2 itself failed and the FD-of-loglik fallback ran).
   ## "hvp_solution" is the d2X-free FD-of-solution-adjoint path (no sd2 at all).
+  if (length(sd_failed) > 0L)
+    attr(H, "t2_failed") <- union(attr(H, "t2_failed"), sd_failed)
   attr(H, "second_primitives") <-
     if (t2_method == "hvp_solution") "hvp_solution"
     else if (t2_method == "adjoint_solution") "adjoint_solution"
@@ -887,6 +903,9 @@ posterior_hessian <- function(model, compiled, dr, params, param_names,
       solve_steady_state(model, compiled, params_pt, verbose = FALSE),
       error = function(e) .dynhr_reraise_bug(e, NULL))
     if (is.null(ss_pt) || !isTRUE(ss_pt$converged)) return(NULL)
+    ## the parameters the steady_state_model computes at this point, not at
+    ## the base one (the linearisation reads them)
+    params_pt <- ss_pt$params %||% params_pt
     dr_pt <- tryCatch(
       solve_perturbation(model, compiled, ss_pt$ss, params_pt, order = 1L,
                          verbose = FALSE),

@@ -42,7 +42,11 @@
 #'
 #' @return An object of class \code{dynhr_ramsey_dr} containing:
 #'   \item{augmented_dr}{Full decision rules for the augmented system.}
-#'   \item{ramsey_dr}{Decision rules restricted to original variables.}
+#'   \item{ramsey_dr}{Decision rules of the original variables, followed by
+#'     the rows of the states that are not among them (lagged multipliers
+#'     \code{MULT_*}, auxiliary variables), so that it can be used with
+#'     \code{compute_irfs()} and the simulation functions.  These start at
+#'     their steady state there.}
 #'   \item{ramsey_steady}{Augmented steady state.}
 #'   \item{bk_condition}{Blanchard–Kahn condition check result.}
 #'   \item{n_forward_aug}{Number of forward-looking variables in augmented system.}
@@ -221,8 +225,13 @@ ramsey_solve <- function(aug_model,
 #' @noRd
 .extract_ramsey_dr <- function(dr, orig_names, mult_names) {
   # Find row indices of original variables in the decision rules
-  # ghx is n_endo x n_state; rows correspond to dr$endo_names order
-  orig_idx <- which(dr$endo_names %in% orig_names)
+  # ghx is n_endo x n_state; rows correspond to dr$endo_names order.
+  # The states that are not original variables (lagged multipliers, auxiliary
+  # variables) keep their rows, after the original ones: without them the law
+  # of motion cannot be iterated.
+  extra <- setdiff(dr$endo_names[dr$state_idx], orig_names)
+  orig_idx <- c(which(dr$endo_names %in% orig_names),
+                match(extra, dr$endo_names))
 
   ramsey <- list()
 
@@ -260,13 +269,19 @@ ramsey_solve <- function(aug_model,
   ramsey$ghs3  <- if (!is.null(dr$ghs3))  dr$ghs3[orig_idx]  else NULL
 
   # Variable names
-  ramsey$endo_names   <- orig_names
+  ramsey$endo_names   <- dr$endo_names[orig_idx]
   ramsey$exo_names    <- dr$exo_names
-  ramsey$state_names  <- dr$state_names
-  ramsey$n_endo       <- length(orig_names)
+  ramsey$state_names  <- dr$endo_names[dr$state_idx]
+  ramsey$state_vars   <- ramsey$state_names
+  ramsey$state_idx    <- match(ramsey$state_names, ramsey$endo_names)
+  ramsey$ys           <- dr$ys[orig_idx]
+  ramsey$n_endo       <- length(orig_idx)
   ramsey$n_exo        <- dr$n_exo
   ramsey$n_state      <- dr$n_state
   ramsey$order        <- dr$order
+  ramsey$Sigma_e      <- dr$Sigma_e
+  ramsey$bk_satisfied <- dr$bk_satisfied
+  class(ramsey)       <- class(dr)
 
   ramsey
 }

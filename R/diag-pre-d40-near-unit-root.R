@@ -162,8 +162,10 @@ diag_near_unit_root <- function(model,
   ## Re-solve at a parameter vector.  Returns NULL on failure or on a BK
   ## violation (the decision rule is then not a stable solution).  The
   ## steady state uses the model's own initval (no zero y0 override).
+  ## `theta` is laid over `params`, so the rest of the caller's point is kept.
   .solve_at <- function(th) {
-    params_full <- model$param_values
+    params_full <- if (is.null(params)) model$param_values
+                   else .diag_full_params(model, unlist(params))
     for (nm in names(th)) params_full[[nm]] <- th[[nm]]
     ss <- tryCatch(solve_steady(compiled, params_full, verbose = FALSE),
                    error = function(e) .dynhr_reraise_bug(e, NULL))

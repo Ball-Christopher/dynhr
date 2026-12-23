@@ -205,6 +205,10 @@ hank_sam_reiter_statespace <- function(x, input_derivs, rho_zm,
       any(!nzchar(names(input_derivs))))
     stop("hank_sam_reiter_statespace(): `input_derivs` must be a fully named ",
          "numeric vector, e.g. c(f = eta_m * f_ss).", call. = FALSE)
+  if (anyDuplicated(names(input_derivs)))
+    stop("hank_sam_reiter_statespace(): `input_derivs` has duplicated name(s): ",
+         paste(unique(names(input_derivs)[duplicated(names(input_derivs))]),
+               collapse = ", "), ".", call. = FALSE)
   lin <- if (inherits(x, "hank_sam_reiter_lin")) x
          else hank_sam_reiter_linearize(x, inputs = names(input_derivs),
                                         delta_fd = delta_fd)

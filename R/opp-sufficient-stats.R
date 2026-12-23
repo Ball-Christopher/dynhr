@@ -63,6 +63,9 @@
 #'   vector, it is treated as the value at horizon 0.
 #' @param loss_weights     Numeric vector of weights on target variables, or
 #'   a square weight matrix. Defaults to equal weights (identity matrix).
+#'   Forecast columns, weights, targets and every instrument's IRF columns are
+#'   matched to the IRF's column names when named (unknown or missing names are
+#'   an error); unnamed input is read in order.
 #' @param target_values    Numeric vector of target (steady-state) values for
 #'   each variable. If NULL, assumed to be zero (deviation from steady state).
 #' @param instrument_penalty Numeric: coefficient \eqn{\lambda} penalising
@@ -128,11 +131,17 @@ opp_optimal_intervention <- function(instrument_irf,
     return(.opp_multi_instrument(instrument_irf, baseline_forecast,
                                  loss_weights, target_values,
                                  instrument_penalty, discount,
-                                 horizons, verbose))
+                                 horizons, names, verbose))
   }
 
-  irf <- as.matrix(instrument_irf)
-  fcst <- as.matrix(baseline_forecast)
+  ## The IRF's columns define the target variables (the forecast's when the IRF
+  ## has none); everything else is matched to them by name.
+  series <- .opp_series(instrument_irf, baseline_forecast, names,
+                        "opp_optimal_intervention")
+  irf <- .orient_time_matrix(instrument_irf, series, "instrument_irf",
+                             "opp_optimal_intervention")
+  fcst <- .orient_time_matrix(baseline_forecast, series, "baseline_forecast",
+                              "opp_optimal_intervention")
 
   n_horiz <- nrow(irf)
   n_vars <- ncol(irf)
@@ -140,10 +149,6 @@ opp_optimal_intervention <- function(instrument_irf,
   if (nrow(fcst) != n_horiz) {
     stop(sprintf("Baseline forecast has %d rows but IRF has %d horizons.",
                  nrow(fcst), n_horiz))
-  }
-  if (ncol(fcst) != n_vars) {
-    stop(sprintf("Baseline forecast has %d columns but IRF has %d variables.",
-                 ncol(fcst), n_vars))
   }
 
   if (!is.null(horizons)) {
@@ -153,43 +158,19 @@ opp_optimal_intervention <- function(instrument_irf,
     n_horiz <- h
   }
 
-  # ---- 2. Variable names ----
-  if (is.null(names)) {
-    names <- colnames(irf)
-    if (is.null(names)) names <- colnames(fcst)
-    if (is.null(names)) names <- paste0("z", seq_len(n_vars))
-  }
+  # ---- 2. Variable names (`names` relabels the series) ----
+  names <- names %||% series
   colnames(irf) <- names
   colnames(fcst) <- names
 
   # ---- 3. Loss weights ----
-  if (is.null(loss_weights)) {
-    W <- diag(n_vars)
-  } else if (is.matrix(loss_weights)) {
-    if (nrow(loss_weights) != n_vars || ncol(loss_weights) != n_vars) {
-      stop("loss_weights matrix must be ", n_vars, "x", n_vars, ".")
-    }
-    W <- as.matrix(loss_weights)
-  } else {
-    w <- as.numeric(loss_weights)
-    if (length(w) == 1) {
-      W <- diag(w, n_vars)
-    } else if (length(w) == n_vars) {
-      W <- diag(w, n_vars)
-    } else {
-      stop("loss_weights length (", length(w), ") must match n_vars (", n_vars, ").")
-    }
-    dimnames(W) <- list(names, names)
-  }
+  W <- .opp_weights(loss_weights, names, "opp_optimal_intervention")
 
   # ---- 4. Target values ----
-  if (is.null(target_values)) {
-    target_dev <- fcst  # Forecast already in deviation form
-  } else {
-    tv <- as.numeric(target_values)
-    if (length(tv) == 1) tv <- rep(tv, n_vars)
-    target_dev <- sweep(fcst, 2, tv, "-")
-  }
+  target_values <- .opp_targets(target_values, names,
+                                "opp_optimal_intervention")
+  target_dev <- if (is.null(target_values)) fcst  # already in deviation form
+                else sweep(fcst, 2, target_values, "-")
 
   # ---- 5. Compute sufficient statistics ----
   # The optimal intervention Δi is a scalar (single instrument deviation from
@@ -321,6 +302,7 @@ opp_optimal_intervention <- function(instrument_irf,
                                    instrument_penalty,
                                    discount,
                                    horizons,
+                                   names,
                                    verbose) {
   inst_names <- names(instrument_irfs)
   if (is.null(inst_names)) {
@@ -328,25 +310,26 @@ opp_optimal_intervention <- function(instrument_irf,
   }
   n_inst <- length(instrument_irfs)
 
-  fcst <- as.matrix(baseline_forecast)
+  if (anyDuplicated(inst_names) || any(!nzchar(inst_names)))
+    .dynhr_abort("opp_optimal_intervention: the instruments in ",
+                 "`instrument_irf` must have distinct, non-empty names (",
+                 paste(inst_names, collapse = ", "), ").",
+                 class = "dynhr_error_names")
+  names(instrument_irfs) <- inst_names
+
+  caller <- "opp_optimal_intervention"
+  series <- .opp_series(baseline_forecast, instrument_irfs[[1L]], names, caller)
+  fcst <- .orient_time_matrix(baseline_forecast, series, "baseline_forecast",
+                              caller)
+  names <- names %||% series
+  colnames(fcst) <- names
   n_horiz <- nrow(fcst)
   n_vars <- ncol(fcst)
 
-  if (is.null(loss_weights)) {
-    W <- diag(n_vars)
-  } else if (is.matrix(loss_weights)) {
-    W <- as.matrix(loss_weights)
-  } else {
-    W <- diag(as.numeric(loss_weights), n_vars)
-  }
-
-  if (is.null(target_values)) {
-    target_dev <- fcst
-  } else {
-    tv <- as.numeric(target_values)
-    if (length(tv) == 1) tv <- rep(tv, n_vars)
-    target_dev <- sweep(fcst, 2, tv, "-")
-  }
+  W <- .opp_weights(loss_weights, names, caller)
+  target_values <- .opp_targets(target_values, names, caller)
+  target_dev <- if (is.null(target_values)) fcst
+                else sweep(fcst, 2, target_values, "-")
 
   if (!is.null(horizons)) {
     h <- min(as.integer(horizons), n_horiz)
@@ -366,11 +349,8 @@ opp_optimal_intervention <- function(instrument_irf,
   irf_mats <- list()
   for (k in seq_len(n_inst)) {
     nm <- inst_names[k]
-    irf_k <- instrument_irfs[[nm]]
-    if (is.null(irf_k)) {
-      stop(sprintf("Instrument '%s' not found in instrument_irfs list.", nm))
-    }
-    irf_k <- as.matrix(irf_k)
+    irf_k <- .orient_time_matrix(instrument_irfs[[nm]], series,
+                                 paste0("instrument_irf$", nm), caller)
     if (nrow(irf_k) < n_horiz) {
       stop(sprintf("IRF for '%s' has only %d rows, need %d.", nm, nrow(irf_k), n_horiz))
     }
@@ -491,12 +471,50 @@ opp_optimal_intervention <- function(instrument_irf,
     .dynhr_cat(sprintf("Loss reduction:  %.2f%%\n", loss_reduction * 100))
     for (k in seq_len(n_inst)) {
       .dynhr_cat(sprintf("Optimal intervention [%s]:\n", inst_names[k]))
-      print(round(delta_i_list[[inst_names[k]]], 6))
+      print(round(delta_all[k], 6))
     }
     .dynhr_cat("---\n")
   }
 
   result
+}
+
+
+## Target-variable names of the OPP formulas: the columns of `x`, else of `y`,
+## else `names`, else z1, z2, ...  `names` may only relabel: a permutation of
+## the column names is ambiguous and refused.
+.opp_series <- function(x, y, names, caller) {
+  x <- as.matrix(x)
+  series <- colnames(x) %||% colnames(as.matrix(y)) %||% names %||%
+    paste0("z", seq_len(ncol(x)))
+  if (!is.null(names) &&
+      (length(names) != length(series) ||
+       (setequal(names, series) && !identical(names, series))))
+    .dynhr_abort(caller, ": `names` must label the columns (",
+                 paste(series, collapse = ", "), ") in their order.",
+                 class = "dynhr_error_names")
+  series
+}
+
+## Loss weights as a matrix in the order of `series`.
+.opp_weights <- function(w, series, caller) {
+  n <- length(series)
+  if (is.matrix(w))
+    return(.match_cov_by_name(w, series, "loss_weights", caller))
+  if (is.null(w)) w <- 1
+  w <- if (length(w) == 1L && is.null(names(w))) rep(w, n)
+       else .match_by_name(w, series, "loss_weights", caller)
+  W <- diag(as.numeric(w), n)
+  dimnames(W) <- list(series, series)
+  W
+}
+
+## Targets as a vector in the order of `series`, or NULL.
+.opp_targets <- function(v, series, caller) {
+  if (is.null(v)) return(NULL)
+  if (length(v) == 1L && is.null(names(v))) v <- rep(v, length(series))
+  v <- .match_by_name(v, series, "target_values", caller)
+  stats::setNames(as.numeric(v), series)
 }
 
 
@@ -712,8 +730,9 @@ opp_estimate_instrument_irf <- function(dr,
 #' @param target_values   Numeric vector of target (steady-state) values for
 #'   each target variable. If NULL, assumed zero.
 #' @param n_periods       Number of IRF / projection periods (default 40).
-#' @param discount        Discount factor. Defaults to \code{params["beta"]}
-#'   or 0.99.
+#' @param discount        Discount factor. Defaults to the \code{.mod}'s
+#'   \code{planner_discount}, else the parameter \code{beta} / \code{betta};
+#'   an error when there is none.
 #' @param params          Named numeric parameter vector. Defaults to
 #'   \code{model$param_values}. The instrument IRF's shock covariance comes
 #'   from \code{params} only when supplied, else from \code{dr$Sigma_e},
@@ -813,13 +832,9 @@ opp_sufficient_stats <- function(model,
   }
 
   # ---- 3. Extract discount factor ----
-  if (is.null(discount)) {
-    discount <- if ("beta" %in% names(params) && is.finite(params[["beta"]])) {
-      as.numeric(params[["beta"]])
-    } else {
-      0.99
-    }
-  }
+  ## planner_discount, else beta / betta; an error when the model has none
+  discount <- .ramsey_discount(discount, model, params,
+                               "opp_sufficient_stats")$value
 
   # ---- 4. Extract instrument IRF ----
   if (verbose) .dynhr_cat(sprintf("[2/4] Extracting instrument IRF (shock=%s, periods=%d)...\n",
@@ -849,25 +864,9 @@ opp_sufficient_stats <- function(model,
     baseline_forecast <- matrix(0, nrow = n_periods, ncol = length(target_vars))
     colnames(baseline_forecast) <- target_vars
   } else {
-    baseline_forecast <- as.matrix(baseline_forecast)
-    if (ncol(baseline_forecast) != length(target_vars)) {
-      # Try matching by column names
-      if (!is.null(colnames(baseline_forecast))) {
-        matched <- intersect(target_vars, colnames(baseline_forecast))
-        if (length(matched) == length(target_vars)) {
-          baseline_forecast <- baseline_forecast[, target_vars, drop = FALSE]
-        } else {
-          stop(sprintf(
-            "Baseline forecast columns (%s) do not match target_vars (%s).",
-            paste(colnames(baseline_forecast), collapse = ", "),
-            paste(target_vars, collapse = ", ")))
-        }
-      } else {
-        stop(sprintf(
-          "Baseline forecast has %d columns but target_vars has length %d.",
-          ncol(baseline_forecast), length(target_vars)))
-      }
-    }
+    baseline_forecast <- .orient_time_matrix(
+      baseline_forecast, target_vars, "baseline_forecast",
+      "opp_sufficient_stats")
     if (nrow(baseline_forecast) < n_periods) {
       # Pad with zeros
       padding <- matrix(0, nrow = n_periods - nrow(baseline_forecast),

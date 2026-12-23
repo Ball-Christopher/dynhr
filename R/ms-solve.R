@@ -131,9 +131,15 @@ solve_ms_perturbation <- function(model, compiled,
   ## partial-override convention): validate each exactly as
   ## solve_perturbation() does.  A missing parameter was read as 0 by the
   ## compiled Jacobian (review 2026-11-11 F4).
-  for (s in seq_len(h))
-    .check_declared_params(model, params_by_regime[[s]],
-                           sprintf("solve_ms_perturbation: params_by_regime[[%d]]", s))
+  for (s in seq_len(h)) {
+    who <- sprintf("solve_ms_perturbation: params_by_regime[[%d]]", s)
+    .ms_check_regime_param_names(model, params_by_regime[[s]], who)
+    ## parameters that steady_state_model computes: the regime's computed
+    ## value, not the calibrated placeholder (dynamic model AND shock stderr)
+    params_by_regime[[s]] <- .params_at_ss(model, params_by_regime[[s]],
+                                           solved = params_by_regime[[s]])
+    .check_declared_params(model, params_by_regime[[s]], who)
+  }
 
   ## ---- cache system structure (shared across all regimes and iterations) ---
   sys_cache <- cache_system_structure(compiled)
@@ -377,7 +383,10 @@ solve_ms_perturbation <- function(model, compiled,
       n_state      = n_state,
       n_exo        = n_exo,
       bk_satisfied = bk_s,
-      c_const      = k_list[[s]]
+      c_const      = k_list[[s]],
+      ## the regime's own shock covariance (stderr that depends on a switching
+      ## parameter, or listed per regime under the shock's name)
+      Sigma_e      = .get_shock_cov(model, exo, params_by_regime[[s]])
     )
     class(dr_s) <- "DecisionRules"
     dr_list[[s]] <- dr_s
@@ -392,8 +401,61 @@ solve_ms_perturbation <- function(model, compiled,
   for (s in seq_len(h))
     dr_list[[s]]$mss_satisfied <- mss_ok
 
-  .build_ms_dr(dr_list, P, ss_by_regime, converged = TRUE,
-                n_iter = iter_result$n_iter, mss_ok = mss_ok)
+  out <- .build_ms_dr(dr_list, P, ss_by_regime, converged = TRUE,
+                      n_iter = iter_result$n_iter, mss_ok = mss_ok)
+  out$params_by_regime <- params_by_regime
+  out
+}
+
+## A name in a regime's parameter vector that the model does not know is a
+## misspelling: the parameter it was meant for would keep its old value, so the
+## regime would not switch.  The class propagates through the posterior's
+## numerical fallbacks (.dynhr_is_programming_error()).
+## @noRd
+.ms_check_regime_param_names <- function(model, params, who) {
+  if (!is.numeric(params) || is.null(names(params))) return(invisible(TRUE))
+  known <- c(model$param_names, model$equation_param_names,
+             names(model$param_values), model$var_names, model$varexo_names,
+             vapply(model$steady_state_model, `[[`, character(1), "name"))
+  nm <- names(params)
+  ## injected keys of apply_theta_to_params(): "corr a,b", "skew a"
+  unknown <- nm[!(nm %in% known) & !grepl("^(corr|skew) ", nm)]
+  if (length(unknown))
+    .dynhr_abort(who, ": ", paste0("'", unknown, "'", collapse = ", "),
+                 " is not a parameter of the model.",
+                 class = c("dynhr_error_theta_names",
+                           "dynhr_error_params_invalid"))
+  invisible(TRUE)
+}
+
+
+## Shock covariance of each regime at `params`.
+##
+## An entry of params_by_regime that DIFFERS across regimes is a switching
+## quantity and takes the regime's value; every other entry is read from
+## `params` (so `params` still wins for what does not switch). A switching
+## shock standard deviation -- a parameter the shocks block's stderr depends
+## on, or one listed per regime under the shock's name -- then enters that
+## regime's covariance. Used by the structural filter, smoother, IRFs and
+## posterior (review 2026-12-22 S2: they used one common Sigma_e).
+## @noRd
+.ms_regime_shock_cov <- function(ms_dr, model, exo, params) {
+  pbr <- ms_dr$params_by_regime
+  base <- params %||% model$param_values
+  cov_at <- function(q)
+    .get_shock_cov(model, exo, .params_at_ss(model, q, solved = q))
+  if (is.null(pbr))
+    return(replicate(length(ms_dr$dr), cov_at(base), simplify = FALSE))
+  nms <- unique(unlist(lapply(pbr, names)))
+  switching <- nms[vapply(nms, function(nm)
+    length(unique(lapply(pbr, function(p) if (nm %in% names(p)) p[[nm]]))) > 1L,
+    logical(1))]
+  lapply(pbr, function(p) {
+    own <- intersect(switching, names(p))
+    q <- base
+    q[own] <- p[own]
+    cov_at(q)
+  })
 }
 
 
@@ -586,15 +648,15 @@ solve_ms_perturbation <- function(model, compiled,
 ## companion spectral radius.
 ##
 ## IMPORTANT: the CORRECT Maih (2015) MSS criterion is:
-##   Build the (h * n_state^2) x (h * n_state^2) block matrix M where
-##   block M[s, s'] = P[s,s'] * kron(Gs, Gs)   (n_state^2 x n_state^2)
+##   With x_t = G_{s_t} x_{t-1}, the second moments V_t(s) = E[x_t x_t' 1{s_t = s}]
+##   obey V_t(s) = sum_r P[r,s] G_s V_{t-1}(r) G_s'.  So build the
+##   (h * n_state^2) x (h * n_state^2) block matrix M with
+##   block M[s, r] = P[r,s] * kron(Gs, Gs)   (n_state^2 x n_state^2)
 ##   MSS holds iff spectral_radius(M) < 1.
 ##
-## Note on the "simple" formula sum P[s,s'] (G_{s'} kron G_{s'}):
-##   That formula sums over the FROM regime s' for a fixed TO regime — it gives
-##   the row-sum of the Kronecker block matrix. The spectral radius of the full
-##   block matrix need NOT equal the max row-norm (only for non-negative matrices
-##   via Perron-Frobenius). The full eigen is required for correctness.
+##   The index order of P matters: P[s,r] kron(Gs, Gs) (the code before
+##   0.9.4.89) is the radius of the TIME-REVERSED chain -- the same for two
+##   regimes, wrong for three or more when the chain is not reversible.
 ##
 ## Per-regime BK (max_s sr(G_s) < 1) is sufficient but not necessary for MSS.
 ## A model where per-regime BK fails can still be MS-stable if the weighted
@@ -617,7 +679,7 @@ solve_ms_perturbation <- function(model, compiled,
 
   ## True Kronecker companion check (Maih 2015, Prop. 1)
   ## Block matrix M of size (h * n_state^2) x (h * n_state^2)
-  ## M[(s-1)*n2 + (1:n2), (sp-1)*n2 + (1:n2)] = P[s,sp] * kron(Gs, Gs)
+  ## M[(s-1)*n2 + (1:n2), (sp-1)*n2 + (1:n2)] = P[sp,s] * kron(Gs, Gs)
   n2 <- n_state^2L
   dim_M <- h * n2
   M_kron <- matrix(0, dim_M, dim_M)
@@ -627,7 +689,7 @@ solve_ms_perturbation <- function(model, compiled,
     row_idx <- (s - 1L) * n2 + seq_len(n2)
     for (sp in seq_len(h)) {
       col_idx <- (sp - 1L) * n2 + seq_len(n2)
-      M_kron[row_idx, col_idx] <- P[s, sp] * KG
+      M_kron[row_idx, col_idx] <- P[sp, s] * KG
     }
   }
   sr_kron <- tryCatch(

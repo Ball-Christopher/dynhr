@@ -912,15 +912,15 @@
         }
         values <- .macro_iter_values(.macro_ev(spec$iter, env, label))
         for (v in values) {
-          # Child env so the loop index does not clobber an outer define and
-          # is scoped to this iteration; nested loops/defines stack here.
-          iter_env <- new.env(parent = env)
-          .macro_bind_loop(spec$vars, v, iter_env, label)
+          # As in Dynare, a loop has no scope of its own: the loop variables
+          # and every @#define of the body belong to the enclosing scope, so
+          # running totals carry over from one iteration to the next.
+          .macro_bind_loop(spec$vars, v, env, label)
           if (!is.null(spec$cond) &&
-              !.mv_bool(.macro_ev(spec$cond, iter_env, label),
+              !.mv_bool(.macro_ev(spec$cond, env, label),
                         "a `when` filter"))
             next
-          out <- c(out, .macro_expand_lines(body_lines, iter_env))
+          out <- c(out, .macro_expand_lines(body_lines, env))
         }
         i <- j + 1L
         next

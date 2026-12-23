@@ -54,8 +54,9 @@ each target variable. If NULL, assumed zero.}
 
 \item{n_periods}{Number of IRF / projection periods (default 40).}
 
-\item{discount}{Discount factor. Defaults to \code{params["beta"]}
-or 0.99.}
+\item{discount}{Discount factor. Defaults to the \code{.mod}'s
+\code{planner_discount}, else the parameter \code{beta} / \code{betta};
+an error when there is none.}
 
 \item{params}{Named numeric parameter vector. Defaults to
 \code{model$param_values}. The instrument IRF's shock covariance comes

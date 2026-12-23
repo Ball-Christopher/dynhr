@@ -25,7 +25,8 @@
 #' @return \code{x}, invisibly.
 #' @export
 plot.dynhr_chains <- function(x, n_cols = 3L, warmup = NULL, ...) {
-  ch <- x$chain
+  ## a weighted SMC cloud is plotted as its equally weighted resample
+  ch <- .posterior_draws(x)
   n_par <- ncol(ch)
   n_draws <- nrow(ch)
   pnames <- colnames(ch)

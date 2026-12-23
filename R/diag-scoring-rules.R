@@ -491,6 +491,44 @@ score_forecast <- function(predictive_draws = NULL,
                      c("crps", "energy", "variogram", "logs", "pit", "coverage"),
                      several.ok = TRUE)
 
+  ## ---- Match named inputs to the series ---------------------------------
+  ## The series are named by the draws' columns, else `obs_vars`, else
+  ## predictive_moments$mean. Named inputs are matched to them, never taken by
+  ## position.
+  cn <- if (!is.null(dim(predictive_draws))) colnames(predictive_draws)
+  if (!is.null(cn) && !is.null(obs_vars) && !identical(cn, obs_vars) &&
+      setequal(cn, obs_vars))
+    .dynhr_abort("score_forecast: `obs_vars` is the columns of ",
+                 "`predictive_draws` in another order.",
+                 class = "dynhr_error_names")
+  if (!is.null(dim(observed))) {
+    observed <- as.matrix(observed)
+    if (nrow(observed) == 1L)
+      observed <- stats::setNames(as.numeric(observed), colnames(observed))
+  }
+  series <- cn %||% obs_vars %||% names(predictive_moments$mean)
+  if (!is.null(series)) {
+    by_name <- function(x, arg) {
+      if (is.null(names(x)) || length(x) != length(series)) return(x)
+      .match_by_name(x, series, arg, "score_forecast")
+    }
+    by_name2 <- function(M, arg) {
+      if (is.null(dimnames(M)) || nrow(M) != length(series)) return(M)
+      .match_cov_by_name(M, series, arg, "score_forecast")
+    }
+    observed <- by_name(observed, "observed")
+    kde_bw   <- by_name(kde_bw, "kde_bw")
+    if (!is.null(vs_weights)) vs_weights <- by_name2(vs_weights, "vs_weights")
+    if (is.list(predictive_moments)) {
+      predictive_moments$mean <- by_name(predictive_moments$mean,
+                                         "predictive_moments$mean")
+      V <- predictive_moments$cov
+      predictive_moments$cov <- if (is.null(dim(V)))
+        by_name(V, "predictive_moments$cov")
+      else by_name2(as.matrix(V), "predictive_moments$cov")
+    }
+  }
+
   ## ---- Gaussian predictive moments (optional) ---------------------------
   pm <- NULL
   if (!is.null(predictive_moments)) {
@@ -536,8 +574,7 @@ score_forecast <- function(predictive_draws = NULL,
   if (!is.null(obs_vars) && length(obs_vars) != n_obs)
     stop("obs_names must have length n_obs")
   if (is.null(obs_vars))
-    obs_vars <- if (have_draws && !is.null(colnames(X))) colnames(X)
-                else paste0("obs_", seq_len(n_obs))
+    obs_vars <- series %||% paste0("obs_", seq_len(n_obs))
 
   out <- list(rules  = rules,
               n_draws = S,

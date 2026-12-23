@@ -142,7 +142,8 @@ d27_obc_identification <- function(model,
   n_par <- length(param_names)
 
   fixed_specs <- obc_specs
-  specs0 <- fixed_specs %||% .d27_parse_specs(model, params)
+  specs0 <- if (is.null(fixed_specs)) .d27_parse_specs(model, params)
+            else .obc_specs_at(fixed_specs, params) %||% fixed_specs
   k <- length(specs0)
   if (k == 0L) {
     return(.make_result(
@@ -421,14 +422,20 @@ d27_obc_identification <- function(model,
 .d27_solve_point <- function(model, compiled, sc, p_full, fixed_specs) {
   ss <- solve_steady(compiled, params = p_full, verbose = FALSE)
   if (is.null(ss) || !isTRUE(ss$converged)) return(NULL)
+  ## parameters computed by steady_state_model, not their .mod placeholders
+  p_full <- ss$params %||% p_full
   dr <- solve_perturbation(model, compiled, ss$values, p_full, order = 1L,
                            verbose = FALSE)
   if (is.null(dr) || !isTRUE(dr$bk_satisfied)) return(NULL)
+  ## a parameter-valued bound follows the parameter at every point
+  specs <- if (is.null(fixed_specs)) .d27_parse_specs(model, p_full)
+           else .obc_specs_at(fixed_specs, p_full)
+  if (is.null(specs)) return(NULL)
   ys <- if (inherits(dr$ys, "dynhr_steady")) dr$ys$values else dr$ys
   list(
     dr      = dr,
     sys     = extract_system_matrices_fast(sc, ss$values, p_full),
-    specs   = fixed_specs %||% .d27_parse_specs(model, p_full),
+    specs   = specs,
     # Sigma_e from the model's shock block at THIS point (shock-std parameters
     # move it); never an identity default.
     Sigma_e = .get_shock_cov(model, dr$exo_names, p_full),

@@ -751,6 +751,108 @@
 }
 
 
+# ============================================================================
+# Skewed shocks
+# ============================================================================
+
+#' Skewness shapes of the shocks, or NULL when every shock is Gaussian
+#'
+#' Resolved at \code{params} (calibrated, parameter-driven or estimated); a
+#' zero-variance shock cannot be skewed.
+#' @noRd
+.cumulant_shock_skew <- function(model, exo, params, Sigma_e) {
+  alpha <- .get_shock_skewness(model, exo, params)
+  if (!length(.csn_skew_idx(Sigma_e, alpha))) return(NULL)
+  alpha
+}
+
+#' Refuse the moments that the Gaussian formulas get wrong under skewed shocks
+#'
+#' Order-1 solution: means, variances, autocovariances and (with the shocks'
+#' own third cumulant) third cumulants are exact; the fourth cumulant is not
+#' implemented. Order 2: only the means are, because the covariance of e and
+#' e (x) e is the shocks' third cumulant and enters the variance already.
+#' @noRd
+.check_skew_moments <- function(dr_order, orders, lags = integer(0), what) {
+  bad <- if (dr_order >= 2L) intersect(orders, 2:4) else intersect(orders, 4L)
+  bad_lags <- dr_order >= 2L && length(lags) > 0L
+  if (!length(bad) && !bad_lags) return(invisible(NULL))
+  .dynhr_abort(
+    what, ": the model has skewed shocks, and moments of order ",
+    paste(c(sort(bad), if (bad_lags) "2 (autocovariances)"), collapse = ", "),
+    " are only implemented for Gaussian shocks at perturbation order ",
+    dr_order, ". With skewed shocks use the skewed-shock Kalman filter ",
+    "(likelihood = \"pskf\", also in run_estimation()), ",
+    "method_of_moments(method = \"smm\"), or a linear solution with ",
+    "cumulant orders 1:3 (order = 1 in method_of_moments() and ",
+    "make_log_posterior(); in run_estimation(), likelihood_spec(\"cumulant\", ",
+    "extra = list(order = 1, cumulant_orders = 1:3)); gradients are finite ",
+    "differences).",
+    class = "dynhr_error_skew_moments")
+}
+
+#' Third cumulant of the zero-mean CSN shocks with true covariance Sigma_e
+#'
+#' The shocks are \eqn{x = A U + v} with \eqn{U \sim N(0, V)} truncated to the
+#' positive orthant, \eqn{A = S \Gamma' V^{-1}} and \eqn{v} Gaussian and
+#' independent of \eqn{U}, so \eqn{\kappa_3(x) = A^{\otimes 3} \kappa_3(U)}.
+#' The third moments of U follow the truncated-normal recursion (Kan and
+#' Robotti 2017) with lower bounds zero:
+#' \deqn{E[U_i U_j U_k] = V_{ij} E U_k + V_{ik} E U_j +
+#'   \sum_{l \ne j,k} V_{il} g_l E[U_j U_k | U_l = 0].}
+#'
+#' @return n_exo x n_exo^2 matrix, column (j - 1) n_exo + k.
+#' @noRd
+.csn_third_cumulant <- function(Sigma_e, alpha) {
+  S   <- .csn_scale_from_cov(Sigma_e, alpha)
+  sk  <- .csn_skew_idx(S, alpha)
+  ls  <- .csn_latent_system(S, as.numeric(alpha), sk)
+  V   <- ls$V
+  q   <- length(sk)
+  A   <- S %*% t(ls$Gam) %*% solve(V)
+  second <- function(W) {
+    om <- .csn_orthant_moments(W, second = TRUE)
+    list(g = om$g, E2 = W + W %*% om$F2 %*% W)
+  }
+  m  <- second(V)
+  E1 <- as.numeric(V %*% m$g)
+  cond <- lapply(seq_len(q), function(l) {
+    if (q == 1L) return(NULL)
+    W <- V[-l, -l, drop = FALSE] - tcrossprod(V[-l, l]) / V[l, l]
+    second(0.5 * (W + t(W)))$E2
+  })
+  K <- matrix(0, q, q * q)
+  for (i in seq_len(q)) for (j in seq_len(q)) for (k in seq_len(q)) {
+    e3 <- V[i, j] * E1[k] + V[i, k] * E1[j]
+    for (l in setdiff(seq_len(q), c(j, k)))
+      e3 <- e3 + V[i, l] * m$g[l] *
+        cond[[l]][j - (j > l), k - (k > l)]
+    K[i, (j - 1L) * q + k] <- e3 -
+      E1[i] * m$E2[j, k] - E1[j] * m$E2[i, k] - E1[k] * m$E2[i, j] +
+      2 * E1[i] * E1[j] * E1[k]
+  }
+  A %*% K %*% t(kronecker(A, A))
+}
+
+#' Third cumulant of the endogenous variables of a LINEAR solution
+#'
+#' y_t = ghx x_{t-1} + ghu e_t with e_t independent of x_{t-1}, so the two
+#' third cumulants add; that of the state solves the tensor Lyapunov equation
+#' \eqn{K_x = h_x^{\otimes 3} K_x + h_u^{\otimes 3} K_e}.
+#' @noRd
+.linear_third_cumulant <- function(ghx, ghu, state_idx, K_e) {
+  push <- function(M, K) M %*% K %*% t(kronecker(M, M))
+  out <- push(ghu, K_e)
+  if (length(state_idx)) {
+    hx <- ghx[state_idx, , drop = FALSE]
+    hu <- ghu[state_idx, , drop = FALSE]
+    ## .solve_third_cross_cumulant() solves for half its right-hand side
+    out <- out + push(ghx, .solve_third_cross_cumulant(hx, 2 * push(hu, K_e)))
+  }
+  out
+}
+
+
 #' Compute the unconditional third cumulant of observables
 #'
 #' Full analytic third cumulant of the pruned order-2 state-space under
@@ -1103,6 +1205,16 @@ compute_third_cumulant <- function(dr, model, params = NULL) {
     # true one as the shock scale grows.
     c3_obs <- c3_obs + .third_cumulant_second_chaos(
       ghx, ghu, ghxx, ghxu, ghuu, state_idx, Sigma_x, Sigma_e)
+  }
+
+  # ---- Skewed shocks ----
+  alpha <- .cumulant_shock_skew(model, exo, params, Sigma_e)
+  if (!is.null(alpha)) {
+    .check_skew_moments(.dr_perturbation_order(dr), 3L,
+                        what = "compute_third_cumulant")
+    ## linear solution: the only source of third cumulants is the shocks' own
+    c3_obs <- .linear_third_cumulant(ghx, ghu, state_idx,
+                                     .csn_third_cumulant(Sigma_e, alpha))
   }
 
   # ---- Marginal skewness ----
@@ -1530,6 +1642,11 @@ compute_fourth_cumulant <- function(dr, model, params = NULL,
   method <- match.arg(method)
   ## mixed blocks contracted as (e %x% x): see MIXED-BLOCK LAYOUT CONVENTION
   dr <- .with_mixed_layout(dr, "u_slow")
+  if (!is.null(.cumulant_shock_skew(model, dr$exo_names, params,
+                                    .resolve_sigma_e(dr, model, params))))
+    ## no fourth cumulant of the skewed shocks at any order
+    .check_skew_moments(max(1L, .dr_perturbation_order(dr)), 4L,
+                        what = "compute_fourth_cumulant")
   if (identical(method, "closed_form"))
     return(.fourth_cumulant_closed_form(dr, model, params))
 
@@ -1951,7 +2068,13 @@ sample_cumulants <- function(Y, max_order = 4L) {
   c4_model <- NULL
 
   dr_order <- .dr_perturbation_order(dr)
-  if (any(orders >= 3L) && dr_order < 2L) {
+  skewed <- !is.null(.cumulant_shock_skew(
+    model, dr$exo_names, params, .resolve_sigma_e(dr, model, params)))
+  if (skewed)
+    .check_skew_moments(dr_order, orders, what = "cumulant likelihood")
+  ## skewed shocks give a linear solution a third cumulant of its own
+  c3_on <- dr_order >= 2L || (skewed && 3L %in% orders)
+  if (any(orders >= 3L) && !c3_on) {
     .dynhr_warn(paste0(
         "Cumulant orders 3-4 were requested but the decision rule is ",
         "first-order (no ghxx/ghss): only orders 1-2 contribute to the ",
@@ -1960,7 +2083,7 @@ sample_cumulants <- function(Y, max_order = 4L) {
         "terms."),
     once = TRUE, key = "cumulant_orders34_needs_order2")
   }
-  if (any(orders >= 3L) && dr_order >= 2L) {
+  if (any(orders >= 3L) && c3_on) {
     c3_result <- compute_third_cumulant(dr, model, params)
     obs_idx <- match(obs_vars, dr$endo_names)
     ## Project onto the observables in BOTH the row and the (j,k) column index,
@@ -2126,7 +2249,7 @@ make_log_posterior_cumulant <- function(model, data, prior_spec, obs_vars,
   ## Validated here, at argument time (review 2026-11-11 F8: a vector died
   ## per draw with "the condition has length > 1").  The cumulant likelihood
   ## implements H = me_variance * I only -- the rule make_log_posterior(
-  ## likelihood = "cumulant") and validate_spec() already enforce (W53-3f) --
+  ## likelihood = "cumulant") and validate_spec() already enforce --
   ## so a genuine per-observable vector is refused with a classed error.
   me_variance <- .kf_me_variance(me_variance, obs_vars,
                                  "make_log_posterior_cumulant",
@@ -2157,13 +2280,22 @@ make_log_posterior_cumulant <- function(model, data, prior_spec, obs_vars,
          solve_order, "); cumulants above the fourth are not implemented.")
   solver_h <- solver_args$h %||% 1e-4
 
+  ## Skewed shocks, declared or estimated: refuse the unsupported moments at
+  ## construction rather than at the first draw with a non-zero skewness.
+  exo <- model$varexo_names
+  if (any(.get_shock_skewness(model, exo, model$param_values) != 0) ||
+      any(vapply(prior_spec$name, function(nm) !is.null(.skew_shock(nm)),
+                 logical(1))))
+    .check_skew_moments(solve_order, cumulant_orders,
+                        what = "make_log_posterior_cumulant")
+
   ## Adapter over the shared closure builder (R/posterior-closure.R). Specific
   ## to this branch: the steady state is solved COLD on every draw (no
   ## ss_warm), the stationarity guard always re-runs eigen() on the
   ## first-order state block, and the optional order-2 lift happens in the
   ## solve hook so the cumulant terms and the system prior both see the LIFTED
   ## decision rule.
-  .make_posterior_closure(
+  lp <- .make_posterior_closure(
     model, data, prior_spec, obs_vars, compiled,
     solve_fn = function(model, compiled, sys_cache, ss, params, theta) {
       s1 <- .posterior_solve1(model, compiled, sys_cache, ss, params, "eigen")
@@ -2200,6 +2332,12 @@ make_log_posterior_cumulant <- function(model, data, prior_spec, obs_vars,
     needs_me_floor    = FALSE,
     system_prior      = system_priors,
     system_prior_mode = "lp")
+  ## what a gradient of this closure must be built with (.grad_args_of())
+  attr(lp, "grad_args") <- list(cumulant_orders = cumulant_orders,
+                                cumulant_weight = cumulant_weight,
+                                weight_matrix   = weight_matrix,
+                                order           = solver_args$order)
+  lp
 }
 
 
@@ -2406,6 +2544,14 @@ make_log_posterior_cumulant <- function(model, data, prior_spec, obs_vars,
   obs_idx <- match(obs_vars, dr$endo_names)
   if (any(is.na(obs_idx)))
     stop(".analytic_gmm_weight_matrix: obs_vars not all found in dr$endo_names")
+  if (any(orders >= 2L) &&
+      !is.null(.cumulant_shock_skew(model, dr$exo_names, params,
+                                    .resolve_sigma_e(dr, model, params))))
+    .dynhr_abort("estimate_gmm_weight_matrix(method = \"analytic\") assumes ",
+                 "Gaussian shocks and the model has skewed shocks: the ",
+                 "moments of order 2 and above have a different sampling ",
+                 "covariance. Use method = \"newey_west\".",
+                 class = "dynhr_error_skew_moments")
 
   # ---- Model-implied observable covariance ----
   moments <- compute_moments(dr, model, params = params)

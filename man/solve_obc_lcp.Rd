@@ -55,7 +55,9 @@ units of the model (absolute previously)}
 Newton solver; ignored for method = "lemke"}
 
 \item{state_init}{Numeric vector (length n_state) initial model state;
-NULL → zero initial state (standard IRF convention)}
+NULL → zero initial state (standard IRF convention).
+Named entries are matched to \code{dr_slack$state_vars};
+unnamed ones are in that order, one per state.}
 }
 \value{
 Named list with:

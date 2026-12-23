@@ -90,7 +90,11 @@ mirai-based parallel path; replications are run serially in this version.}
 \item{likelihood}{Likelihood type forwarded to
 \code{make_log_posterior}: \code{"gaussian"} (default), \code{"cumulant"},
 \code{"whittle"}, \code{"tpf"}, \code{"pskf"}, or \code{"student_t"}
-(\code{"student_t"} also needs \code{student_df} supplied via \code{...}).}
+(\code{"student_t"} also needs \code{student_df} supplied via \code{...}).
+For \code{"student_t"} the data are drawn from the law that likelihood
+evaluates: independent multivariate-t one-step innovations of the Gaussian
+Kalman recursion (one mixing variable per period), not t-distributed
+structural shocks; it requires \code{order = 1}.}
 
 \item{order}{Perturbation order used when simulating the data
 generating process (default \code{1L}).  Pass \code{2L} when

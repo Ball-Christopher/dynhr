@@ -28,7 +28,8 @@ perfect_foresight_solve(
 \item{compiled}{dynhr_compiled (from \code{\link{compile_model}})}
 
 \item{y0}{Named numeric vector: endogenous state at t=0 (from
-\code{initval} block). Length must equal \code{n_endo}.
+\code{initval} block), matched by name; exogenous entries are ignored and
+any other unknown name is an error (the same holds for \code{y_terminal}).
 May be \code{NULL} when the model carries a \code{histval} block: the
 history is then taken from \code{compiled$model$histval} (lag 1, i.e. the
 \code{y(0)} entries), with any variable the block does not mention
@@ -38,8 +39,19 @@ falling back to \code{y_terminal}. An explicit \code{y0} always wins.}
 \code{endval} block). Length must equal \code{n_endo}.}
 
 \item{exo_path}{T × n_exo numeric matrix: time path of exogenous variables.
-Column names must match \code{varexo_names} of the compiled model. Each
-row t gives the exogenous state for period t.}
+Column names must match \code{varexo_names} of the compiled model (an
+unknown name is an error; a variable left out keeps its \code{endval} /
+\code{initval} level). Each row t gives the exogenous state for period t.
+When \code{NULL} (default) the path is the one the .mod file describes:
+the \code{endval} (else \code{initval}, else 0) level in every period,
+overwritten by the \code{periods}/\code{values} entries of the
+\code{shocks} or \code{shock_paths} block, and \code{exo_init} /
+\code{exo_terminal} then default to the \code{initval} / \code{endval}
+levels.  An explicit \code{exo_path} wins over the model's entries, with a
+message.
+These levels and values are the numbers computed when the file was read:
+one written with a parameter does not follow \code{params}. For another
+path, change the file or pass \code{exo_path}.}
 
 \item{params}{Named numeric parameter vector.}
 
@@ -81,7 +93,9 @@ last period t=T — including those introduced as \code{AUX_EXO_LEAD_*}
 auxiliary variables. Required for a non-constant terminal exogenous path
 (e.g. a growing deterministic trend A=(1+g)^t, where A(T+1) differs from
 A(T)); if NULL, falls back to the last row of \code{exo_path} (= A(T)),
-which mis-states the terminal-period growth rates in such models.}
+which mis-states the terminal-period growth rates in such models, or to
+the usual level when \code{y_terminal} is the steady state at that level
+and not at the last row (a shock in the last period only).}
 
 \item{controlled_paths}{Controlled paths (Dynare 7's
 \code{perfect_foresight_controlled_paths} block, or the

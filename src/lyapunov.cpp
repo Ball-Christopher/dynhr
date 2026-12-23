@@ -2,8 +2,14 @@
 //
 // Mirrors the R loop in solve_lyapunov() (R/solve-helpers.R) step for step:
 //   X_{k+1} = X_k + A_k X_k A_k',   A_{k+1} = A_k A_k,
-// stopping when max|X_{k+1} - X_k| <= tol * max|X_{k+1}| (RELATIVE, so the
-// solution is scale-equivariant), and giving up (converged = FALSE) on any
+// stopping when every entry has settled at its own scale,
+//   |dX_ij| <= tol * max( sqrt(|X_ii X_jj|), |X_ij| ),
+// so that a block of states measured in small units is solved as accurately as
+// the rest. An entry whose variances are round-off (a unit root that B does
+// not drive) may never pass that test: the iterate at which the weaker test
+// max|dX| <= tol * max|X| first held is kept, at most LYAP_EXTRA further
+// doublings are tried, and that iterate is returned if they do not settle
+// every entry. Gives up (converged = FALSE) on any
 // non-finite entry so the R caller can run its stability gate and the
 // vec/kronecker fallback. Only the iteration lives here: the zero-B shortcut,
 // the spectral-radius gate and the fallback stay in R.
@@ -34,6 +40,23 @@ static void blas_mm(const arma::mat& A, const arma::mat& B, arma::mat& C) {
                            B.memptr(), &k, &zero, C.memptr(), &m);
 }
 
+// Doublings tried after the max-norm test holds. 2^40 > 1e12, past the slowest
+// root solve_lyapunov() accepts as stationary (1 - 1e-10).
+static const int LYAP_EXTRA = 60;
+
+// Every entry of dX = X_new - X is within tol of its own scale.
+static bool lyap_entrywise(const arma::mat& X_new, const arma::mat& X,
+                           double tol) {
+  const arma::vec sd = arma::sqrt(arma::abs(X_new.diag()));
+  for (arma::uword j = 0; j < X_new.n_cols; ++j)
+    for (arma::uword i = 0; i < X_new.n_rows; ++i) {
+      const double a = std::fabs(X_new(i, j));
+      if (std::fabs(X_new(i, j) - X(i, j)) > tol * std::max(sd[i] * sd[j], a))
+        return false;
+    }
+  return true;
+}
+
 // [[Rcpp::export]]
 List lyapunov_doubling_cpp(const arma::mat& A, const arma::mat& B,
                            int max_iter, double tol) {
@@ -42,8 +65,10 @@ List lyapunov_doubling_cpp(const arma::mat& A, const arma::mat& B,
   arma::mat AX, X_new, At, A_next;
   bool converged = false;
   int iters = 0;
+  arma::mat X_max;   // iterate at which the max-norm test first held
   for (int iter = 0; iter < max_iter; ++iter) {
-    iters = iter + 1;
+    if (converged && iter >= iters + LYAP_EXTRA) break;
+    if (!converged) iters = iter + 1;
     blas_mm(A_pow, X, AX);
     At = A_pow.t();
     blas_mm(AX, At, X_new);
@@ -53,14 +78,21 @@ List lyapunov_doubling_cpp(const arma::mat& A, const arma::mat& B,
     if (!std::isfinite(diff)) break;
     if (diff <= tol * arma::abs(X_new).max()) {
       // The R loop returns the PREVIOUS iterate X here, not X_new.
-      converged = true;
-      break;
+      if (!converged) {
+        converged = true;
+        X_max = X;
+      }
+      if (lyap_entrywise(X_new, X, tol)) {
+        X_max = X;
+        break;
+      }
     }
     blas_mm(A_pow, A_pow, A_next);
     A_pow = A_next;
     if (!A_pow.is_finite()) break;
     X = X_new;
   }
+  if (converged) X = X_max;
   return List::create(_["X"] = X, _["converged"] = converged,
                       _["iter"] = iters);
 }

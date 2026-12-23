@@ -34,8 +34,9 @@ of perfect foresight of regime_path}
 \item{dr_slack}{Slack-regime DecisionRules}
 
 \item{s0}{Numeric length-n_state smoothed initial state, or
-NULL (zero). State ordering is
-\code{dr_slack$state_idx}.}
+NULL (zero). Named entries are matched to
+\code{dr_slack$state_vars}; unnamed ones are in that
+order.}
 
 \item{shock_groups}{Optional named list grouping shocks (see
 \code{\link{historical_decomposition}}). The

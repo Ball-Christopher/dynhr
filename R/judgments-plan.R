@@ -578,7 +578,8 @@ plan_to_filter_tunes <- function(plan, sample_start = NULL) {
 #'     \item{\code{attr(., "type")}}{Consensus type (\code{"unanticipated"} or
 #'       \code{"anticipated"}).}
 #'     \item{\code{attr(., "method")}}{Consensus method (\code{"hard"} or
-#'       \code{"soft"}).}
+#'       \code{"soft"}; \code{"soft"} as soon as one entry is soft, with
+#'       \code{stderr = NA} on the hard entries, which stay exact).}
 #'   }
 #'   Returns an empty data.frame (zero rows) with default type/method if the
 #'   plan has no condition entries.
@@ -599,7 +600,9 @@ plan_to_conditions <- function(plan) {
 
   rows <- lapply(plan$conditions, function(e) {
     n      <- length(e$horizons)
-    se_vec <- if (!is.null(e$stderr)) e$stderr else rep(NA_real_, n)
+    ## only a soft entry's stderr counts; NA = imposed exactly
+    se_vec <- if (e$method == "soft" && !is.null(e$stderr)) e$stderr
+              else rep(NA_real_, n)
     data.frame(var     = rep(e$var, n),
                horizon = e$horizons,
                value   = e$values,
@@ -614,7 +617,9 @@ plan_to_conditions <- function(plan) {
   all_types   <- vapply(plan$conditions, function(e) e$type,   character(1L))
   all_methods <- vapply(plan$conditions, function(e) e$method, character(1L))
   consensus_type   <- if (length(unique(all_types))   == 1L) all_types[1L]   else "unanticipated"
-  consensus_method <- if (length(unique(all_methods)) == 1L) all_methods[1L] else "hard"
+  ## The soft solver imposes stderr = NA rows exactly, so it serves a mixed
+  ## plan; the hard solver would impose the soft entries exactly too.
+  consensus_method <- if (any(all_methods == "soft")) "soft" else "hard"
 
   attr(df, "type")   <- consensus_type
   attr(df, "method") <- consensus_method

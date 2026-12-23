@@ -85,7 +85,9 @@
 ## candidate is screened with `feasible_fn` before being kept. Gives up after
 ## `max_tries` attempts (mirrors 10d's `tries < 600` budget) -- returns
 ## however many feasible starts were found (possibly zero; the caller must
-## handle that as "no feasible seed").
+## handle that as "no feasible seed"), as list(starts, tries): `tries` is the
+## number of prior draws screened, so a caller can tell immediate success
+## from an exhausted budget.
 .profile_ci_seed_starts <- function(param, v, free_names, prior_sampler,
                                     theta_mode, feasible_fn, n_seeds,
                                     max_tries = 600L) {
@@ -101,7 +103,7 @@
       starts[[length(starts) + 1L]] <- th[free_names]
     }
   }
-  starts
+  list(starts = starts, tries = tries)
 }
 
 
@@ -112,7 +114,8 @@
 ## wrapper negates.
 ##
 ## Returns list(value = best logpost (or -Inf), theta = best full theta (or
-## NULL), convergence, feasible = TRUE/FALSE (was ANY start feasible),
+## NULL), convergence (.newrat_with_restarts' code for the winning start:
+## 0 = first-order check passed), feasible = TRUE/FALSE (was ANY start feasible),
 ## won_by = "mode" | "seed" | NA, n_seeds_tried, n_seeds_feasible).
 .profile_ci_optimize_at <- function(param, v, free_names, theta_mode,
                                     objective_fn, feasible_fn, prior_sampler,
@@ -121,10 +124,12 @@
   th_mode_full[param]  <- v
   mode_start_feasible <- isTRUE(feasible_fn(th_mode_full))
 
-  seed_starts <- if (n_seeds > 0L && !is.null(prior_sampler)) {
+  seed_search <- if (n_seeds > 0L && !is.null(prior_sampler)) {
     .profile_ci_seed_starts(param, v, free_names, prior_sampler, theta_mode,
                             feasible_fn, n_seeds)
-  } else list()
+  } else list(starts = list(), tries = 0L)
+  seed_starts  <- seed_search$starts
+  seeds_tried  <- as.integer(seed_search$tries)
 
   starts <- list()
   start_labels <- character(0)
@@ -140,7 +145,7 @@
   if (length(starts) == 0L) {
     return(list(value = -Inf, theta = NULL, convergence = NA_integer_,
                feasible = FALSE, won_by = NA_character_,
-               n_seeds_tried = length(seed_starts),
+               n_seeds_tried = seeds_tried,
                n_seeds_feasible = length(seed_starts)))
   }
 
@@ -148,34 +153,46 @@
     th <- th_mode_full
     th[free_names] <- xf
     val <- objective_fn(th)
-    if (!is.finite(val)) 1e10 else -val
+    if (!is.finite(val)) 1e20 else -val
   }
+  box <- list(fn = neg_obj, gr = NULL,
+              lower = rep(-Inf, length(free_names)),
+              upper = rep(Inf, length(free_names)))
 
   best_val   <- -Inf
   best_theta <- NULL
   best_label <- NA_character_
+  best_conv  <- NA_integer_
   for (i in seq_along(starts)) {
-    x0 <- as.numeric(starts[[i]])
-    r  <- tryCatch(
-      csminwel(neg_obj, x0 = x0, H0 = diag(length(free_names)) * 1e-2,
-              crit = optimizer_crit, nit = n_iter, verbose = FALSE),
-      error = function(e) .dynhr_reraise_bug(e, NULL)
-    )
-    if (is.null(r) || !is.finite(r$value)) next
-    val <- -r$value
+    x0 <- setNames(as.numeric(starts[[i]]), free_names)
+    ## csminwel followed by the first-order check, restarting while the
+    ## objective can still be improved: its own stopping rule ("this step
+    ## gained little") also fires far from an optimum.
+    r <- .newrat_with_restarts(neg_obj, x0, box, H0 = NULL, gr = NULL,
+                               nit = n_iter, verbose = FALSE, warn = FALSE,
+                               control = list(crit = optimizer_crit))
+    if (!is.finite(r$fh)) next
+    ## neg_obj() maps a non-finite objective to the finite penalty 1e20, so
+    ## -r$fh is NOT a profile value: an optimizer stranded where the
+    ## objective is undefined would report -1e20 as genuine (and a grid of
+    ## such points would all sit "at the max"). Re-evaluate the ORIGINAL
+    ## objective at the candidate optimum and keep only finite values.
+    th <- th_mode_full
+    th[free_names] <- r$xh
+    val <- objective_fn(th)
+    if (!is.finite(val)) next
     if (val > best_val) {
       best_val   <- val
-      th <- th_mode_full
-      th[free_names] <- r$x
       best_theta <- th
       best_label <- start_labels[i]
+      best_conv  <- r$convergence
     }
   }
 
   list(value = best_val, theta = best_theta,
-      convergence = if (is.null(best_theta)) NA_integer_ else 0L,
+      convergence = best_conv,
       feasible = TRUE, won_by = best_label,
-      n_seeds_tried = length(seed_starts),
+      n_seeds_tried = seeds_tried,
       n_seeds_feasible = length(seed_starts))
 }
 
@@ -298,9 +315,11 @@
 #'   \describe{
 #'     \item{\code{grid}}{The grid of \code{param} values, sorted.}
 #'     \item{\code{profile}}{Profile log-posterior at each grid point
-#'       (\code{-Inf} where infeasible).}
-#'     \item{\code{drop}}{\code{profile - max(profile, na.rm=TRUE)}, the
-#'       usual "nats below max" profile display.}
+#'       (\code{-Inf} where infeasible, or where no re-optimization ended at
+#'       a point where the objective is finite).}
+#'     \item{\code{drop}}{\code{profile - reference}, nats below the
+#'       objective at the supplied mode (or below the best finite grid value
+#'       if that is higher).}
 #'     \item{\code{feasible}}{Logical: was ANY start (mode or seed) feasible
 #'       at this grid point.}
 #'     \item{\code{won_by}}{Character: \code{"mode"} or \code{"seed"} --
@@ -308,22 +327,37 @@
 #'       if infeasible). \strong{The paper's headline diagnostic}: any
 #'       \code{"seed"} entries are grid points where the naive mode-seeded
 #'       profile would have gotten the wrong answer.}
+#'     \item{\code{convergence}}{Integer per grid point: \code{0} the
+#'       winning re-optimization passed a first-order check, \code{1}
+#'       iteration limit, \code{2} the objective could still be improved
+#'       (\code{NA} without a value). A warning is signalled for non-zero
+#'       codes.}
 #'     \item{\code{theta_at}}{List of full parameter vectors at the
 #'       optimum for each grid point (\code{NULL} where infeasible).}
+#'     \item{\code{n_seeds_tried}, \code{n_seeds_feasible}}{Integer per grid
+#'       point: the prior draws screened for a seed start, and how many of
+#'       them passed the feasibility screen (\code{n_seeds_feasible <
+#'       n_seeds} with \code{n_seeds_tried} at the 600-draw budget means the
+#'       search was exhausted).}
 #'     \item{\code{intervals}}{Data frame with columns \code{lo}, \code{hi}:
 #'       the (possibly multiple, i.e. disconnected) grid intervals inside
 #'       the level-set confidence region.}
 #'     \item{\code{connected}}{Logical: \code{TRUE} iff \code{intervals} has
-#'       exactly one row.}
+#'       exactly one row (\code{FALSE} for an empty set).}
+#'     \item{\code{empty}}{Logical: \code{TRUE} iff NO sampled grid point
+#'       lies within the cutoff (then \code{ci} is \code{c(NA, NA)}).}
+#'     \item{\code{reference}}{The reference value the drops are measured
+#'       from: the maximum finite value over the supplied mode and the grid.
+#'       A warning is signalled if a grid value beats the supplied mode.}
 #'     \item{\code{ci}}{Numeric \code{c(lo, hi)}: the outer envelope of
 #'       \code{intervals} (\code{min(lo), max(hi)}), for convenient use when
 #'       the caller does not care about disconnectedness.}
 #'     \item{\code{level}, \code{crit}}{The requested level and the
 #'       \eqn{\chi^2(1)} cutoff used (\code{qchisq(level, df = 1) / 2} nats
 #'       below the max).}
-#'     \item{\code{mode_value}}{The profile value at \code{mode[param]}
-#'       (approximately the unprofiled mode logpost, used as the
-#'       normalisation constant).}
+#'     \item{\code{mode_value}}{The objective at the supplied mode,
+#'       evaluated separately from the grid (profiled at \code{mode[param]};
+#'       never the nearest grid value).}
 #'   }
 #'
 #' @seealso \code{\link{run_mode_finding}}, \code{\link{make_posterior}},
@@ -437,15 +471,58 @@ profile_ci <- function(param,
   theta_at    <- lapply(results, `[[`, "theta")
   n_seeds_tried    <- vapply(results, `[[`, integer(1), "n_seeds_tried")
   n_seeds_feasible <- vapply(results, `[[`, integer(1), "n_seeds_feasible")
+  convergence_v <- vapply(results, function(r) as.integer(r$convergence),
+                          integer(1))
 
   if (!any(feasible_v))
     stop("profile_ci: NO grid point had a feasible start (mode or seed). ",
          "Widen `grid`, increase `n_seeds`, or check that `mode` is itself ",
          "feasible.", call. = FALSE)
 
-  finite_val <- profile_val[feasible_v]
-  max_val    <- max(finite_val, na.rm = TRUE)
+  if (!any(is.finite(profile_val)))
+    stop("profile_ci: the objective is non-finite at every grid point's ",
+         "optimum (feasible starts were found, but no re-optimization ",
+         "reached a point where the objective is defined), so the profile ",
+         "and its interval are undefined. Check `objective_fn` / the model ",
+         "at `mode`.", call. = FALSE)
+
+  ## Reference = the objective at the SUPPLIED MODE, evaluated separately
+  ## (not the nearest grid value, and not the best sampled grid value: a grid
+  ## that misses the mode would otherwise be re-based onto its own maximum and
+  ## manufacture an interval). The mode's parameter value is profiled too
+  ## (nuisances re-optimized from the mode), and the raw objective at `mode`
+  ## is a lower bound on that profile value.
+  mode_p   <- mode[[param]]
+  on_grid  <- match(mode_p, grid)
+  mode_res <- if (!is.na(on_grid)) results[[on_grid]] else
+    .profile_ci_optimize_at(param, mode_p, free_names, mode, objective_fn,
+                            feasible_fn, prior_sampler, 0L, n_iter)
+  mode_obj <- if (isTRUE(feasible_fn(mode))) objective_fn(mode) else -Inf
+  mode_value <- suppressWarnings(max(
+    c(if (is.finite(mode_res$value)) mode_res$value,
+      if (is.finite(mode_obj)) mode_obj), -Inf))
+
+  finite_val <- profile_val[feasible_v & is.finite(profile_val)]
+  max_grid   <- if (length(finite_val)) max(finite_val) else -Inf
+  max_val    <- max(mode_value, max_grid)
+  if (is.finite(mode_value) && max_grid > mode_value +
+      1e-6 * max(1, abs(mode_value)))
+    .dynhr_warn(sprintf(paste0(
+      "profile_ci: a grid value of `%s` (profile %.6g) beats the supplied ",
+      "mode (%.6g at %s = %.6g) by %.3g. The supplied `mode` is not the ",
+      "optimum of the objective; the interval is referenced to the best ",
+      "finite value found."), param, max_grid, mode_value, param, mode_p,
+      max_grid - mode_value), class = "dynhr_profile_ci_mode_beaten")
   drop_v     <- ifelse(feasible_v, profile_val - max_val, NA_real_)
+  unconverged <- which(convergence_v != 0L & is.finite(profile_val))
+  if (length(unconverged))
+    .dynhr_warn(sprintf(paste0(
+      "profile_ci: the re-optimization did not converge at %d of %d grid ",
+      "point(s) (%s = %s); the profile there is a lower bound, so the ",
+      "interval may be too narrow. Raise `n_iter` or `n_seeds`."),
+      length(unconverged), n_g, param,
+      paste(signif(grid[unconverged], 4), collapse = ", ")),
+      class = "dynhr_warning_profile_ci_unconverged")
 
   ## chi^2(1) likelihood-ratio cutoff, expressed as nats below the max
   ## (LR = 2*(max - v) <= qchisq(level, 1)  <=>  v - max >= -crit_nats).
@@ -463,9 +540,6 @@ profile_ci <- function(param,
   ci <- if (nrow(intervals) == 0L) c(NA_real_, NA_real_)
        else c(min(intervals$lo), max(intervals$hi))
 
-  mode_idx   <- which.min(abs(grid - mode[[param]]))
-  mode_value <- profile_val[mode_idx]
-
   structure(list(
     param       = param,
     grid        = grid,
@@ -473,11 +547,14 @@ profile_ci <- function(param,
     drop        = drop_v,
     feasible    = feasible_v,
     won_by      = won_by_v,
+    convergence = convergence_v,
     theta_at    = theta_at,
     n_seeds_tried    = n_seeds_tried,
     n_seeds_feasible = n_seeds_feasible,
     intervals   = intervals,
-    connected   = nrow(intervals) <= 1L,
+    connected   = nrow(intervals) == 1L,
+    empty       = nrow(intervals) == 0L,
+    reference   = max_val,
     ci          = ci,
     level       = level,
     crit        = crit_nats,
@@ -490,10 +567,11 @@ profile_ci <- function(param,
 #' @export
 print.dynhr_profile_ci <- function(x, ...) {
   cat(sprintf("Profile CI for '%s' at level %.3g\n", x$param, x$level))
-  cat(sprintf("  mode value at %s = %.6g: %.4f\n", x$param, x$mode_param,
-             x$mode_value))
+  cat(sprintf("  objective at supplied mode (%s = %.6g): %.4f\n", x$param,
+             x$mode_param, x$mode_value))
   if (nrow(x$intervals) == 0L) {
-    cat("  level set: EMPTY (no grid point within the LR cutoff)\n")
+    cat("  level set: EMPTY on the supplied grid (no sampled grid point is ",
+        "within the LR cutoff; this is NOT an interval)\n", sep = "")
   } else {
     cat(sprintf("  connected: %s\n", x$connected))
     for (i in seq_len(nrow(x$intervals))) {

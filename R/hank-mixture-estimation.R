@@ -555,12 +555,11 @@ hank_phase2_recovery <- function(betas = c(0.95, 0.98), omega = c(0.5, 0.5),
 hank_mixture_joint_logpost <- function(theta, data = NULL, dD_hat = NULL, metric = NULL,
                                        config, m_lev_hat = NULL, level_metric = NULL,
                                        log_prior = NULL) {
+  .hank_check_channel_pairs(dD_hat, metric, m_lev_hat, level_metric,
+                            "hank_mixture_joint_logpost")
   use_macro <- !is.null(data)
-  use_resp  <- !is.null(dD_hat) && !is.null(metric)
+  use_resp  <- !is.null(dD_hat)
   use_level <- !is.null(m_lev_hat)
-  if (use_level && is.null(level_metric))
-    stop("hank_mixture_joint_logpost(): 'm_lev_hat' was supplied without 'level_metric'; ",
-         "the level channel requires a hank_reweight_level_metric() object.")
   if (!use_macro && !use_resp && !use_level)
     stop("hank_mixture_joint_logpost(): no channel is active -- supply at least one of ",
          "'Y' (macro), 'm_lev_hat' (level), or 'dD_hat'+'metric' (response).")
@@ -670,8 +669,16 @@ hank_mixture_joint_logpost <- function(theta, data = NULL, dD_hat = NULL, metric
 #'   tightest-direction \code{sd} looks under-estimated (Hessian noise-dominated);
 #'   DECREASE it if a probe walks off the GE-solvable region (\code{cov = NULL}).
 #' @param optim_control Extra \code{control} list merged into
-#'   \code{list(fnscale = -1, reltol = 1e-10)} (the negative \code{fnscale}
-#'   makes \code{optim} MAXIMISE the log-posterior).
+#'   \code{list(fnscale = -1, reltol = 1e-10)} (no \code{reltol} for
+#'   \code{"L-BFGS-B"}; the negative \code{fnscale} makes \code{optim}
+#'   MAXIMISE the log-posterior).
+#'
+#' If any finite-difference point falls outside \code{[lower, upper]} or where
+#' the log-posterior is not finite (for example a mode on a bound of the prior
+#' support), no curvature is computed for it: \code{cov} is \code{NULL},
+#' \code{sd} is \code{NA}, \code{converged} is \code{FALSE} and a warning is
+#' raised. \code{converged} is also \code{FALSE} whenever \code{cov} is
+#' \code{NULL}.
 #'
 #' @return A list with \item{mode}{named numeric, the posterior mode over
 #'   \code{par_names}.} \item{logpost}{log-posterior at the mode.}
@@ -700,6 +707,8 @@ hank_mixture_laplace <- function(theta0, config,
                                  h_rel = 2e-3,
                                  optim_control = list()) {
 
+  .hank_check_channel_pairs(dD_hat, metric, m_lev_hat, level_metric,
+                            "hank_mixture_laplace")
   par_names <- match.arg(par_names, c("centre", "spread", "omega1"),
                          several.ok = TRUE)
   if ("omega1" %in% par_names &&
@@ -726,7 +735,9 @@ hank_mixture_laplace <- function(theta0, config,
   ## warnings are noise here and are suppressed. The returned mode/cov are
   ## validated separately (PD information + `converged`).
   neg_inf_pen <- -1e18
-  f <- function(v) {
+  ## NA_real_ marks an infeasible point (outside the prior support, or no
+  ## solution); only the optimiser sees the penalty.
+  f_raw <- function(v) {
     vv <- setNames(as.numeric(v), par_names)
     r <- tryCatch(
       suppressWarnings(
@@ -736,15 +747,32 @@ hank_mixture_laplace <- function(theta0, config,
                                    level_metric = level_metric,
                                    log_prior = log_prior)),
       error = function(e) .dynhr_reraise_bug(e, NULL))
-    if (is.null(r) || !is.finite(r$logpost)) return(neg_inf_pen)
+    if (is.null(r) || !is.finite(r$logpost)) return(NA_real_)
     r$logpost
+  }
+  f <- function(v) {
+    val <- f_raw(v)
+    if (is.na(val)) neg_inf_pen else val
   }
 
   v0 <- vapply(par_names, function(nm)
     if (nm == "omega1") theta0$omega[1L] else theta0[[nm]], numeric(1))
   names(v0) <- par_names
 
-  ctrl <- utils::modifyList(list(fnscale = -1, reltol = 1e-10), optim_control)
+  ## One evaluation at theta0 outside the objective's error handler: a bad
+  ## input (data, metric, config, prior) must reach the caller, not turn into
+  ## the penalty at every point.
+  suppressWarnings(
+    hank_mixture_joint_logpost(to_theta(v0), data = data, dD_hat = dD_hat,
+                               metric = metric, config = config,
+                               m_lev_hat = m_lev_hat,
+                               level_metric = level_metric,
+                               log_prior = log_prior))
+
+  ## L-BFGS-B has no `reltol` (it uses factr / pgtol) and warns about it.
+  ctrl <- utils::modifyList(
+    c(list(fnscale = -1), if (method != "L-BFGS-B") list(reltol = 1e-10)),
+    optim_control)
   opt <- stats::optim(v0, f, method = method, lower = lower, upper = upper,
                       control = ctrl)
   mode <- setNames(opt$par, par_names)
@@ -755,10 +783,23 @@ hank_mixture_laplace <- function(theta0, config,
   hs <- h_rel * pmax(abs(mode), 1e-4)
   f0 <- f(mode)
   H  <- matrix(0, p, p, dimnames = list(par_names, par_names))
-  fe <- function(delta) f(mode + delta)
+  ## A stencil point outside [lower, upper] or infeasible is NA: a second
+  ## difference across a support bound is not curvature.
+  lo <- rep_len(lower, p)
+  hi <- rep_len(upper, p)
+  fe <- function(delta) {
+    v <- mode + delta
+    if (any(v < lo | v > hi)) NA_real_ else f_raw(v)
+  }
+  at_bound <- logical(p)
+  grad <- numeric(p)
   for (i in seq_len(p)) {
     ei <- numeric(p); ei[i] <- hs[i]
-    H[i, i] <- (fe(ei) - 2 * f0 + fe(-ei)) / (hs[i]^2)
+    f_p <- fe(ei)
+    f_m <- fe(-ei)
+    at_bound[i] <- is.na(f_p) || is.na(f_m)
+    H[i, i] <- (f_p - 2 * f0 + f_m) / (hs[i]^2)
+    grad[i] <- (f_p - f_m) / (2 * hs[i])
   }
   if (p > 1L) for (i in seq_len(p - 1L)) for (j in (i + 1L):p) {
     ei <- numeric(p); ei[i] <- hs[i]
@@ -769,11 +810,22 @@ hank_mixture_laplace <- function(theta0, config,
   }
 
   information <- -H
-  cov <- tryCatch({
+  off_support <- anyNA(H)
+  cov <- if (off_support) NULL else tryCatch({
     ch <- chol(information)          # errors unless PD
     chol2inv(ch)
   }, error = function(e) NULL)
   if (is.null(cov)) {
+    if (off_support)
+      .dynhr_warn("hank_mixture_laplace(): the finite-difference stencil at ",
+              "the mode leaves the support of the posterior",
+              if (any(at_bound))
+                paste0(" (", paste(par_names[at_bound], collapse = ", "),
+                       " within one step of a bound)"),
+              ". A Laplace covariance does not exist at a boundary mode: ",
+              "returning cov = NULL, sd = NA, converged = FALSE. If the mode ",
+              "is interior, reduce 'h_rel'.", call. = FALSE)
+    else
     .dynhr_warn("hank_mixture_laplace(): the observed information at the mode is ",
             "not positive definite (mode not a strict maximum, or a coordinate ",
             "is unidentified by the active channels). Returning cov = NULL; add ",
@@ -793,7 +845,41 @@ hank_mixture_laplace <- function(theta0, config,
     }
   }
 
+  ## A curvature says nothing about whether `mode` is a maximum: an optimiser
+  ## can stall on a slope. g' cov g is the squared length of the remaining
+  ## Newton step in posterior sd units.
+  stationary <- !is.null(cov) &&
+    drop(crossprod(grad, cov %*% grad)) <= .HANK_LAPLACE_MAX_STEP^2
+  if (!is.null(cov) && !stationary)
+    .dynhr_warn("hank_mixture_laplace(): the reported mode is not a stationary ",
+                "point: a Newton step from it is ",
+                format(sqrt(drop(crossprod(grad, cov %*% grad))), digits = 2),
+                " posterior standard deviations long. Returning converged = ",
+                "FALSE; restart from another theta0, change `method` or ",
+                "tighten `optim_control`.", call. = FALSE)
+
   list(mode = mode, logpost = f0, hessian = H, information = information,
        cov = cov, sd = sd_out, propose = propose, to_theta = to_theta,
-       par_names = par_names, converged = (opt$convergence == 0L))
+       par_names = par_names,
+       converged = (opt$convergence == 0L) && stationary)
+}
+
+
+## Largest remaining Newton step (in posterior sd) still called a mode.
+.HANK_LAPLACE_MAX_STEP <- 0.3
+
+
+## A survey statistic without its metric (or the reverse) is a half-specified
+## channel; it used to be left out of the posterior without a word.
+#' @noRd
+.hank_check_channel_pairs <- function(dD_hat, metric, m_lev_hat, level_metric,
+                                      caller) {
+  if (is.null(dD_hat) != is.null(metric))
+    .dynhr_abort(caller, "(): the response channel needs both `dD_hat` and ",
+                 "`metric` (a hank_reweight_functional_metric() object).",
+                 class = "dynhr_error_invalid_argument")
+  if (is.null(m_lev_hat) != is.null(level_metric))
+    .dynhr_abort(caller, "(): the level channel needs both `m_lev_hat` and ",
+                 "`level_metric` (a hank_reweight_level_metric() object).",
+                 class = "dynhr_error_invalid_argument")
 }

@@ -45,42 +45,13 @@
 
 
 ## --------------------------------------------------------------------------
-## U-centred distance matrix (Szekely & Rizzo 2014; Huo & Szekely 2016):
-##   A~_ij = a_ij - a_i./(n-2) - a_.j/(n-2) + a../((n-1)(n-2)),  A~_ii = 0.
-## x is an n-vector or an n x m matrix (rows = observations).
-## --------------------------------------------------------------------------
-.dcov_ucentred <- function(x) {
-  x <- as.matrix(x)
-  n <- nrow(x)
-  if (ncol(x) == 1L) {
-    a <- abs(outer(x[, 1L], x[, 1L], "-"))
-  } else {
-    a <- as.matrix(stats::dist(x))
-  }
-  rs  <- rowSums(a)
-  tot <- sum(rs)
-  A <- a - outer(rs, rs, "+") / (n - 2) + tot / ((n - 1) * (n - 2))
-  diag(A) <- 0
-  A
-}
-
-
-## --------------------------------------------------------------------------
 ## Distance-covariance ICA contrast (Matteson & Tsay 2017, eq. (13) of
 ## Martinoli et al.): sum_{k=1}^{K-1} U_T(s_k, s_{(k+1):K}), with U_T the
-## unbiased (U-statistic) squared distance covariance.  Zero in population iff
-## the components are mutually independent.
+## unbiased (U-statistic) squared distance covariance (Szekely & Rizzo 2014;
+## Huo & Szekely 2016).  Zero in population iff the components are mutually
+## independent.  S is n x K, rows = observations; the pair loop is compiled.
 ## --------------------------------------------------------------------------
-.ica_dcov_contrast <- function(S) {
-  n <- nrow(S); K <- ncol(S)
-  val <- 0
-  for (k in seq_len(K - 1L)) {
-    A <- .dcov_ucentred(S[, k])
-    B <- .dcov_ucentred(S[, (k + 1L):K, drop = FALSE])
-    val <- val + sum(A * B) / (n * (n - 3))
-  }
-  val
-}
+.ica_dcov_contrast <- function(S) ica_dcov_contrast_cpp(S)
 
 
 ## --------------------------------------------------------------------------
@@ -670,9 +641,10 @@ match_irfs_svar_ica <- function(model, params_init, data, free_params,
                  "with a value for every free parameter.",
                  class = "dynhr_input_error")
   theta0 <- setNames(as.numeric(params_init[free_params]), free_params)
-  base_params <- model$param_values
-  for (nm in setdiff(names(params_init), free_params))
-    if (nm %in% names(base_params)) base_params[[nm]] <- params_init[[nm]]
+  base_params <- .match_irfs_base_params(model, params_init, free_params,
+                                         "match_irfs_svar_ica")
+  bounds <- .match_irfs_bounds(lower, upper, free_params, method,
+                               "match_irfs_svar_ica")
 
   ## ---- Observables / data ---------------------------------------------
   exo <- model$varexo_names
@@ -806,11 +778,12 @@ match_irfs_svar_ica <- function(model, params_init, data, free_params,
   optim_args <- list(par = theta0, fn = obj, method = method,
                      control = control, ...)
   if (method %in% c("L-BFGS-B", "Brent")) {
-    optim_args$lower <- lower
-    optim_args$upper <- upper
+    optim_args$lower <- bounds$lower
+    optim_args$upper <- bounds$upper
   }
   opt <- do.call(stats::optim, optim_args)
 
+  .match_irfs_require_solved(opt$value, penalty, "match_irfs_svar_ica")
   par_hat <- setNames(opt$par, free_params)
   params_hat <- base_params
   params_hat[free_params] <- par_hat

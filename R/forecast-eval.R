@@ -100,8 +100,8 @@
   }
   if (is.list(model) && !is.null(model$model) && !is.null(model$dr)) {
     m <- model$model
-    return(list(model = m, compiled = model$compiled,
-                dr = model$dr, params = model$params %||% m$param_values))
+    return(list(model = m, compiled = model$compiled, dr = model$dr,
+                params = .params_at_ss(m, model$params %||% m$param_values)))
   }
   stop("forecast_backtest: 'model' must be a dynhr_solved object (from ",
        "solve_model()), a list with $model/$compiled/$dr, or one of the ",
@@ -114,12 +114,19 @@
   if (is.null(parts$compiled))
     stop("forecast_backtest: re-estimation needs the compiled model; pass a ",
          "dynhr_solved object from solve_model().", call. = FALSE)
+  ## Balanced growth: re-solve the growth path at these parameters and carry
+  ## it on the dr, as the posterior closure does.
   ssv <- solve_steady(parts$compiled, params,
                       endo_names = parts$model$var_names,
                       exo_names  = parts$model$varexo_names,
-                      verbose = FALSE)
-  solve_perturbation(parts$model, parts$compiled, ssv$values, params,
-                     verbose = FALSE)
+                      verbose = FALSE,
+                      growth = isTRUE(parts$model$balanced_growth) ||
+                        !is.null(.dr_growth(parts$dr)))
+  dr <- solve_perturbation(parts$model, parts$compiled, ssv,
+                           .params_at_ss(parts$model, params, ssv$params),
+                           verbose = FALSE)
+  if (!is.null(ssv$growth)) dr$growth <- ssv$growth
+  dr
 }
 
 #' Per-observable measurement-error variance as a T x n_obs matrix (rows are
@@ -163,9 +170,16 @@
 #' @param s0,P0       Filtered state mean / covariance at the origin.
 #' @param horizons    Integer vector of horizons (>= 1).
 #' @param me_variance Scalar or per-observable measurement-error variance.
+#' @param t0          Data row of the origin; needed when the state space
+#'   carries a deterministic trend (observation_trends / balanced growth),
+#'   whose value at t0 + h the predictive mean includes.
 #' @return Named list (by horizon) of `list(mean =, cov =)`.
 #' @noRd
-.fbt_predictive_ss <- function(ss, s0, P0, horizons, me_variance = 0) {
+.fbt_predictive_ss <- function(ss, s0, P0, horizons, me_variance = 0,
+                               t0 = NULL) {
+  if (!is.null(ss$obs_trend) && is.null(t0))
+    .dynhr_abort("forecast_backtest: the origin row `t0` is needed to place ",
+                 "the deterministic trend.", class = "dynhr_error_bad_argument")
   T_mat <- ss$T_mat; R_mat <- ss$R_mat
   Z_mat <- ss$Z_mat; D_mat <- ss$D_mat
   Q <- ss$Sigma_e
@@ -199,6 +213,11 @@
       ## because the filter subtracted the same intercept on the way in.
       mu <- as.numeric(Z_mat %*% m)
       if (!is.null(ss$d) && !anyNA(ss$d)) mu <- mu + as.numeric(ss$d)
+      ## The smoother took trend (first_obs + row - 1) off the data; put it
+      ## back at row t0 + h.
+      if (!is.null(ss$obs_trend))
+        mu <- mu + as.numeric(ss$obs_trend) *
+          ((ss$obs_trend_first_obs %||% 1L) - 1 + t0 + h)
       Sg <- Z_mat %*% V %*% t(Z_mat) + DQD
       Sg <- 0.5 * (Sg + t(Sg))
       diag(Sg) <- diag(Sg) + me
@@ -335,8 +354,8 @@
   mode_res <- run_mode_finding(solved, Y_train, obs_vars = obs_vars,
                                n_iter = n_iter, me_variance = me_variance,
                                verbose = verbose)
-  params <- apply_theta_to_params(parts$model, mode_res$theta_mode,
-                                  params = parts$params)
+  params <- .params_at_ss(parts$model, apply_theta_to_params(
+    parts$model, mode_res$theta_mode, params = parts$params))
   if (estimator == "mode")
     return(list(params = params, theta_draws = NULL))
 
@@ -393,6 +412,15 @@
 #' model and the benchmark over the same origins and hand the two score series
 #' to \code{\link{diebold_mariano_test}}.
 #'
+#' @section Trends and mixed frequency:
+#' For a model with \code{observation_trends} or balanced growth, the trend
+#' is removed before filtering and added back to the predictive mean; row 1 of
+#' \code{data} is period \code{first_obs}. The benchmarks are fitted to the
+#' data as supplied and know nothing of the model's trend: \code{"rw"} has no
+#' drift, \code{"mean"} forecasts the sample mean, and \code{"ar1"} has an
+#' intercept but no time trend, so on trending data detrend or difference
+#' before comparing. \code{model$obs_aggregation} is refused.
+#'
 #' @param model A \code{dynhr_solved} object (from \code{\link{solve_model}}),
 #'   a list carrying \code{$model}/\code{$compiled}/\code{$dr}, or one of the
 #'   benchmark names \code{"rw"}, \code{"ar1"}, \code{"mean"}.
@@ -417,7 +445,11 @@
 #'   \code{\link{apply_theta_to_params}} before anything else.  Supplying it
 #'   with \code{estimator = "fixed"} pins every window to the same parameters.
 #' @param me_variance Measurement-error variance (scalar or one per
-#'   observable), used in both the filter and the predictive variance.
+#'   observable), used in both the filter and the predictive variance.  A
+#'   named vector is matched to the observables by name (order is
+#'   irrelevant); a vector of the wrong length, or with names that are not
+#'   exactly the observables, is an error (same rule as
+#'   \code{\link{kalman_filter}}).
 #' @param rules Scoring rules passed to \code{\link{score_forecast}}.  Default
 #'   \code{c("crps", "logs", "pit", "coverage")}.
 #' @param coverage_levels Nominal central-interval levels, default
@@ -497,6 +529,13 @@ forecast_backtest <- function(model,
   Y        <- dd$Y
   obs_vars <- dd$obs_vars
   TT       <- nrow(Y)
+  ## Normalise `me_variance` ONCE, against the resolved observables, before
+  ## any fit / filter / predictive step (structural AND naive-benchmark
+  ## paths): a named vector is matched by name, a wrong length or unknown /
+  ## duplicate name is refused (`as.numeric()` + `rep_len()`
+  ## downstream used to drop names and recycle silently).
+  me_variance <- .kf_me_variance(me_variance, obs_vars,
+                                 what = "forecast_backtest")
 
   horizons <- sort(unique(as.integer(horizons)))
   if (any(is.na(horizons)) || any(horizons < 1L))
@@ -531,9 +570,16 @@ forecast_backtest <- function(model,
   parts <- NULL; ss_cached <- NULL; filt_cached <- NULL
   if (!is_naive) {
     parts <- .fbt_parts(model)
+    spec <- parts$model$obs_aggregation
+    if (!is.null(.mf_resolve(spec, names(spec))))
+      .dynhr_abort(
+        "forecast_backtest: model$obs_aggregation (mixed frequency) is not ",
+        "supported: the backtest scores a value of every observable in every ",
+        "period and does not take NA. Use conditional_forecast() for ",
+        "mixed-frequency forecasts.", class = "dynhr_error_bad_argument")
     if (!is.null(theta))
-      parts$params <- apply_theta_to_params(parts$model, theta,
-                                            params = parts$params)
+      parts$params <- .params_at_ss(parts$model, apply_theta_to_params(
+        parts$model, theta, params = parts$params))
     if (!is.null(theta) && estimator == "fixed")
       parts$dr <- .fbt_resolve(parts, parts$params)
   } else if (!is.null(theta)) {
@@ -577,7 +623,8 @@ forecast_backtest <- function(model,
       params_store[[as.character(t0)]] <- NA
     } else if (refit == "once") {
       pm_h <- .fbt_predictive_ss(ss_cached, filt_cached$s[t0, ],
-                                 filt_cached$P[, , t0], horizons, me_variance)
+                                 filt_cached$P[, , t0], horizons, me_variance,
+                                 t0 = t0)
       pm_mix <- if (is.null(theta_draws_once)) NULL
                 else .fbt_mixture(parts, theta_draws_once, train, obs_vars,
                                   horizons, me_variance)
@@ -592,7 +639,7 @@ forecast_backtest <- function(model,
                                      verbose = FALSE, params = est$params)
       ft   <- .fbt_filter(ss_t, train, me_variance)
       pm_h <- .fbt_predictive_ss(ss_t, ft$s[t0, ], ft$P[, , t0],
-                                 horizons, me_variance)
+                                 horizons, me_variance, t0 = t0)
       pm_mix <- if (is.null(est$theta_draws)) NULL
                 else .fbt_mixture(parts, est$theta_draws, train, obs_vars,
                                   horizons, me_variance)
@@ -627,18 +674,22 @@ forecast_backtest <- function(model,
 .fbt_mixture <- function(parts, theta_draws, train, obs_vars, horizons,
                          me_variance) {
   t0 <- nrow(train)
+  .check_theta_names(parts$model, colnames(theta_draws), "theta_draws",
+                     "forecast_backtest")
   out <- vector("list", nrow(theta_draws))
   keep <- logical(nrow(theta_draws))
   for (m in seq_len(nrow(theta_draws))) {
     th <- theta_draws[m, ]
     names(th) <- colnames(theta_draws)
     pr <- tryCatch({
-      pp   <- apply_theta_to_params(parts$model, th, params = parts$params)
+      pp   <- .params_at_ss(parts$model, apply_theta_to_params(
+        parts$model, th, params = parts$params))
       dr_m <- .fbt_resolve(parts, pp)
       ss_m <- build_dsge_state_space(parts$model, dr_m, obs_vars,
                                      verbose = FALSE, params = pp)
       fm   <- .fbt_filter(ss_m, train, me_variance)
-      .fbt_predictive_ss(ss_m, fm$s[t0, ], fm$P[, , t0], horizons, me_variance)
+      .fbt_predictive_ss(ss_m, fm$s[t0, ], fm$P[, , t0], horizons, me_variance,
+                         t0 = t0)
     }, error = function(e) .dynhr_reraise_bug(e, NULL))
     if (!is.null(pr)) { out[[m]] <- pr; keep[m] <- TRUE }
   }

@@ -13,18 +13,23 @@ read_dynare_mode_file(path)
 A list with elements:
   \describe{
     \item{\code{xparam1}}{Numeric vector of estimated parameters at the
-      mode (in \code{estimated_params} order). Named with
-      \code{parameter_names} when the lengths match.}
+      mode, named with \code{parameter_names} when the lengths match. The
+      order is Dynare's: standard errors, then correlations, then structural
+      parameters, whatever the order of the \code{estimated_params} block.}
     \item{\code{parameter_names}}{Character vector of estimated parameter
       names (from a top-level \code{parameter_names} field or
-      \code{M_.param_names}), or \code{NULL} if not present.}
+      \code{M_.param_names}) as \code{extract_prior_spec()} writes them:
+      Dynare's \code{"stderr e"} is \code{"e"} and \code{"corr e, u"} is
+      \code{"corr e,u"}. \code{NULL} if not present.}
     \item{\code{Sigma_e}}{Numeric matrix, the shock covariance at the mode
-      (from \code{M_.Sigma_e}), or \code{NULL} if not present.}
+      (from \code{M_.Sigma_e}), or \code{NULL} if not present; the mode
+      files of recent Dynare versions do not carry it.}
     \item{\code{exo_names}}{Character vector of shock (exogenous variable)
       names (from \code{M_.exo_names}), or \code{NULL} if not present.}
-    \item{\code{hh}}{Numeric matrix, the inverse Hessian at the mode, if
-      present (Dynare's \code{hh} / \code{hessian} field); else
-      \code{NULL}.}
+    \item{\code{hh}}{Numeric matrix, the Hessian of minus the log posterior
+      at the mode, if present (Dynare's \code{hh} / \code{hessian} field);
+      else \code{NULL}. Dynare's posterior covariance, and a proposal
+      covariance, is \code{solve(hh)}, not \code{hh}.}
     \item{\code{raw}}{The full object returned by \code{R.matlab::readMat()},
       for callers that need to dig further.}
   }

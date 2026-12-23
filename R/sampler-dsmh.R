@@ -817,6 +817,8 @@ dynhr_dsmh <- function(log_post_fn,
                                             units = "secs")),
     sampler           = "dsmh"
   )
+  ## for marginal_likelihoods(): the evidence above uses the renormalised prior
+  out$prior_spec <- prior_spec
   if (!is.null(bnds$lower)) {
     out$support_lower <- bnds$lower
     out$support_upper <- bnds$upper

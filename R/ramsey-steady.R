@@ -9,11 +9,12 @@
 ## Approach (Bodenstein & Guerrieri 2019):
 ##   1. The original variables' SS values are known from the competitive-
 ##      equilibrium steady state.
-##   2. At the steady state, leads/lags collapse. The FOCs become a linear
+##   2. At the steady state, leads/lags collapse (their discount factors
+##      beta^(-lead_lag) remain). The FOCs become a linear
 ##      system in the multiplier values:
 ##        A · λ = b
-##      where A_{i,j} = ∂g_j/∂y_i(combined) evaluated at SS, and
-##      b_i = -∂f/∂y_i evaluated at SS.
+##      where A_{i,j} = sum_k beta^(-k) ∂g_j/∂y_i(k) evaluated at SS, and
+##      b_i = -sum_k beta^(-k) ∂f/∂y_i(k) evaluated at SS.
 ##   3. Solve the linear system for λ_ss.
 ##   4. If refinement is needed, run one Newton step on the full augmented
 ##      system.
@@ -41,6 +42,8 @@
 #' @param prefix            Multiplier variable name prefix (default "MULT").
 #' @param refine            If TRUE, run one Newton step for refinement.
 #' @param verbose           Print progress messages.
+#' @param discount          Numeric discount factor, or \code{NULL} (default)
+#'   to resolve it as \code{\link{ramsey_model}} does.
 #'
 #' @return A list with:
 #'   \item{values}{Named numeric vector: full augmented steady state.}
@@ -59,13 +62,15 @@ ramsey_steady <- function(model,
                            planner_objective = NULL,
                            prefix = "MULT",
                            refine = TRUE,
-                           verbose = FALSE) {
+                           verbose = FALSE,
+                           discount = NULL) {
   # ---- 1. Validate inputs ----
   if (!inherits(model, "dynhr_mod")) {
     stop("model must be a dynhr_mod object.")
   }
 
   if (is.null(params)) params <- model$param_values
+  beta <- .ramsey_discount(discount, model, params, "ramsey_steady")$value
   if (is.null(orig_ss)) {
     stop("orig_ss (competitive-equilibrium steady state) must be provided.")
   }
@@ -92,11 +97,11 @@ ramsey_steady <- function(model,
 
   # ---- 2. Build the Jacobian matrices symbolically and evaluate at SS ----
   # At steady state, the FOC for variable y_i is:
-  #   df/dy_i + Σ_j λ_j * [dg_j/dy_i(0) + dg_j/dy_i(-1) + dg_j/dy_i(+1)] = 0
+  #   Σ_k β^-k df/dy_i(k) + Σ_j λ_j * Σ_k β^-k dg_j/dy_i(k) = 0
   #
   # This is a linear system: A @ λ = b
-  #   A[i, j] = dg_j/dy_i(combined) evaluated at SS
-  #   b[i]    = -df/dy_i evaluated at SS
+  #   A[i, j] = discounted sum of dg_j/dy_i(k) evaluated at SS
+  #   b[i]    = -(discounted sum of df/dy_i(k)) evaluated at SS
 
   # Parse planner objective
   obj_text <- planner_objective %||% model$planner_objective$text %||% NULL
@@ -112,42 +117,34 @@ ramsey_steady <- function(model,
   A <- matrix(0, nrow = n_endo, ncol = n_eq)
   b <- numeric(n_endo)
 
-  # Evaluate df/dy_i at steady state
   exo_zero <- setNames(rep(0, length(model$varexo_names)), model$varexo_names)
+  var_values <- .make_var_values(orig_ss_vec, endo_names, exo_zero)
+
+  # Sum over the timings k of y_i in `ast` of β^-k d ast / d y_i(k), at SS
+  ss_derivative <- function(ast, var_name, timed) {
+    total <- 0
+    for (ll in timed$lead_lag[timed$name == var_name]) {
+      deriv <- ast_differentiate(ast, var_name, ll)
+      if (ast_is_zero(deriv)) next
+      total <- total + beta^(-ll) *
+        ast_eval(ast_collapse_timing(deriv), var_values = var_values,
+                 param_values = params, ss_values = orig_ss_vec)
+    }
+    total
+  }
+
+  # #local variables are substituted before differentiation
+  eq_resids <- lapply(model$equations, function(eq)
+    ast_substitute_locals(equation_to_residual(eq), model$local_variables))
+  obj_sub <- ast_substitute_locals(obj_ast, model$local_variables)
+  obj_timed <- .ramsey_timed_vars(obj_sub)
+  eq_timed <- lapply(eq_resids, .ramsey_timed_vars)
 
   for (i in seq_len(n_endo)) {
     var_name <- endo_names[i]
-
-    # Compute -df/dy_i at SS
-    df_ast <- ast_differentiate(obj_ast, var_name, 0L)
-    if (!ast_is_zero(df_ast)) {
-      b[i] <- -ast_eval(df_ast,
-                        var_values = .make_var_values(orig_ss_vec, endo_names, exo_zero),
-                        param_values = params,
-                        ss_values = orig_ss_vec)
-    }
-
-    # For each equation j, compute combined derivative at SS
-    for (j in seq_len(n_eq)) {
-      eq <- model$equations[[j]]
-      # Substitute #local variables before evaluation
-      eq_resid <- equation_to_residual(eq)
-      eq_resid <- ast_substitute_locals(eq_resid, model$local_variables)
-
-      total_deriv <- ast_number(0)
-      for (ll in c(-1L, 0L, 1L)) {
-        deriv_ast <- ast_differentiate(eq_resid, var_name, ll)
-        if (!ast_is_zero(deriv_ast)) {
-          val <- ast_eval(deriv_ast,
-                          var_values = .make_var_values(orig_ss_vec, endo_names, exo_zero),
-                          param_values = params,
-                          ss_values = orig_ss_vec)
-          total_deriv_val <- if (!is.null(total_deriv$value)) total_deriv$value else 0
-          total_deriv <- ast_number(total_deriv_val + val)
-        }
-      }
-      A[i, j] <- if (total_deriv$type == "number") total_deriv$value else 0.0
-    }
+    b[i] <- -ss_derivative(obj_sub, var_name, obj_timed)
+    for (j in seq_len(n_eq))
+      A[i, j] <- ss_derivative(eq_resids[[j]], var_name, eq_timed[[j]])
   }
 
   # ---- 3. Solve the linear system A @ λ = b ----
@@ -165,7 +162,7 @@ ramsey_steady <- function(model,
   }
 
   # Name the multipliers
-  names(lambda_ss) <- multiplier_names
+  lambda_ss <- stats::setNames(as.numeric(lambda_ss), multiplier_names)
 
   if (verbose) {
     .dynhr_cat(sprintf("  Multiplier SS values:\n"))
@@ -176,6 +173,13 @@ ramsey_steady <- function(model,
 
   # ---- 4. Assemble full augmented steady state ----
   aug_values <- c(orig_ss_vec, lambda_ss)
+  # Auxiliary variables the re-parse added for long lags / leads in the FOCs:
+  # a lag or lead of x has x's steady state, of a shock zero.
+  for (nm in setdiff(aug_model$var_names, names(aug_values))) {
+    base <- sub("^AUX_(LAG|LEAD)_(.*)_[0-9]+$", "\\2", nm)
+    aug_values[[nm]] <- if (!startsWith(nm, "AUX_EXO_") &&
+                            base %in% names(aug_values)) aug_values[[base]] else 0
+  }
 
   # ---- 5. Compute residuals of the augmented system ----
   max_resid <- NA_real_

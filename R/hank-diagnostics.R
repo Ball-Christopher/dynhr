@@ -12,6 +12,12 @@
 #' at each \code{(e, a)} gridpoint, the wealth-averaged MPC profile, and the
 #' distribution-weighted aggregate MPC.
 #'
+#' The consumption function is re-evaluated at cash-on-hand plus \code{dcash}
+#' by one endogenous-grid step from the steady-state marginal value (not by
+#' interpolating the gridded policy, which straddles the kink at the borrowing
+#' constraint), so a household that stays at the constraint has an MPC of
+#' exactly 1 and one that leaves it has the MPC of that partial step.
+#'
 #' @param block A \code{\link{hank_het_block}}.
 #' @param dcash Numeric > 0: size of the transitory cash transfer used in the
 #'   finite-difference (in cash-on-hand units).
@@ -33,15 +39,18 @@
 hank_mpc <- function(block, dcash = 1e-4) {
   .hank_reject_het2(block, "hank_mpc", use = NULL)
   .hank_reject_wedge(block, "hank_mpc")
-  a_grid <- block$a_grid; r <- block$r
+  a_grid <- block$a_grid
   n_e <- block$n_e; n_a <- block$n_a
-  mpc <- matrix(0, n_e, n_a)
-  ## A cash transfer dcash raises coh by dcash <=> raises assets by dcash/(1+r).
-  da <- dcash / (1 + r)
-  for (e in seq_len(n_e)) {
-    c_new <- .hank_interp1(a_grid, block$c[e, ], a_grid + da)
-    mpc[e, ] <- (c_new - block$c[e, ]) / dcash
-  }
+  ## Both sides of the difference come from the same EGM step, so the solver
+  ## tolerance of block$c cancels.
+  inc <- .hank_income_extra(block$w, block$e, .hank_block_tr(block),
+                            .hank_block_omega(block))
+  amin <- if (is.null(block$amin)) a_grid[1L] else block$amin
+  c_at <- function(extra)
+    .hank_egm_step(block$Va, a_grid, y = inc$y + extra, r = block$r,
+                   beta = block$beta, eis = block$eis, Pi = block$Pi,
+                   amin = amin, coh_extra = inc$coh_extra)$c
+  mpc <- (c_at(dcash) - c_at(0)) / dcash
   agg <- hank_aggregate(block$D, mpc)
 
   ## MPC by wealth: average over income states using the conditional
@@ -69,7 +78,9 @@ hank_mpc <- function(block, dcash = 1e-4) {
 #' @param values Numeric vector of outcomes (e.g. assets), any order.
 #' @param mass Numeric vector of probability masses (same length; need not sum
 #'   to exactly 1 — it is renormalized).
-#' @return The Gini coefficient in \[0, 1) (0 = perfect equality).
+#' @return The Gini coefficient (0 = perfect equality; below 1 when no value is
+#'   negative). \code{NA} when the mean is zero or negative and the values are
+#'   not all zero: the coefficient is undefined there.
 #' @examples
 #' hank_gini(c(0, 1), c(0.5, 0.5))   # 0.5
 #' @export
@@ -78,7 +89,9 @@ hank_gini <- function(values, mass) {
   v <- values[keep]; p <- mass[keep] / sum(mass[keep])
   o <- order(v); v <- v[o]; p <- p[o]
   mu <- sum(p * v)
-  if (mu <= 0) return(0)                     # no positive wealth -> define 0
+  if (all(v == 0)) return(0)                 # nobody holds anything: equality
+  ## With a zero or negative mean the Lorenz shares have no meaning.
+  if (mu <= 0) return(NA_real_)
   ## Lorenz-curve (trapezoidal) Gini: G = 1 - sum p_k (L_{k-1} + L_k), where L
   ## is the cumulative wealth share.
   cw <- cumsum(p * v) / mu                    # cumulative wealth share L_k

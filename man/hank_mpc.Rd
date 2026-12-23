@@ -26,6 +26,13 @@ Computes the one-period MPC out of a small transitory cash-on-hand transfer
 at each \code{(e, a)} gridpoint, the wealth-averaged MPC profile, and the
 distribution-weighted aggregate MPC.
 }
+\details{
+The consumption function is re-evaluated at cash-on-hand plus \code{dcash}
+by one endogenous-grid step from the steady-state marginal value (not by
+interpolating the gridded policy, which straddles the kink at the borrowing
+constraint), so a household that stays at the constraint has an MPC of
+exactly 1 and one that leaves it has the MPC of that partial step.
+}
 \examples{
 inc <- hank_income_rouwenhorst(0.9, 0.7, 3)
 ag  <- hank_asset_grid(100, 60, 0)

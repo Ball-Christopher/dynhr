@@ -54,11 +54,100 @@
   if (!is.null(need) && isTRUE(as.integer(need) >= 0L))
     .dynhr_warn("tpf_run_period: U_mutation columns exhausted (have ",
       as.integer(res$u_mut_have_cols), ", need column ",
-      as.integer(need) + 1L, "); fell back to fresh RNG draws. Increase ",
-      "max_stages_u or n_mh in max_stages_u.",
+      as.integer(need) + 1L, "); fell back to fresh RNG draws (not replayable from the returned ",
+      "buffer; matters only for CPM). Increase max_stages_u to suppress.",
     once = TRUE, key = "u_mut_exhausted")
   invisible(NULL)
 }
+
+
+#' Next tempering level for one TPF stage (Review 35 / F5)
+#'
+#' Wraps \code{.smc_next_lambda()} (left untouched for SMC). Its absolute
+#' bisection tolerance (1e-8) returns \code{phi_curr} itself whenever the
+#' admissible step is smaller than that, so a sharply concentrated likelihood
+#' made the stage loop apply zero increments until the cap and then score the
+#' period with a finite fake. The linear bisection is kept (bit-identical)
+#' whenever it resolves a step of at least 1e-6; below that the step is searched
+#' on the LOG scale (any representable step is resolved). Mirrors
+#' \code{next_phi_cpp()} in src/tpf_propagate.cpp.
+#'
+#' @return The next phi, strictly greater than \code{phi_curr}; or
+#'   \code{phi_curr} itself when no strictly larger phi keeps the incremental
+#'   ESS at the target (the caller MUST treat that as a failure).
+#' @noRd
+.tpf_next_phi <- function(log_liks, phi_curr, ess_target, N) {
+  target_ess <- ess_target * N
+  ess_at <- function(delta) {
+    e <- .smc_ess(delta * log_liks)
+    if (is.finite(e)) e else NA_real_
+  }
+  e1 <- ess_at(1 - phi_curr)
+  if (isTRUE(e1 >= target_ess)) return(1)
+  lo <- phi_curr; hi <- 1
+  for (iter in 1:50) {
+    mid <- (lo + hi) / 2
+    e <- ess_at(mid - phi_curr)
+    if (isTRUE(e > target_ess)) lo <- mid else hi <- mid
+    if (hi - lo < 1e-8) break
+  }
+  if (lo - phi_curr >= 1e-6) return(lo)
+  dmax <- 1 - phi_curr
+  llo <- log(dmax) - 700; lhi <- log(dmax)
+  if (!isTRUE(ess_at(exp(llo)) >= target_ess)) return(phi_curr)
+  for (iter in 1:80) {
+    mid <- (llo + lhi) / 2
+    if (isTRUE(ess_at(exp(mid)) >= target_ess)) llo <- mid else lhi <- mid
+  }
+  nxt <- phi_curr + exp(llo)
+  if (!(nxt > phi_curr)) return(phi_curr)
+  nxt
+}
+
+
+#' Refuse a model with declared shock skewness in a Gaussian-shock filter
+#'
+#' The particle filters draw Gaussian shocks, so their likelihood is the same
+#' whatever \code{skew <shock>} says. A skewness that is non-zero at
+#' \code{params}, or that is estimated (a \code{skew <shock>} prior), is
+#' therefore refused.
+#' @noRd
+.refuse_shock_skew <- function(model, params, prior_names, caller) {
+  exo   <- model$varexo_names
+  alpha <- .get_shock_skewness(model, exo, params)
+  estimated <- unlist(lapply(prior_names, .skew_shock))
+  bad <- exo[alpha != 0 | exo %in% estimated]
+  if (length(bad))
+    .dynhr_abort(
+      caller, ": the model declares skewness for shock(s) ",
+      paste(bad, collapse = ", "), ", but this particle filter draws Gaussian ",
+      "shocks and would ignore it. Use likelihood = \"pskf\" (or ",
+      "make_log_posterior_pskf_order2()), or remove the `skew` declaration.",
+      class = "dynhr_error_inapplicable_argument")
+  invisible(NULL)
+}
+
+#' Stop at factory time when the model was compiled to too low an order
+#'
+#' Without this the per-draw higher-order solve fails for every theta, and the
+#' target is \code{-Inf} everywhere with no message.
+#' @noRd
+.require_compiled_order <- function(compiled, need, caller) {
+  have <- compiled$dynamic$max_order
+  if (!is.null(have) && have < need)
+    .dynhr_abort(
+      caller, ": order 3 needs derivatives the model was not compiled with ",
+      "(max_order = ", have, "). Re-run compile_model(model, max_order = ",
+      need, "L).",
+      class = "dynhr_error_invalid_argument")
+  invisible(NULL)
+}
+
+
+#' Failure record for a TPF period that did not reach phi = 1
+#' @noRd
+.tpf_failure <- function(reason, phi, ess, stages)
+  list(reason = reason, phi_last = phi, ess_last = ess, n_stages = stages)
 
 
 ## ---- Bit-identical vectorized Kronecker helper ----------------------------
@@ -88,6 +177,103 @@
 .tpf_kron2 <- function(A, B, idx) {
   A[idx$ia, , drop = FALSE] * B[idx$ib, , drop = FALSE]
 }
+
+
+## ---- Mutation proposal ---------------------------------------------------
+##
+## All in whitened shock units (e = L_e z, z ~ N(0, I) a priori). The move for
+## particle i is z' = M_i + sqrt(1 - s^2) (z_i - M_i) + s L xi, xi ~ N(0, I).
+## It leaves N(M_i, L L') invariant, so the acceptance ratio is the likelihood
+## ratio times N(z'; 0, I) / N(z'; M_i, L L') over the same at z_i. M_i and L
+## are fitted to the resampled cloud once per stage, before any particle moves.
+## Mirrored in src/tpf_propagate.cpp.
+
+#' Cholesky factor, or NULL when a pivot is not positive
+#' @noRd
+.tpf_chol <- function(A) {
+  n <- nrow(A)
+  L <- matrix(0, n, n)
+  for (j in seq_len(n)) {
+    before <- seq_len(j - 1L)
+    d <- A[j, j] - sum(L[j, before]^2)
+    if (!isTRUE(d > 0)) return(NULL)
+    L[j, j] <- sqrt(d)
+    if (j < n) {
+      after <- (j + 1L):n
+      L[after, j] <- (A[after, j] -
+                        L[after, before, drop = FALSE] %*% L[j, before]) / L[j, j]
+    }
+  }
+  L
+}
+
+#' Fit the TPF mutation proposal to an equally weighted particle cloud
+#'
+#' \code{M_i} is the linear regression of the whitened shocks on the particle's
+#' predicted observation without the period shock, so the proposal follows both
+#' where the data have pushed the shocks and how that depends on the ancestor
+#' state. \code{L t(L)} is 1.5 times the residual covariance: without the
+#' inflation the cloud falls behind the moving tempered target. When the cloud
+#' cannot support the fit (too few particles, non-finite moments, a failed
+#' Cholesky) the proposal is centred on the prior: \code{M = 0}, \code{L = I},
+#' i.e. preconditioned Crank-Nicolson with step at most 0.5.
+#'
+#' @param z n_e x N whitened shocks.
+#' @param u n_obs x N predicted observations without the period shock.
+#' @return list(M = n_e x N centres, L, Linv = its inverse, cap = largest step,
+#'   fitted = FALSE for the prior-centred fallback).
+#' @noRd
+.tpf_mutation_fit <- function(z, u) {
+  n_e <- nrow(z); N <- ncol(z); n_obs <- nrow(u)
+  prior <- list(M = matrix(0, n_e, N), L = diag(n_e), Linv = diag(n_e),
+                cap = 0.5, fitted = FALSE)
+  if (N <= n_obs + n_e + 2L || !all(is.finite(z)) || !all(is.finite(u)))
+    return(prior)
+  ## Regressors in correlation form (scale free); one that does not vary
+  ## beyond rounding is dropped rather than standardised into noise.
+  uc <- u - rowMeans(u)
+  sd_u <- sqrt(rowSums(uc^2) / N)
+  flat <- !(sd_u > 1e-10 * apply(abs(u), 1L, max))
+  uc[flat, ] <- 0
+  sd_u[flat] <- 1
+  us <- uc / sd_u
+  zm <- rowMeans(z)
+  C <- tcrossprod(us) / N
+  diag(C) <- diag(C) + 1e-8
+  Lc <- .tpf_chol(C)
+  if (is.null(Lc)) return(prior)
+  B <- t(backsolve(t(Lc), forwardsolve(Lc, tcrossprod(us, z - zm) / N)))
+  M <- zm + B %*% us
+  V <- 1.5 * tcrossprod(z - M) / N
+  diag(V) <- diag(V) + 1e-10
+  L <- .tpf_chol(V)
+  if (is.null(L) || !all(is.finite(M)) || !all(is.finite(L))) return(prior)
+  list(M = M, L = L, Linv = forwardsolve(L, diag(n_e)), cap = 1,
+       fitted = TRUE)
+}
+
+#' One mutation proposal and the prior/proposal part of its log acceptance
+#' @noRd
+.tpf_mutation_move <- function(z, m, fit, s, xi) {
+  z_new <- m + sqrt(1 - s^2) * (z - m) + s * as.numeric(fit$L %*% xi)
+  log_q <- function(v)
+    -0.5 * sum(v^2) + 0.5 * sum((fit$Linv %*% (v - m))^2)
+  list(z = z_new, log_ratio = log_q(z_new) - log_q(z))
+}
+
+#' Next step size of the TPF mutation
+#'
+#' Each period starts at \code{s = 1} (an independence draw from the fitted
+#' proposal). After a stage with acceptance below 0.4 \code{s} shrinks; above,
+#' it recovers, up to \code{cap}.
+#'
+#' @param s Step size used in the last mutation stage.
+#' @param accept_rate Share of its proposals that were accepted.
+#' @param cap Largest step for the proposal in use.
+#' @return The step size for the next mutation stage.
+#' @noRd
+.tpf_next_step <- function(s, accept_rate, cap)
+  min(cap, max(1e-4, s * exp(2 * (accept_rate - 0.4))))
 
 
 ## ---- Pure-R propagation kernels ------------------------------------------
@@ -541,11 +727,12 @@
 #' @param me_variance Scalar > 0.
 #' @param ess_target  ESS target fraction (default 0.5).
 #' @param n_mh        Herbst & Schorfheide (2019) mutation steps per phi
-#'   stage (default 1). Each step proposes a fresh period-t shock
-#'   \code{e' ~ N(0, Sigma_e)} (an independence proposal) with the
-#'   ancestor state \code{s_{t-1}} held FIXED, and accepts with ratio
-#'   \code{phi_curr * (loglik(e') - loglik(e))}. The state is never moved
-#'   by mutation.
+#'   stage (default 1). Each step moves the period-t shock by a proposal fitted
+#'   to the particle cloud (see \code{.tpf_mutation_fit()}) with the ancestor
+#'   state \code{s_{t-1}} held FIXED, and accepts by Metropolis-Hastings
+#'   against the \code{phi_curr}-tempered target. The state is never moved
+#'   by mutation. When \code{n_mh > 0} every tempering stage resamples and
+#'   mutates.
 #' @param use_rcpp    Logical; use C++ propagation if TRUE.
 #' @param backend     Character; \code{"cpp"} (default, uses the C++ period
 #'   loop when compiled) or \code{"R"} (pure-R reference path).  When
@@ -563,8 +750,11 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
                             U_normals  = NULL,   # CPM: n_e x N standard normals, or NULL
                             U_resample = NULL,   # CPM: scalar z ~ N(0,1) for phi=1 uniform
                                                  #      (u = pnorm(z)); NULL -> draw from RNG
-                            U_mid      = NULL,   # CPM legacy: K-vector z_k ~ N(0,1) for mid-stage
-                                                 #      resampling uniforms; never fires in practice
+                            U_mid      = NULL,   # CPM: K-vector z_k ~ N(0,1) for mid-stage
+                                                 #      resampling uniforms (u = pnorm(z_k)); mid-stage
+                                                 #      resamples DO fire when carried weights push the
+                                                 #      ESS below target. NULL -> draw from RNG
+                            max_stages = 200L,   # hard cap on tempering stages (F5)
                             U_mutation = NULL) { # CPM Option A: pre-drawn mutation noise.
                                                  #   (n_2s+n_e+1) x (max_stages_u*n_mh*N) matrix.
                                                  #   NULL -> draw from RNG (bit-identical to pre-Option-A)
@@ -574,6 +764,14 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
   n_e  <- nrow(Sigma_e)
   n_2s <- 2L * n_s
   n_obs <- nrow(ZZ)
+
+  ## F6: an NA resampling slot means "not captured" (the legacy priming call
+  ## and fully-missing periods store NA_real_). It is NOT a z of NA: the
+  ## sorted-resampling arithmetic below would error on it (pure R) or clamp it
+  ## to a degenerate uniform (C++). Treat it exactly like NULL.
+  if (!is.null(U_resample) && (length(U_resample) != 1L || is.na(U_resample)))
+    U_resample <- NULL
+  if (!is.null(U_mid) && anyNA(U_mid)) U_mid <- NULL
 
   ## mixed blocks contracted as (e %x% x): see MIXED-BLOCK LAYOUT CONVENTION
   dr2 <- .with_mixed_layout(dr2, "u_slow")
@@ -609,7 +807,7 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
       me_variance = me_variance,
       ess_target  = ess_target,
       n_mh        = as.integer(n_mh),
-      max_stages  = 200L,
+      max_stages  = as.integer(max_stages),
       U_normals   = U_normals,  # CPM: NULL -> draw internally (bit-identical to pre-CPM)
       U_resample  = U_resample, # CPM: NULL -> draw from RNG (bit-identical to pre-CPM)
       U_mid       = U_mid,      # CPM legacy: NULL -> draw from RNG for mid-stage (bit-identical)
@@ -630,11 +828,15 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
     z_res <- res_cpp$z_resample_used
     if (!is.null(z_res) && length(z_res) == 1L && is.nan(z_res))
       z_res <- NA_real_
+    fail <- if (isFALSE(res_cpp$tempering_ok))
+      .tpf_failure(res_cpp$fail_reason, res_cpp$phi_last, res_cpp$ess_last,
+                   res_cpp$n_stages) else NULL
     return(list(particles        = res_cpp$particles,
                 log_lik_contrib  = res_cpp$log_lik_contrib,
                 U_used           = res_cpp$U_used,
                 z_resample_used  = z_res,
-                u_mid_slots_used = res_cpp$u_mid_slots_used))
+                u_mid_slots_used = res_cpp$u_mid_slots_used,
+                failure          = fail))
   }
 
   ## ---- Pure-R fallback (reference path) ------------------------------------
@@ -685,11 +887,19 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
   log_lik_contrib <- 0           # accumulator for log p(y_t | Y_{1:t-1})
   u_mid_idx_R     <- 1L          # CPM: next U_mid slot index to consume (1-based in R)
 
-  max_stages <- 200L
+  failure    <- NULL   # F5: set when tempering cannot reach phi = 1
+  z_cur      <- z_mat_R   # whitened shocks of the current cloud (e = L_e z)
+  step_s     <- 1         # mutation step size, see .tpf_next_step()
   for (stage in seq_len(max_stages)) {
 
-    ## Find next phi by bisection: ESS(delta_phi * log_liks) = ess_target * N
-    phi_next <- .smc_next_lambda(log_liks, phi_curr, ess_target, N)
+    ## Find next phi: ESS(delta_phi * log_liks) = ess_target * N (F5: strict
+    ## progress, log-scale step search; failure = no progress)
+    phi_next <- .tpf_next_phi(log_liks, phi_curr, ess_target, N)
+    if (phi_next >= 1 - 1e-10) phi_next <- 1
+    if (!(phi_next > phi_curr)) {
+      failure <- .tpf_failure("no_progress", phi_curr, .smc_ess(log_w), stage - 1L)
+      break
+    }
 
     ## Incremental weight update
     delta_phi <- phi_next - phi_curr
@@ -747,9 +957,12 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
       break
     }
 
-    ## -- Resample if ESS below threshold -----------------------------------
+    ## -- Resample: at every stage that mutates (H&S 2019 Algorithm 1), else
+    ## -- only when the ESS is below threshold --------------------------------
+    ## The phi search keeps the INCREMENTAL ESS just above the target, so an
+    ## ESS trigger alone resampled (and mutated) only every other stage.
     resampled <- FALSE
-    if (ess < ess_target * N) {
+    if ((n_mh > 0L && N > 1L) || ess < ess_target * N) {
       ## CPM path: use pre-drawn U_mid z slot for sorted systematic resample
       if (!is.null(U_mid) && u_mid_idx_R <= length(U_mid)) {
         z_k       <- U_mid[[u_mid_idx_R]]
@@ -778,6 +991,7 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
       }
       particles <- particles[, idx, drop = FALSE]
       shocks    <- shocks[, idx, drop = FALSE]
+      z_cur     <- z_cur[, idx, drop = FALSE]
       log_liks  <- log_liks[idx]   ## resample log_liks to keep in sync
       log_w     <- rep(0, N)
       w_norm    <- rep(1 / N, N)
@@ -786,22 +1000,19 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
 
     ## -- RWMH mutation over (2*n_s + n_e)-dimensional (s_{t-1}, e_t) space -
     ## Target: phi_curr-tempered measurement density p_phi(y_t | s_{t-1}, e_t)
-    ## Proposal: random walk on s_{t-1} (cloud covariance) + new e_t draw.
-    ## For simplicity we resample the shock e_t independently from N(0,Sigma_e)
-    ## at each MH step (this is valid since shocks are independent of the state
-    ## and the target distribution over e_t is the mixture of the measurement
-    ## likelihood and the prior N(0, Sigma_e)).
+    ## s_{t-1} stays fixed; only e_t moves.
+    ## The shock proposal is fitted to the resampled cloud, see
+    ## .tpf_mutation_fit().
     ## Mutation is an MCMC move targeting the phi_curr-tempered density and
     ## is only valid when the particle set is equally weighted -- i.e.
     ## immediately after a resample (H&S 2019 Algorithm 1: resample, THEN
     ## mutate). Mutating a weighted cloud and resetting log_w to uniform
     ## would silently discard the weights.
     ## Herbst & Schorfheide (2019): mutate ONLY the period-t shock e_t with
-    ## the ancestor state s_{t-1} FIXED. An independence proposal
-    ## e' ~ N(0, Sigma_e) (via L_e below) has acceptance ratio exactly
-    ## phi_curr * (loglik(e') - loglik(e)) -- the formula already used
-    ## here. Randomly walking the state (the old behaviour) drops the
-    ## filtering density p(s_{t-1}|Y_{1:t-1}) that lives only in the
+    ## the ancestor state s_{t-1} FIXED. The acceptance ratio is
+    ## phi_curr * (loglik(e') - loglik(e)) plus the prior/proposal correction
+    ## of .tpf_mutation_move(). Randomly walking the state (the
+    ## old behaviour) drops the filtering density p(s_{t-1}|Y_{1:t-1}) that lives only in the
     ## resampled cloud, breaking kernel invariance for the tempered target
     ## and biasing the likelihood estimate upward (increasing with n_mh).
     ## z_s is still drawn/consumed below (RNG/CPM stream compatibility)
@@ -822,10 +1033,17 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
       u_mut_ncols   <- if (has_u_mut) ncol(U_mutation) else 0L
       stage0        <- stage - 1L   # C++ 0-based stage index
       u_mut_warned  <- FALSE        # once-per-period exhaustion warning
+      n_acc         <- 0L
+      x_sum <- particles[seq_len(n_s), , drop = FALSE] +
+        particles[n_s + seq_len(n_s), , drop = FALSE]
+      fit           <- .tpf_mutation_fit(z_cur, ZZ %*% x_sum)
+      s_used        <- min(step_s, fit$cap)
 
       for (i in seq_len(N)) {
         s_i   <- particles[, i]
         e_i   <- shocks[, i]
+        z_i   <- z_cur[, i]
+        m_i   <- fit$M[, i]
         e_mat <- matrix(e_i, nrow = n_e, ncol = 1L)
         s_mat <- matrix(s_i, nrow = n_2s, ncol = 1L)
         tlp_i <- phi_curr *
@@ -861,7 +1079,9 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
           ## Ancestor state fixed (H&S 2019); z_s drawn above but unused --
           ## keeps the mutation-buffer layout / RNG stream bit-identical.
           s_prop  <- s_i
-          e_prop  <- as.numeric(L_e %*% z_e)   # resample shock
+          move    <- .tpf_mutation_move(z_i, m_i, fit, s_used, z_e)
+          z_prop  <- move$z
+          e_prop  <- as.numeric(L_e %*% z_prop)
           e_mat_p <- matrix(e_prop, nrow = n_e, ncol = 1L)
           s_mat_p <- matrix(s_prop, nrow = n_2s, ncol = 1L)
           tlp_p   <- phi_curr *
@@ -869,15 +1089,19 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
                                 d_obs, ghss_obs, me_variance, phi = 1.0,
                                 hxx_obs = hxx_obs_h, hxu_obs = hxu_obs_h,
                                 huu_obs = huu_obs_h, idx = idx_kw)[1L]
-          if (is.finite(tlp_p) && log_u < tlp_p - tlp_i) {
+          if (is.finite(tlp_p) && log_u < tlp_p - tlp_i + move$log_ratio) {
             s_i   <- s_prop
             e_i   <- e_prop
+            z_i   <- z_prop
             tlp_i <- tlp_p
+            n_acc <- n_acc + 1L
           }
         }
         particles[, i] <- s_i
         shocks[, i]    <- e_i
+        z_cur[, i]     <- z_i
       }
+      step_s <- .tpf_next_step(s_used, n_acc / (N * n_mh), fit$cap)
 
       ## Recompute full log-likelihoods after mutation
       log_liks <- .tpf_log_weights_R(particles, y_t, ZZ, DD, shocks,
@@ -888,6 +1112,12 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
       log_w  <- rep(0, N)
     }
   }  # end phi loop
+
+  ## F5: the loop must END at phi = 1; the stage cap (or a stalled step) used
+  ## to fall through to propagation and a finite fake contribution.
+  if (is.null(failure) && !(phi_curr >= 1 - 1e-10))
+    failure <- .tpf_failure("stage_cap", phi_curr, .smc_ess(log_w), max_stages)
+  if (!is.null(failure)) log_lik_contrib <- -Inf
 
   ## -- Step 3: propagate pre-state particles to period-t state -------------
   ## Use the (possibly resampled/mutated) (s_{t-1}, e_t) pairs to produce s_t.
@@ -910,7 +1140,8 @@ tpf_run_period <- function(particles, y_t, dr2, Sigma_e, L_e,
        log_lik_contrib  = log_lik_contrib,
        U_used           = z_mat_R,              # CPM: shock normals used (pre-L_e)
        z_resample_used  = z_resample_used_R,    # CPM: z for phi=1 uniform (NA if non-CPM)
-       u_mid_slots_used = u_mid_idx_R - 1L)     # CPM: mid-stage slots consumed
+       u_mid_slots_used = u_mid_idx_R - 1L,     # CPM: mid-stage slots consumed
+       failure          = failure)              # F5: NULL, or why phi = 1 was not reached
 }
 
 
@@ -951,12 +1182,18 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
                              U_normals  = NULL,
                              U_resample = NULL,
                              U_mid      = NULL,
+                             max_stages = 200L,
                              U_mutation = NULL) {
 
   N    <- ncol(particles)
   n_s  <- ncol(ZZ)
   n_e  <- nrow(Sigma_e)
   n_3s <- 3L * n_s
+
+  ## F6: NA resampling slots mean "not captured" (see tpf_run_period).
+  if (!is.null(U_resample) && (length(U_resample) != 1L || is.na(U_resample)))
+    U_resample <- NULL
+  if (!is.null(U_mid) && anyNA(U_mid)) U_mid <- NULL
 
   ## mixed blocks contracted as (e %x% x): see MIXED-BLOCK LAYOUT CONVENTION
   dr3 <- .with_mixed_layout(dr3, "u_slow")
@@ -1023,10 +1260,17 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
   log_lik_contrib   <- 0
   u_mid_idx_R       <- 1L
 
-  max_stages <- 200L
+  failure    <- NULL   # F5: set when tempering cannot reach phi = 1
+  z_cur      <- z_mat_R   # whitened shocks of the current cloud (e = L_e z)
+  step_s     <- 1         # mutation step size, see .tpf_next_step()
   for (stage in seq_len(max_stages)) {
 
-    phi_next  <- .smc_next_lambda(log_liks, phi_curr, ess_target, N)
+    phi_next  <- .tpf_next_phi(log_liks, phi_curr, ess_target, N)
+    if (phi_next >= 1 - 1e-10) phi_next <- 1
+    if (!(phi_next > phi_curr)) {
+      failure <- .tpf_failure("no_progress", phi_curr, .smc_ess(log_w), stage - 1L)
+      break
+    }
     delta_phi <- phi_next - phi_curr
     inc_log_w <- delta_phi * log_liks
     log_w_new <- log_w + inc_log_w
@@ -1070,9 +1314,12 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
       break
     }
 
-    ## -- Resample if ESS below threshold -----------------------------------
+    ## -- Resample: at every stage that mutates (H&S 2019 Algorithm 1), else
+    ## -- only when the ESS is below threshold --------------------------------
+    ## The phi search keeps the INCREMENTAL ESS just above the target, so an
+    ## ESS trigger alone resampled (and mutated) only every other stage.
     resampled <- FALSE
-    if (ess < ess_target * N) {
+    if ((n_mh > 0L && N > 1L) || ess < ess_target * N) {
       if (!is.null(U_mid) && u_mid_idx_R <= length(U_mid)) {
         z_k         <- U_mid[[u_mid_idx_R]]
         u_mid_idx_R <- u_mid_idx_R + 1L
@@ -1098,6 +1345,7 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
       }
       particles <- particles[, idx, drop = FALSE]
       shocks    <- shocks[, idx, drop = FALSE]
+      z_cur     <- z_cur[, idx, drop = FALSE]
       log_liks  <- log_liks[idx]
       log_w     <- rep(0, N)
       w_norm    <- rep(1 / N, N)
@@ -1118,10 +1366,18 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
       u_mut_ncols   <- if (has_u_mut) ncol(U_mutation) else 0L
       stage0        <- stage - 1L
       u_mut_warned  <- FALSE        # once-per-period exhaustion warning
+      n_acc         <- 0L
+      x_sum <- particles[seq_len(n_s), , drop = FALSE] +
+        particles[n_s + seq_len(n_s), , drop = FALSE] +
+        particles[2L * n_s + seq_len(n_s), , drop = FALSE]
+      fit           <- .tpf_mutation_fit(z_cur, ZZ %*% x_sum)
+      s_used        <- min(step_s, fit$cap)
 
       for (i in seq_len(N)) {
         s_i   <- particles[, i]
         e_i   <- shocks[, i]
+        z_i   <- z_cur[, i]
+        m_i   <- fit$M[, i]
         e_mat <- matrix(e_i, nrow = n_e, ncol = 1L)
         s_mat <- matrix(s_i, nrow = n_3s, ncol = 1L)
         tlp_i <- phi_curr *
@@ -1160,7 +1416,9 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
           ## Ancestor state fixed (H&S 2019); z_s drawn above but unused --
           ## keeps the mutation-buffer layout / RNG stream bit-identical.
           s_prop  <- s_i
-          e_prop  <- as.numeric(L_e %*% z_e)
+          move    <- .tpf_mutation_move(z_i, m_i, fit, s_used, z_e)
+          z_prop  <- move$z
+          e_prop  <- as.numeric(L_e %*% z_prop)
           e_mat_p <- matrix(e_prop, nrow = n_e, ncol = 1L)
           s_mat_p <- matrix(s_prop, nrow = n_3s, ncol = 1L)
           tlp_p   <- phi_curr *
@@ -1172,15 +1430,19 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
                                  hxuu_obs = hxuu_obs_h, hxxx_obs = hxxx_obs_h,
                                  huuu_obs = huuu_obs_h, huss_obs = huss_obs_h,
                                  idx = idx_kw)[1L]
-          if (is.finite(tlp_p) && log_u < tlp_p - tlp_i) {
+          if (is.finite(tlp_p) && log_u < tlp_p - tlp_i + move$log_ratio) {
             s_i   <- s_prop
             e_i   <- e_prop
+            z_i   <- z_prop
             tlp_i <- tlp_p
+            n_acc <- n_acc + 1L
           }
         }
         particles[, i] <- s_i
         shocks[, i]    <- e_i
+        z_cur[, i]     <- z_i
       }
+      step_s <- .tpf_next_step(s_used, n_acc / (N * n_mh), fit$cap)
 
       log_liks <- .tpf_log_weights3_R(particles, y_t, ZZ, DD, shocks,
                                        d_obs, ghss_obs, ZZ_xss, ghs3_obs,
@@ -1194,6 +1456,12 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
     }
   }  # end phi loop
 
+  ## F5: the loop must END at phi = 1; the stage cap (or a stalled step) used
+  ## to fall through to propagation and a finite fake contribution.
+  if (is.null(failure) && !(phi_curr >= 1 - 1e-10))
+    failure <- .tpf_failure("stage_cap", phi_curr, .smc_ess(log_w), max_stages)
+  if (!is.null(failure)) log_lik_contrib <- -Inf
+
   ## -- Step 3: propagate pre-state particles to period-t state -------------
   particles_new <- .tpf_propagate3_R(particles, shocks,
                                       hx, hu, hxx, hxu, huu, hss,
@@ -1204,7 +1472,8 @@ tpf_run_period3 <- function(particles, y_t, dr3, Sigma_e, L_e,
        log_lik_contrib  = log_lik_contrib,
        U_used           = z_mat_R,
        z_resample_used  = z_resample_used_R,
-       u_mid_slots_used = u_mid_idx_R - 1L)
+       u_mid_slots_used = u_mid_idx_R - 1L,
+       failure          = failure)
 }
 
 
@@ -1474,17 +1743,39 @@ tpf_loglik_sd_preflight <- function(log_post_fn, theta, K = 30L,
 #' @param me_variance Measurement error variance (scalar, must be > 0).
 #'   This is the TPF tempering instrument; me_variance = 0 is not allowed.
 #' @param n_particles Number of particles (default 1000).
-#' @param ess_target  ESS resampling threshold as fraction of N (default 0.5).
+#' @param ess_target  ESS resampling threshold as fraction of N (default 0.5),
+#'   strictly between 0 and 1.
 #' @param n_mh        Herbst & Schorfheide (2019) mutation steps per phi
-#'   stage (default 1); each step is an independence proposal on the
-#'   period-t shock only (ancestor state fixed) -- see the internal
-#'   \code{tpf_run_period()} mutation step.
+#'   stage (default 1); each step is a Metropolis-Hastings move of the period-t
+#'   shock only (ancestor state fixed). In whitened units the proposal is
+#'   \code{z_new = M + sqrt(1 - s^2) (z - M) + s L xi}: \code{M} is the regression
+#'   of the particles' shocks on their predicted observations and \code{L t(L)}
+#'   1.5 times the residual covariance, both refitted at every tempering stage.
+#'   The step \code{s} starts at 1 each period and shrinks while acceptance is
+#'   below 0.4. With too few particles for the fit the proposal is centred on
+#'   the shock prior with \code{s <= 0.5}. When \code{n_mh > 0} every stage
+#'   resamples and mutates. The adaptive tempering and the fitted proposal make
+#'   the likelihood estimate consistent but not exactly unbiased: the bias in
+#'   the likelihood shrinks roughly as \code{1 / n_particles}. Data far from
+#'   the model's forecast (outliers) still raise the variance: raise
+#'   \code{n_mh} or \code{n_particles}.
 #' @param seed        Integer RNG seed for reproducibility (NULL = no fixed seed).
 #' @param system_priors Optional system priors list (see \code{\link{sp_irf}}).
-#' @param max_stages_u  Maximum number of tempering stages per observation
-#'   (default 16).  The filter raises phi from 0 to 1 in at most this many
-#'   steps; a smaller value speeds up the filter at the cost of coarser
-#'   tempering.
+#' @param max_stages_u  Capacity, in tempering stages, of the per-period
+#'   mutation-noise buffer (default 16).  It does NOT cap tempering: the
+#'   filter raises phi from 0 to 1 in as many adaptive stages as the ESS
+#'   target needs, up to a fixed internal limit of 200.  The buffer holds
+#'   \code{max_stages_u * n_mh * n_particles} standard-normal draws per
+#'   period; it is drawn and returned in the auxiliary state only for the
+#'   correlated pseudo-marginal (CPM) sampler (\code{rwmh_cpm()} calls the
+#'   closure with \code{capture_U = TRUE}), so CPM can replay the mutation
+#'   noise.  Ordinary evaluation draws mutation noise on demand.  A period
+#'   that needs more than \code{max_stages_u} stages draws the extra mutation
+#'   noise fresh from the RNG (once-per-session warning
+#'   \code{u_mut_exhausted}); those draws are not in the returned buffer, so
+#'   that period's mutations cannot be replayed from it alone.  Raise it when
+#'   the warning fires under CPM; lowering it saves memory but does not
+#'   coarsen tempering.  Outside CPM the warning is harmless.
 #' @param order  Integer, \code{2L} (default) or \code{3L}: perturbation order
 #'   of the pruned state space the particles live on.  \code{2L} is the
 #'   original (C++-accelerated) path and is byte-identical to previous
@@ -1589,6 +1880,17 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
   }
   order  <- as.integer(order)
   order3 <- (order == 3L)
+  if (order3)
+    .require_compiled_order(compiled, 2L, "make_log_posterior_tpf")
+  .refuse_shock_skew(model, NULL, prior_spec$name, "make_log_posterior_tpf")
+  arg_problem <- c(
+    .smc_unit_problem(ess_target, "ess_target", 0, 1),
+    .smc_whole_problem(n_mh, "n_mh", 0L),
+    .smc_whole_problem(max_stages_u, "max_stages_u", 1L))
+  if (length(arg_problem))
+    .dynhr_abort("make_log_posterior_tpf: ",
+                 paste(arg_problem, collapse = " "),
+                 class = "dynhr_error_invalid_argument")
   ## Note: U_list is an argument to the INNER function (not captured here),
   ## which avoids rebuilding the outer closure on every CPM MCMC step.
 
@@ -1636,6 +1938,8 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
 
     ## ---- Higher-order perturbation (per-draw, expensive) ----------------
     Sigma_e <- .get_shock_cov(model, model$varexo_names, params)
+    ## a `skew` expression can be zero at the calibration and not at theta
+    .refuse_shock_skew(model, params, NULL, "make_log_posterior_tpf")
     if (order3) {
       ## Pruned ORDER-3 state space: full third-order solve (includes the
       ## sigma-cross terms ghxss/ghuss via solve_perturbation's order-3 path).
@@ -1661,7 +1965,7 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
   ## solve, the -Inf shapes, the tempering) lives in the shared builder,
   ## R/posterior-closure.R.
   tpf_loglik <- function(sol, params, ss, theta, me_floor_check,
-                         U_list = NULL, ...) {
+                         U_list = NULL, capture_U = FALSE, ...) {
     ## sol$dr2 is the ORDER-3 rule when order3 = TRUE (x_slow mixed blocks);
     ## every kernel below (R and C++) contracts them as (e %x% x): see
     ## MIXED-BLOCK LAYOUT CONVENTION
@@ -1774,8 +2078,11 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
     ##     Column layout: stage*(n_mh*N) + step*N + particle (0-based).
     ##     Row layout: [0,n_2s) = z_s, [n_2s,n_2s+n_e) = z_e, n_2s+n_e = z_u (for log_u).
     ##     When n_mh == 0: NULL (mutation never fires, mutation buffer unused).
-    ##   (Legacy: was K-vector z_k for mid-stage resamples; repurposed since
-    ##    mid-stage resamples never fire in practice (u_mid_slots_used==0).)
+    ##   Slots (3T+2)..(4T+1): per-period mid-stage resampling z K-vectors
+    ##     (K = max_stages_u; u = pnorm(z)). Mid-stage resamples DO fire --
+    ##     whenever the carried weights push the ESS below target -- so under
+    ##     CPM they are captured here (Review 35 / F6) and replayed exactly.
+    ##     Absent in the legacy 3T+1 layout (-> fresh RNG draws, as before).
     ## When U_list is NULL: all randomness drawn internally (standard path).
     ## Backward compatibility: if length(U_list) == 2T+1 (legacy layout),
     ## mutation buffer slots are treated as NULL (no CRN for mutation, fresh draws).
@@ -1790,6 +2097,9 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
     mut_buf_rows <- n_st + n_e + 1L
     mut_buf_cols <- as.integer(max_stages_u) * as.integer(n_mh) * N
     has_mutation <- (n_mh > 0L)
+    ## Mid-stage resampling slots per period (one z per stage, like the
+    ## mutation buffer's stage capacity).
+    K_mid <- as.integer(max_stages_u)
 
     if (is.null(P0)) {
       ## No stationary initial covariance exists (solve_lyapunov returned NaN
@@ -1889,7 +2199,8 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
     ## slots (2T+2)..(3T+1) = Option A mutation noise matrices (NULL when n_mh=0).
     loglik     <- 0
     ## U_realized: (3T+1)-element list; same layout as U_list.
-    U_realized <- vector("list", 3L * T_obs + 1L)
+    U_realized <- vector("list", 4L * T_obs + 1L)
+    tpf_failure <- NULL   # F5: first period whose tempering could not reach phi = 1
     U_realized[[1L]] <- U_init_used
 
     for (t in seq_len(T_obs)) {
@@ -1932,12 +2243,27 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
         }
         U_realized[[t + 1L]]         <- z_mat_na
         U_realized[[T_obs + 1L + t]] <- NA_real_
+        ## Mid-stage slot: no resampling happens in a fully-missing period.
+        U_realized[[3L * T_obs + 1L + t]] <- rep(NA_real_, K_mid)
         next
       }
 
       ## Slot T_obs+1+t = period-t phi=1 resampling z scalar
       U_resample_t <- if (!is.null(U_list) && length(U_list) > T_obs + 1L)
                         U_list[[T_obs + 1L + t]] else NULL
+      ## Slot 3T+1+t = period-t mid-stage resampling z K-vector (4T+1 layout)
+      U_mid_t <- if (!is.null(U_list) && length(U_list) > 3L * T_obs + 1L)
+                   U_list[[3L * T_obs + 1L + t]] else NULL
+      ## F6: the CPM priming call (capture_U, no U_list) must evaluate the
+      ## likelihood with EXACTLY the draws it returns for replay: pre-draw the
+      ## phi=1 and mid-stage resampling normals (they used to be drawn inside
+      ## the kernel on the unsorted path and left NA in the returned list, so
+      ## the initial log posterior was computed on a different resampling path
+      ## than every later replay).
+      if (capture_U && is.null(U_list)) {
+        U_resample_t <- rnorm(1L)
+        U_mid_t      <- rnorm(K_mid)
+      }
       ## Slot 2*T_obs+1+t = Option A mutation noise matrix.
       ## When U_list is NULL or absent: pre-draw fresh mutation buffer if n_mh > 0.
       ## When U_list has this slot: use it (CPM path, matrix with correlated draws).
@@ -1946,8 +2272,9 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
         slot <- U_list[[2L * T_obs + 1L + t]]
         ## Legacy: if slot is a K-vector (not a matrix), treat as NULL (pre-Option-A)
         if (!is.null(slot) && is.matrix(slot)) slot else NULL
-      } else if (has_mutation) {
-        ## No U_list supplied: pre-draw fresh mutation buffer for this period.
+      } else if (has_mutation && (capture_U || !is.null(U_list))) {
+        ## CPM capture requested (or a legacy-layout U_list): pre-draw the
+        ## mutation buffer for this period.
         ## These become the "used" draws that get stored in U_realized and
         ## can be AR(1) updated by rwmh_cpm for the next CPM step.
         matrix(rnorm(mut_buf_rows * mut_buf_cols), nrow = mut_buf_rows)
@@ -2027,7 +2354,7 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
           n_mh        = n_mh,
           U_normals   = U_normals_t,
           U_resample  = U_resample_t,
-          U_mid       = NULL,
+          U_mid       = U_mid_t,
           U_mutation  = U_mutation_t
         )
       } else tpf_run_period(
@@ -2050,9 +2377,25 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
         backend     = if (.HAS_RCPP_TPF_PERIOD()) "cpp" else "R",
         U_normals   = U_normals_t,
         U_resample  = U_resample_t,
-        U_mid       = NULL,            # legacy: always NULL now (never fires)
+        U_mid       = U_mid_t,         # F6: captured mid-stage resampling z's
         U_mutation  = U_mutation_t     # Option A: pre-drawn mutation buffer
       )
+      if (!is.null(res$failure)) {
+        ## F5: this period was NOT scored. A failed tempering must never be
+        ## summed into a finite log-likelihood: report -Inf and why.
+        tpf_failure <- c(list(period = t), res$failure)
+        .dynhr_warn("TPF tempering failed in period ", t, " (",
+          res$failure$reason, "): last temperature phi = ",
+          format(res$failure$phi_last, digits = 6), ", ESS = ",
+          format(res$failure$ess_last, digits = 4), " after ",
+          res$failure$n_stages, " stage(s). The log-likelihood is -Inf. ",
+          "Increase me_variance (the likelihood is too concentrated for the ",
+          "bootstrap proposal) or n_particles.",
+          once = TRUE, key = "tpf_tempering_failure")
+        return(list(loglik = -Inf,
+                    extra  = list(U_list = U_realized,
+                                  tpf_failure = tpf_failure)))
+      }
       particles                          <- res$particles
       loglik                             <- loglik + res$log_lik_contrib
       U_realized[[t + 1L]]               <- res$U_used          # n_e x N shock normals
@@ -2065,6 +2408,9 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
       ## When n_mh=0, U_mutation_t is NULL and the slot stays as the pre-allocated NULL.
       if (!is.null(U_mutation_t))
         U_realized[[2L * T_obs + 1L + t]] <- U_mutation_t        # mutation matrix
+      ## F6: the mid-stage z's the period was evaluated with (4T+1 layout).
+      if (!is.null(U_mid_t))
+        U_realized[[3L * T_obs + 1L + t]] <- as.numeric(U_mid_t)
     }
 
     if (!is.finite(loglik)) return(NULL)
@@ -2072,6 +2418,9 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
     ## CPM: $U_list carries the standard normals used per period (n_e x N
     ## each). The system prior is evaluated by the shared builder against the
     ## FIRST-order rule (sol$dr) and this Sigma_e, and folds into $logprior.
+    ## Without capture_U the mutation slots are NULL (the C++ kernel drew its
+    ## noise on demand): the list is NOT a valid CPM state, only rwmh_cpm()
+    ## (capture_U = TRUE) may carry it forward.
     list(loglik = loglik, extra = list(U_list = U_realized))
   }
 
@@ -2085,7 +2434,13 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
     system_prior_mode = "lp",
     pass_dots         = TRUE)
 
-  function(theta, U_list = NULL) {
+  ## capture_U: TRUE only for the CPM priming call (rwmh_cpm). It makes the
+  ## closure pre-draw and return the per-period mutation-noise buffers
+  ## ((n_st+n_e+1) x (max_stages_u*n_mh*N) per period, ~59 MiB for T=60,
+  ## N=2000) that CPM AR(1)-updates; ordinary evaluation leaves it FALSE and
+  ## lets the kernel draw mutation noise on demand. A supplied U_list implies
+  ## its own buffers, so the flag matters only when U_list = NULL.
+  function(theta, U_list = NULL, capture_U = FALSE) {
     if (!is.null(U_list) && burn_in_init > 0L) {
       stop("make_log_posterior_tpf: burn_in_init > 0 is incompatible with an ",
            "externally supplied U_list (the CPM slot layout has no burn-in ",
@@ -2100,6 +2455,6 @@ make_log_posterior_tpf <- function(model, data, prior_spec, obs_vars,
     ## The seeding is LOCAL: .with_local_seed() restores the caller's global
     ## .Random.seed on exit, so a seeded closure no longer freezes the RNG
     ## stream of whatever sampler is calling it.
-    .with_local_seed(seed, eval_one(theta, U_list = U_list))
+    .with_local_seed(seed, eval_one(theta, U_list = U_list, capture_U = capture_U))
   }
 }

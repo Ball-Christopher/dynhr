@@ -2156,7 +2156,8 @@ dim_red4_r <- function(Gamma, nu, Delta, Sigma, cut_tol = 0.01, max_q = 5L,
 #' @param obs_vars    Character vector of observed variable names
 #' @param compiled    dynhr_compiled (from compile_model())
 #' @param me_variance Measurement error variance (default 0)
-#' @param system_priors Named list of system-prior closures, or NULL
+#' @param system_priors A \code{system_prior_spec} object, a list of
+#'   \code{function(dr, params)} closures returning log densities, or NULL.
 #' @param cut_tol     Pruning tolerance (default 0.01)
 #' @param max_q       Hard cap on the retained skew dimension (default 5,
 #'   the deterministic Phi_q evaluator range; see .pskf_filter). Inf = uncapped
@@ -2190,6 +2191,8 @@ make_log_posterior_pskf <- function(model, data, prior_spec, obs_vars,
   ## per-draw tryCatch would turn a bad value into -Inf at every theta).
   me_variance <- .kf_me_variance(me_variance, obs_vars,
                                  "make_log_posterior_pskf")
+  system_prior_fn <- .pskf_system_prior_hook(system_priors, model,
+                                             "make_log_posterior_pskf")
   ## Data orientation: T x n_obs by the package-wide rule -> Y is n_obs x T
   Y <- t(.orient_time_matrix(data, obs_vars, "data",
                               "make_log_posterior_pskf"))   # n_obs x T internal
@@ -2255,7 +2258,7 @@ make_log_posterior_pskf <- function(model, data, prior_spec, obs_vars,
     power             = power,
     needs_me_floor    = FALSE,
     system_prior      = system_priors,
-    system_prior_fn   = .pskf_system_prior_sum,
+    system_prior_fn   = system_prior_fn,
     system_prior_mode = "extra")
 }
 
@@ -2297,12 +2300,32 @@ make_log_posterior_pskf <- function(model, data, prior_spec, obs_vars,
 
 ## System-prior evaluator for the PSKF pair.
 ##
-## Unlike the Kalman / pruned / whittle / cumulant branches (which take a
-## `system_prior_spec` and go through `.eval_system_priors()`), both PSKF
-## factories accept a BARE LIST of `function(dr, params)` closures and sum
-## them, stopping at the first non-finite partial sum. Kept as its own hook
-## rather than unified: the two shapes are different public contracts, and
-## test-posterior-closure-parity.R pins both.
+## Both PSKF factories accept a `system_prior_spec` (evaluated as on every
+## other branch, through `.eval_system_priors()`) or their older BARE LIST of
+## `function(dr, params)` closures, summed with a stop at the first non-finite
+## partial sum. Anything else is refused at factory time.
+#' @noRd
+.pskf_system_prior_hook <- function(system_priors, model, caller) {
+  if (inherits(system_priors, "system_prior_spec")) {
+    force(model)
+    return(function(spec, theta, sol, params, res)
+      .eval_system_priors(
+        spec,
+        list(theta   = theta,
+             model   = model,
+             dr      = sol$dr,
+             Sigma_e = .get_shock_cov(model, model$varexo_names, params),
+             params  = params)))
+  }
+  if (!.pskf_system_priors_ok(system_priors))
+    .dynhr_abort(
+      caller, ": `system_priors` must be a system_prior_spec() or a list of ",
+      "function(dr, params).",
+      class = "dynhr_error_invalid_argument")
+  .pskf_system_prior_sum
+}
+
+## The bare-list form.
 #' @noRd
 .pskf_system_prior_sum <- function(spec, theta, sol, params, res) {
   lsp <- 0
@@ -2434,7 +2457,8 @@ make_log_posterior_pskf <- function(model, data, prior_spec, obs_vars,
 #' @param compiled    dynhr_compiled (from \code{compile_model}, order >= 2).
 #' @param me_variance Measurement-error variance (default 0): a scalar, or
 #'   one variance per observable (\eqn{H = diag(me)}).
-#' @param system_priors Named list of system-prior closures, or NULL.
+#' @param system_priors A \code{system_prior_spec} object, a list of
+#'   \code{function(dr, params)} closures returning log densities, or NULL.
 #' @param cut_tol     Pruning tolerance (default 0.01; see \code{.pskf_filter}).
 #' @param max_q       Hard cap on the retained skew dimension (default 5, the
 #'   deterministic Phi_q evaluator range).
@@ -2465,6 +2489,8 @@ make_log_posterior_pskf_order2 <- function(model, data, prior_spec, obs_vars,
   cdf   <- .pskf_cdf_settings(pskf_cdf)
   me_variance <- .kf_me_variance(me_variance, obs_vars,
                                  "make_log_posterior_pskf_order2")
+  system_prior_fn <- .pskf_system_prior_hook(system_priors, model,
+                                             "make_log_posterior_pskf_order2")
   ## Data orientation: T x n_obs by the package-wide rule -> Y is n_obs x T
   Y <- t(.orient_time_matrix(data, obs_vars, "data",
                               "make_log_posterior_pskf_order2"))   # n_obs x T internal
@@ -2540,6 +2566,6 @@ make_log_posterior_pskf_order2 <- function(model, data, prior_spec, obs_vars,
     power             = power,
     needs_me_floor    = FALSE,
     system_prior      = system_priors,
-    system_prior_fn   = .pskf_system_prior_sum,
+    system_prior_fn   = system_prior_fn,
     system_prior_mode = "extra")
 }

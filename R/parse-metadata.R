@@ -337,9 +337,18 @@ extract_mod_metadata <- function(mod_file_or_lines) {
       description = kv$description %||% check_name
     )
 
-    # Numeric fields
-    if (!is.null(kv$min)) spec$min <- as.numeric(kv$min)
-    if (!is.null(kv$max)) spec$max <- as.numeric(kv$max)
+    # Numeric fields. A bound that is not a number is kept as written, so
+    # that diag_expectations() can refuse it (an NA here read as "no bound").
+    bound <- function(x) {
+      v <- suppressWarnings(as.numeric(x))
+      if (is.na(v)) x else v
+    }
+    if (!is.null(kv$min)) spec$min <- bound(kv$min)
+    if (!is.null(kv$max)) spec$max <- bound(kv$max)
+    unknown <- setdiff(names(kv), c("type", "description", "min", "max",
+                                    "variable", "numerator", "denominator",
+                                    "shock", "horizon", "sign"))
+    if (length(unknown)) spec$unknown_keys <- unknown
 
     # Variable / reference fields
     if (!is.null(kv$variable))    spec$variable    <- kv$variable

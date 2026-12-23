@@ -80,6 +80,7 @@
 
   ## Unsupported per-period inputs: abort instead of silently ignoring them.
   .refuse_obs_trends(model, caller)
+  .refuse_obs_aggregation(model, caller)
   unsupported <- c(
     me_extra     = !is.null(me_extra),
     shock_scale  = !is.null(shock_scale),
@@ -159,6 +160,11 @@ kalman_filter_student_t <- function(Y, dr, model, params, obs_vars,
   n_state   <- length(state_idx)
   n_exo     <- length(exo)
   n_obs     <- length(obs_vars)
+  if (n_obs == 0L)
+    .dynhr_abort("kalman_filter_student_t: `obs_vars` is empty.",
+                 class = "dynhr_error_invalid_argument")
+  me_vec <- rep_len(.kf_me_variance(me_variance, obs_vars,
+                                    "kalman_filter_student_t"), n_obs)
 
   obs_idx <- match(obs_vars, endo)
   if (any(is.na(obs_idx)))
@@ -171,6 +177,12 @@ kalman_filter_student_t <- function(Y, dr, model, params, obs_vars,
   ZZ  <- ghx[obs_idx,   , drop = FALSE]
   DD  <- ghu[obs_idx,   , drop = FALSE]
   d   <- dr$ys[obs_vars]
+  if (n_state == 0L) {            # no lags: one state that is always zero
+    TT <- matrix(0, 1L, 1L)
+    RR <- matrix(0, 1L, n_exo)
+    ZZ <- matrix(0, n_obs, 1L)
+    n_state <- 1L
+  }
 
   Sigma_e <- .get_shock_cov(model, exo, params)
   QQ      <- tcrossprod(RR %*% Sigma_e, RR)
@@ -191,15 +203,11 @@ kalman_filter_student_t <- function(Y, dr, model, params, obs_vars,
 
   ## -- Initialization -------------------------------------------------------
   if (lik_init == "auto") {
-    if (.state_radius(TT, dr) > 1 - 1e-6) {
-      P0_try <- tryCatch(solve_lyapunov(TT, QQ), error = function(e) NULL)
-      ok_stat <- .kf_stationary_P0_ok(P0_try)   # relative rule
-      lik_init <- if (ok_stat) "stationary" else "kappa"
-      P0 <- if (ok_stat) P0_try else .build_P0(TT, QQ)
-    } else {
-      lik_init <- "stationary"
-      P0 <- solve_lyapunov(TT, QQ)
-    }
+    ## kalman_filter()'s rule (.kf_stationary_P0); "kappa" stands in for the
+    ## exact diffuse init, which this filter does not have.
+    P0 <- .kf_stationary_P0(TT, QQ, dr)
+    lik_init <- if (is.null(P0)) "kappa" else "stationary"
+    if (is.null(P0)) P0 <- .build_P0(TT, QQ)
   } else if (lik_init == "stationary") {
     P0 <- solve_lyapunov(TT, QQ)
     if (anyNA(P0))
@@ -237,7 +245,7 @@ kalman_filter_student_t <- function(Y, dr, model, params, obs_vars,
     st <- .kf_step_core(s, P, v[obs_ok], TT,
                         ZZ[obs_ok, , drop = FALSE], RR,
                         DD[obs_ok, , drop = FALSE], Sigma_e,
-                        me_vec = rep(me_variance, k_t))
+                        me_vec = me_vec[obs_ok])
     if (is.null(st)) {
       loglik <- -Inf; break
     }

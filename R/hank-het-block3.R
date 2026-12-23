@@ -410,6 +410,7 @@ hank_td3_nonlinear <- function(block,rd_path=NULL,rf_path=NULL,ra_path=NULL,w_pa
   omega<-.hank_block_omega(block)
   ## Blocks built before px existed carry no field; 1 is the pre-A4 kernel.
   px_path<-if(is.null(px_path))rep(if(is.null(block$px))1 else block$px,T_h)else px_path
+  .hank_check_wage_path(w_path,"hank_td3_nonlinear")
   if(any(vapply(list(rd_path,rf_path,ra_path,w_path,px_path,Tr_path),length,integer(1))!=T_h))stop("hank_td3_nonlinear: paths must have T_h entries")
   ## px is a PRICE and divides nothing downstream, but a non-positive entry
   ## would silently invert the foreign FOC rather than fail; the kernel rejects

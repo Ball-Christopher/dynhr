@@ -46,8 +46,17 @@ A \code{dynhr_diagnostic} list.
 \description{
 Re-runs mode-finding with uniform priors over the same support as the
 original informative priors, then compares the two mode vectors.
-Parameters whose relative shift exceeds \code{threshold} are flagged as
-"prior-driven."
+A parameter is flagged "prior-driven" when its relative shift exceeds
+\code{threshold}, OR when the likelihood alone pins it down no better than
+its prior does: the likelihood-only s.d. (from the curvature of the
+flat-prior log posterior at the flat mode) is at least the prior s.d.,
+which includes a parameter the likelihood does not respond to and a
+parameter identified only jointly with another. An unmoved mode alone is
+not evidence that the data determine a parameter. The curvature costs
+\eqn{2 n^2 + 1} likelihood evaluations. \code{result$comparisons} carries
+the ratio (\code{lik_sd_ratio}) and the \code{reason}; parameters whose
+curvature cannot be evaluated are "not assessed", and the verdict is then
+\code{NA} unless another parameter is flagged.
 }
 \details{
 The flat-prior model is built in memory from the parsed

@@ -68,12 +68,13 @@
   d5 <- suite[["d5"]]
   conv <- d5$result$convergence
   if (is.null(conv) || !is.data.frame(conv) || nrow(conv) == 0L) return(NULL)
-  rhat_bad <- if ("rhat" %in% names(conv))
-    conv$param[!is.na(conv$rhat) & conv$rhat > rhat_target] else character(0)
-  ess_bad <- if ("ess_bulk" %in% names(conv))
-    conv$param[!is.na(conv$ess_bulk) & conv$ess_bulk < ess_target] else character(0)
-  ess_tail_bad <- if ("ess_tail" %in% names(conv))
-    conv$param[!is.na(conv$ess_tail) & conv$ess_tail < ess_tail_target] else character(0)
+  ## A statistic that cannot be computed (a stuck or non-finite chain) is a
+  ## failure, as in D5 itself -- never a parameter left off the list.
+  below <- function(col, bad) if (col %in% names(conv))
+    conv$param[is.na(conv[[col]]) | bad(conv[[col]])] else character(0)
+  rhat_bad <- below("rhat", function(x) x > rhat_target)
+  ess_bad <- below("ess_bulk", function(x) x < ess_target)
+  ess_tail_bad <- below("ess_tail", function(x) x < ess_tail_target)
   n_div <- d5$result$nuts_meta$n_divergent %||% 0L
   list(
     rhat_bad     = unique(stats::na.omit(rhat_bad)),
@@ -89,7 +90,8 @@
 # already computed. We do NOT re-derive the FAIL/WARN/PASS rule here.
 .surface_model_verdict <- function(suite, model_name = NULL) {
   out <- list(verdict = NA_character_, n_pass = NA_integer_,
-              n_fail = NA_integer_, n_error = NA_integer_,
+              n_warn = NA_integer_, n_fail = NA_integer_,
+              n_error = NA_integer_,
               n_info = NA_integer_, available = FALSE)
   has_diag <- any(vapply(suite, function(r) inherits(r, "dynhr_diagnostic"),
                          logical(1)))
@@ -106,15 +108,14 @@
                    else NA_character_
     out$available <- TRUE
   }
-  cline <- grep("PASS .* FAIL .* ERROR .* INFO", lines, value = TRUE)
-  if (length(cline)) {
-    nums <- as.integer(regmatches(cline[1],
-              gregexpr("[0-9]+", cline[1]))[[1]])
-    if (length(nums) >= 4L) {
-      out$n_pass  <- nums[1]; out$n_fail <- nums[2]
-      out$n_error <- nums[3]; out$n_info <- nums[4]
-    }
-  }
+  ## counted from the diagnostics, not re-read from the formatted line (which
+  ## also carries a WARN count, so every number shifted one place)
+  n <- .badge_counts(Filter(function(r) inherits(r, "dynhr_diagnostic"), suite))
+  out$n_pass <- n[["PASS"]]
+  out$n_warn <- n[["WARN"]]
+  out$n_fail <- n[["FAIL"]]
+  out$n_error <- n[["ERROR"]]
+  out$n_info <- n[["INFO"]]
   out
 }
 
@@ -251,12 +252,12 @@ estimation_passport <- function(suite = NULL,
   } else {
     if (length(conv$rhat_bad)) {
       warnings <- c(warnings, sprintf(
-        "R-hat > %.2f for: %s", conv$rhat_target,
+        "R-hat > %.2f or not computable for: %s", conv$rhat_target,
         paste(conv$rhat_bad, collapse = ", ")))
     }
     if (length(conv$ess_bad)) {
       warnings <- c(warnings, sprintf(
-        "low ESS (< %d bulk) for: %s", conv$ess_target,
+        "low ESS (< %d bulk) or not computable for: %s", conv$ess_target,
         paste(conv$ess_bad, collapse = ", ")))
     }
     if (conv$n_divergent > 0L) {
@@ -297,7 +298,10 @@ estimation_passport <- function(suite = NULL,
   # have nothing to vouch for and must say so.
   graded_something <- !is.null(param_grades) &&
     any(param_grades$grade %in% c("A", "B", "C", "D", "E", "F"))
-  positive_evidence <- isTRUE(model_verdict$verdict == "PASS") || graded_something
+  ## The suite verdict is PASS whenever nothing failed, so it is evidence only
+  ## if some check passed: informational ("not checked") results are not.
+  n_passed <- sum(model_verdict$n_pass, model_verdict$n_warn, na.rm = TRUE)
+  positive_evidence <- n_passed > 0L || graded_something
 
   overall <- if (isTRUE(model_verdict$verdict == "FAIL") ||
                  any(grepl("rank deficiency", warnings))) {
@@ -317,8 +321,12 @@ estimation_passport <- function(suite = NULL,
       "A pipeline-blocking check failed; the posterior is not usable for policy as-is.",
     "TRUST WITH CAVEATS" =
       "Usable, but address the flagged parameters / recommendations before policy use.",
-    "TRUSTWORTHY" =
-      "No failures detected across the assessed checks; the posterior looks trustworthy.",
+    "TRUSTWORTHY" = sprintf(
+      paste0("No failures detected; %d diagnostic check(s) passed and %d ",
+             "parameter(s) were graded. The posterior looks trustworthy on ",
+             "those checks only."),
+      n_passed,
+      sum(param_grades$grade %in% c("A", "B", "C", "D", "E", "F"))),
     "INSUFFICIENT EVIDENCE" =
       "Too few diagnostics were available to render a verdict; run more checks.")
 
@@ -371,8 +379,9 @@ print.dynhr_estimation_passport <- function(x, ...) {
   cat(sprintf("  Overall:        %s\n", x$overall))
   cat(sprintf("  Model verdict:  %s", mv_str))
   if (isTRUE(x$model_verdict$available))
-    cat(sprintf("   (%d PASS / %d FAIL / %d ERROR / %d INFO)",
-                x$model_verdict$n_pass %||% NA, x$model_verdict$n_fail %||% NA,
+    cat(sprintf("   (%d PASS / %d WARN / %d FAIL / %d ERROR / %d INFO)",
+                x$model_verdict$n_pass %||% NA, x$model_verdict$n_warn %||% NA,
+                x$model_verdict$n_fail %||% NA,
                 x$model_verdict$n_error %||% NA, x$model_verdict$n_info %||% NA))
   cat("\n")
   cat("  ", x$headline, "\n", sep = "")

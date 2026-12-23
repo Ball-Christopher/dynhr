@@ -62,7 +62,7 @@
 #'   full-sample and a subsample matrix carry column names, columns are matched
 #'   BY NAME; otherwise by position.
 #' @param param_names   Character vector (optional; defaults to the column
-#'   names of \code{results_full})
+#'   names of \code{results_full}). Named columns are matched by name.
 #' @param split_labels  Character vector -- labels for the subsamples
 #' @param ci_level      Credible interval level (default 0.90)
 #' @param z_tol         Threshold on |z| (see Details). NULL (default) = the
@@ -120,10 +120,17 @@ d16_subsample_stability <- function(results_full,
 
     # Align every subsample's columns with the full sample (by name when both
     # have names, otherwise by position).
-    full_cn <- colnames(results_full)
+    ## Named columns follow `param_names` BY NAME (labelling by position moved
+    ## every statistic to another parameter). Unnamed subsample matrices are in
+    ## the full sample's original column order.
+    perm <- if (is.null(colnames(results_full))) seq_len(n_par) else
+      match(param_names, colnames(results_full))
+    results_full <- .label_draw_cols(results_full, param_names, "D16",
+                                     "results_full")
+    full_cn <- param_names
     results_sub <- lapply(seq_len(n_sub), function(i) {
       m <- as.matrix(results_sub[[i]])
-      if (!is.null(full_cn) && !is.null(colnames(m))) {
+      if (!is.null(colnames(m))) {
         miss <- setdiff(full_cn, colnames(m))
         if (length(miss) > 0L)
           .dynhr_abort(sprintf("D16: subsample '%s' lacks column(s): %s",
@@ -132,6 +139,9 @@ d16_subsample_stability <- function(results_full,
       } else if (ncol(m) != n_par) {
         .dynhr_abort(sprintf("D16: subsample '%s' has %d columns, full sample %d.",
                              split_labels[i], ncol(m), n_par))
+      } else {
+        m <- m[, perm, drop = FALSE]
+        colnames(m) <- param_names
       }
       m
     })

@@ -44,8 +44,7 @@
 #'   If NULL, uses the \code{planner_objective(...)} block from the model.
 #' @param n                 Approximation order: 1 (LQ), 2 (QC), 3, ...
 #' @param ramsey_result     Optional \code{dynhr_ramsey_result2} from
-#'   \code{\link{ramsey_model}} (Phase B). If provided, it supplies the
-#'   steady-state multipliers and serves as a validation reference.
+#'   \code{\link{ramsey_model}} (Phase B), reported in \code{comparison}.
 #' @param order             Alias for n (for compatibility with ramsey_model).
 #'   If set, overrides n.
 #' @param return_model      If TRUE, return the modified model objects for
@@ -55,8 +54,8 @@
 #'   \code{beta} / \code{betta}; errors (class \code{dynhr_error_no_discount})
 #'   when none exists.
 #' @param orig_ss           Optional pre-computed steady state list (from
-#'   \code{\link{solve_steady}}).  When \code{NULL} (default) the steady state
-#'   is solved internally.
+#'   \code{\link{solve_steady}}), used as the starting point of the Ramsey
+#'   steady state.
 #' @param compiled          Optional pre-compiled \code{dynhr_compiled}
 #'   (from \code{\link{compile_model}}).  When \code{NULL} (default) the model
 #'   is compiled internally.
@@ -64,12 +63,18 @@
 #' @param ...               Additional arguments passed to
 #'   \code{\link{solve_perturbation}} (e.g., \code{Sigma_e}, \code{h}).
 #'
+#' The model must leave one instrument free per policy instrument (fewer
+#' equations than variables).  The rule is the order-\code{n} solution of the
+#' Ramsey first-order conditions, so its states include the lagged
+#' multipliers.  \code{n} is at most 3.
+#'
 #' @return An object of class \code{dynhr_nn1_result} containing:
 #'   \item{n}{Approximation order used.}
 #'   \item{multipliers}{Steady-state Lagrange multipliers.}
 #'   \item{modified_objective}{Polynomial coefficients of \eqn{W_t^{(n,n+1)}}.}
-#'   \item{dr}{Decision rules from the optimal policy (original dimension).}
-#'   \item{ss}{Steady state (same as competitive equilibrium).}
+#'   \item{dr}{Decision rules of the optimal policy (variables and
+#'     multipliers).}
+#'   \item{ss}{Ramsey steady state of the model's variables.}
 #'   \item{bk_ok}{Logical: Blanchard-Kahn condition satisfied?}
 #'   \item{welfare}{Welfare metrics (unconditional, steady-state).}
 #'   \item{comparison}{Comparison with Phase B (if \code{ramsey_result} provided).}
@@ -134,100 +139,62 @@ ramsey_nn1 <- function(model,
     stop("No planner objective provided. Add planner_objective(...) or pass planner_objective=.")
   }
 
-  params <- model$param_values
+  ## The (n, n+1) objective is expanded at a single date: a lag or lead in it
+  ## was silently read as the current value (-(i - i(-1))^2 became 0).
+  timed <- .ramsey_timed_vars(parse_expression(
+    obj_text,
+    var_names = c(model$var_names, model$varexo_names, model$varexo_det_names),
+    param_names = model$param_names))
+  if (any(timed$lead_lag != 0L))
+    .dynhr_abort("ramsey_nn1(): lags or leads in the planner objective (",
+                 paste0(timed$name, "(", timed$lead_lag, ")")[timed$lead_lag != 0L] |>
+                   paste(collapse = ", "),
+                 ") are not supported; use ramsey_model(method = \"augmented\").",
+                 class = "dynhr_error_bad_argument")
+
+  if (n > 3L)
+    .dynhr_abort("ramsey_nn1(): n must be 1, 2 or 3.",
+                 class = "dynhr_error_bad_argument")
+
+  ## parameters computed in steady_state_model, then the discount
+  at_ss  <- .ramsey_at_ss(model, model$param_values, objective = obj_text,
+                          discount = beta)
+  model  <- at_ss$model
+  params <- at_ss$params
+  .ramsey_require_instrument(model, "ramsey_nn1")
+  beta_arg <- beta
   if (is.null(beta))
     beta <- .ramsey_discount(NULL, model, params, "ramsey_nn1")$value
 
-  # ---- 3. Compile original model and solve steady state ----
-  if (verbose) .dynhr_cat("[1/6] Compiling model and solving SS...\n")
+  # ---- 3. Solve the Ramsey conditions to order n ----
+  ## The (n, n+1) policy is the Ramsey policy to order n.  The rule comes from
+  ## the Ramsey first-order conditions of the model and objective.
+  if (verbose) .dynhr_cat("[1/6] Solving the Ramsey conditions...\n")
   t1 <- Sys.time()
-
-  # Detect instruments: extra endogenous vars beyond equations
-  n_endo <- length(model$var_names)
-  n_eq <- length(model$equations)
-  instruments_used <- NULL
-  
-  if (n_endo > n_eq) {
-    # Identify instrument candidates — variables referenced in the model
-    # that have no equation defining them
-    all_lhs_names <- sapply(model$equations, function(e) {
-      if (e$lhs$type == "variable") e$lhs$name else NA_character_
-    })
-    instruments_used <- setdiff(model$var_names, all_lhs_names)
-    if (length(instruments_used) > 0) {
-      if (verbose) {
-        .dynhr_cat(sprintf("  Detected %d instrument(s) (%d vars, %d eqs): %s\n",
-                    length(instruments_used), n_endo, n_eq,
-                    paste(instruments_used, collapse = ", ")))
-      }
-    }
-  }
-
-  # Use provided orig_ss if available
-  if (!is.null(orig_ss)) {
-    ss <- orig_ss
-    if (verbose) .dynhr_cat("  Using provided orig_ss (skipping SS solve).\n")
-    if (is.null(compiled)) {
-      compiled <- compile_model(model, verbose = verbose)
-    }
-  } else {
-    if (is.null(compiled)) {
-      compiled <- compile_model(model, verbose = verbose)
-    }
-
-    ss_result <- solve_steady(compiled, params,
-                              endo_names = model$var_names,
-                              exo_names = model$varexo_names,
-                              verbose = verbose)
-    if (!isTRUE(ss_result$converged)) {
-      # Try fallback
-      if (verbose) .dynhr_cat("  Steady-state Newton did not converge. Trying nleqslv...\n")
-      ss_result <- tryCatch(
-        solve_steady_state(model, compiled, params = params, verbose = FALSE),
-        error = function(e) .dynhr_reraise_bug(e, NULL)
-      )
-    }
-
-    ss <- if (!is.null(ss_result) && isTRUE(ss_result$converged)) {
-      if (!is.null(ss_result$values)) ss_result$values else ss_result$ss
-    } else {
-      stop("Competitive-equilibrium steady state did not converge. ",
-           "Supply orig_ss = <named numeric steady state> to bypass SS solving.")
-    }
-  }
-
+  if (is.null(compiled)) compiled <- compile_model(model, verbose = verbose)
+  solved <- ramsey_model(
+    model, compiled = compiled, params = params, planner_objective = obj_text,
+    order = n, discount = beta_arg %||% NULL, orig_ss = orig_ss,
+    verbose = verbose, ...
+  )
+  ss <- solved$ramsey_steady$values[model$var_names]
   timing$ss <- as.numeric(difftime(Sys.time(), t1, units = "secs"))
 
-  # ---- 4. Compute steady-state multipliers ----
-  if (verbose) .dynhr_cat("[2/6] Computing steady-state multipliers...\n")
+  # ---- 4. Steady-state multipliers, backward (lambda) and forward (psi) ----
+  if (verbose) .dynhr_cat("[2/6] Collecting steady-state multipliers...\n")
   t1 <- Sys.time()
-
-  # Try Phase B first if available
-  phase_b_multipliers <- NULL
-  if (!is.null(ramsey_result)) {
-    phase_b_multipliers <- .extract_multipliers_from_phase_b(ramsey_result)
-  }
-
-  if (!is.null(phase_b_multipliers) && length(phase_b_multipliers$lambda) > 0) {
-    multipliers <- list(
-      multipliers = list(
-        lambda = phase_b_multipliers$lambda,
-        psi = phase_b_multipliers$psi
-      ),
-      residual = NA_real_,
-      method_used = "phase_b",
-      forward_eqs = .classify_equations(model)$forward_idx,
-      backward_eqs = .classify_equations(model)$backward_idx,
-      beta = beta
-    )
-    if (verbose) .dynhr_cat("  Using Phase B multipliers.\n")
-  } else {
-    multipliers <- .compute_ramsey_ss_multipliers(
-      model, compiled, ss, params, obj_text,
-      method = "linear", beta = beta, verbose = verbose
-    )
-  }
-
+  eq_class <- .classify_equations(model)
+  mult <- solved$ramsey_steady$multiplier_ss
+  pick <- function(idx, tag)
+    stats::setNames(as.numeric(mult[idx]),
+                    paste0("MULT_", tag, "_", idx, recycle0 = TRUE))
+  multipliers <- list(
+    multipliers  = list(lambda = pick(eq_class$backward_idx, "bwd"),
+                        psi    = pick(eq_class$forward_idx, "fwd")),
+    forward_eqs  = eq_class$forward_idx,
+    backward_eqs = eq_class$backward_idx,
+    beta         = beta
+  )
   timing$multipliers <- as.numeric(difftime(Sys.time(), t1, units = "secs"))
 
   # ---- 5. Compute Taylor expansions ----
@@ -266,30 +233,21 @@ ramsey_nn1 <- function(model,
 
   timing$objective <- as.numeric(difftime(Sys.time(), t1, units = "secs"))
 
-  # ---- 7. Build and solve modified model ----
-  if (verbose) .dynhr_cat("[5/6] Building and solving modified model...\n")
-  t1 <- Sys.time()
-
-  nn1_result <- .nn1_solve(
-    model, compiled, ss, params,
-    taylor, nn1_objective, multipliers,
-    n, beta, verbose = verbose, ...
-  )
-
-  timing$solve <- as.numeric(difftime(Sys.time(), t1, units = "secs"))
+  dr <- solved$ramsey_dr$augmented_dr
+  bk_ok <- isTRUE(solved$meta$bk_ok)
 
   # ---- 8. Compute welfare ----
   if (verbose) .dynhr_cat("[6/6] Computing welfare...\n")
 
   welfare <- .nn1_compute_welfare(
-    nn1_result$dr, model, ss, params,
+    dr, solved$augmented_model, ss, params,
     obj_ast, beta, n
   )
 
   # ---- 9. Compare with Phase B (if available) ----
   comparison <- NULL
   if (!is.null(ramsey_result)) {
-    comparison <- .nn1_compare_ramsey(nn1_result, ramsey_result, beta)
+    comparison <- .nn1_compare_ramsey(ramsey_result)
   }
 
   # ---- 10. Assemble result ----
@@ -299,9 +257,9 @@ ramsey_nn1 <- function(model,
     n                  = n,
     multipliers        = multipliers$multipliers,
     modified_objective = nn1_objective$coefficients,
-    dr                 = nn1_result$dr,
+    dr                 = dr,
     ss                 = ss,
-    bk_ok              = nn1_result$bk_ok,
+    bk_ok              = bk_ok,
     welfare            = welfare,
     comparison         = comparison,
     timing             = timing,
@@ -318,9 +276,10 @@ ramsey_nn1 <- function(model,
 
   # Optionally include model objects
   if (return_model) {
-    result$modified_model    <- nn1_result$modified_model
-    result$modified_compiled <- nn1_result$modified_compiled
-    result$modified_ss       <- nn1_result$modified_ss
+    result$modified_model    <- solved$augmented_model
+    result$modified_compiled <- compile_model(solved$augmented_model,
+                                              verbose = FALSE)
+    result$modified_ss       <- solved$ramsey_steady$values
     result$taylor            <- taylor
   }
 
@@ -412,19 +371,15 @@ ramsey_nn1 <- function(model,
 
 #' Compare (n, n+1) welfare with Phase B augmented-system Ramsey
 #'
-#' @param nn1_result    Result from .nn1_solve().
-#' @param ramsey_result Result from ramsey_model() (Phase B).
-#' @param beta          Discount factor.
-#' @return A list with ramsey_welfare, nn1_welfare, welfare_diff.
+#' @param ramsey_result Result from ramsey_model() / ramsey_policy().
+#' @return A list with ramsey_welfare (steady state for ramsey_model(),
+#'   unconditional for ramsey_policy()), nn1_welfare, welfare_diff.
 #' @noRd
-.nn1_compare_ramsey <- function(nn1_result, ramsey_result, beta) {
-  # Extract Ramsey welfare
+.nn1_compare_ramsey <- function(ramsey_result) {
   ramsey_welfare <- NA_real_
 
   if (inherits(ramsey_result, "dynhr_ramsey_result2")) {
-    # Phase B result
-    ramsey_dr <- ramsey_result$ramsey_dr$ramsey_dr
-    ramsey_welfare <- ramsey_result$welfare_steady %||% NA_real_
+    ramsey_welfare <- ramsey_result$welfare$steady_value %||% NA_real_
   } else if (inherits(ramsey_result, "dynhr_ramsey_result")) {
     ramsey_welfare <- ramsey_result$welfare$unconditional_value %||% NA_real_
   }

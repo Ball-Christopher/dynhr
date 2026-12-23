@@ -26,12 +26,15 @@
 #' @param sample_start  Optional date literal (e.g. "1990q1") giving the date
 #'   of sample period 1, used to resolve date-literal periods. May be `NULL`
 #'   if the block uses only integer periods.
+#' @param param_env Parameter values (environment or named vector) that
+#'   \code{values} / \code{stderr} expressions may use.
 #' @return A list with one element: `tunes`, a data.frame with columns
 #'   `var` (character), `periods` (list of integer vectors), `values` (list
 #'   of numeric vectors), `stderr` (list of numeric vectors or `NULL` for
 #'   hard tunes). One row per `var` statement.
 #' @noRd
-parse_filter_tunes_block <- function(body, sample_start = NULL) {
+parse_filter_tunes_block <- function(body, sample_start = NULL,
+                                     param_env = NULL) {
   tunes <- list()
 
   stmts <- strsplit(body, ";")[[1]]
@@ -81,23 +84,9 @@ parse_filter_tunes_block <- function(body, sample_start = NULL) {
     cur_stderr  <<- NULL
   }
 
-  sandbox <- .dynhr_sandbox_env()
-  safe_eval_list <- function(spec) {
-    spec <- trimws(spec)
-    spec <- sub(",\\s*$", "", spec)        # trailing comma tolerance (#2030)
-    toks <- strsplit(spec, "[,\\s]+", perl = TRUE)[[1]]
-    toks <- toks[nchar(toks) > 0]
-    ## A-SEC: each token is evaluated in the .mod allowlist sandbox
-    ## (numeric literals + elementary arithmetic only), never in the caller
-    ## frame.  A disallowed call aborts with dynhr_error_unsafe_mod_expression;
-    ## text that is not R, or names an unbound symbol, stays NA as before.
-    vapply(toks, function(tok) {
-      val <- .dynhr_sandbox_eval(tok, sandbox, .dynhr_safe_fn_names,
-                                 context = "the filter_tunes value")
-      if (is.null(val) || !is.numeric(val) || length(val) != 1L) NA_real_
-      else as.numeric(val)
-    }, numeric(1), USE.NAMES = FALSE)
-  }
+  sandbox <- .dynhr_sandbox_env(param_env)
+  safe_eval_list <- function(spec)
+    .dynhr_block_numbers(spec, sandbox, "filter_tunes")
 
   for (s in stmts) {
     if (grepl("^\\s*end\\s*$", s, ignore.case = TRUE)) next
@@ -159,4 +148,33 @@ parse_filter_tunes_block <- function(body, sample_start = NULL) {
   df$values  <- lapply(tunes, function(x) x$values)
   df$stderr  <- lapply(tunes, function(x) x$stderr)
   list(tunes = df)
+}
+
+#' Numbers of a `values` / `stderr` / `scales` list
+#'
+#' Each token is evaluated in the .mod allowlist sandbox `env` (a disallowed
+#' call aborts with dynhr_error_unsafe_mod_expression). A token that does not
+#' give one number (a typo, an undeclared name, a parameter without a value)
+#' used to become NA and the entry was silently ignored; only a literal
+#' `NA` / `NaN` does so now.
+#'
+#' @param spec  Text after the keyword.
+#' @param env   Sandbox environment holding the parameter values.
+#' @param block Block name, for the message.
+#' @noRd
+.dynhr_block_numbers <- function(spec, env, block) {
+  spec <- sub(",\\s*$", "", trimws(spec))   # trailing comma tolerance (#2030)
+  toks <- strsplit(spec, "[,\\s]+", perl = TRUE)[[1]]
+  toks <- toks[nchar(toks) > 0]
+  vapply(toks, function(tok) {
+    if (tok %in% c("NA", "NaN")) return(NA_real_)
+    val <- .dynhr_sandbox_eval(tok, env, .dynhr_safe_fn_names,
+                               context = paste("the", block, "value"))
+    if (!is.numeric(val) || length(val) != 1L || is.na(val))
+      .dynhr_abort(
+        "parse_mod: ", block, ": cannot evaluate the value `", tok, "`: it ",
+        "must be a number or an expression in parameters that have a value.",
+        class = "dynhr_error_mod_syntax")
+    as.numeric(val)
+  }, numeric(1), USE.NAMES = FALSE)
 }

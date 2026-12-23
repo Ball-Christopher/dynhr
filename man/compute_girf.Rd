@@ -17,7 +17,8 @@ compute_girf(
 )
 }
 \arguments{
-\item{dr}{DecisionRules2 object returned by \code{solve_perturbation(order=2)}}
+\item{dr}{DecisionRules2, 3, 4 or 5 object returned by
+\code{solve_perturbation(order = 2)} (to \code{order = 5})}
 
 \item{model}{dynhr_mod object}
 
@@ -33,9 +34,11 @@ The shock covariance comes from \code{params} when supplied, else from
 \code{dr$Sigma_e} (set by \code{\link{solve_perturbation}}), else from
 the model's shocks block at \code{model$param_values}.}
 
-\item{initial_state}{Optional named numeric vector over the state variables
-(names matching \code{dr$endo_names[dr$state_idx]}, in level units) from
-which the GIRF is computed.  When \code{NULL} (default), the function
+\item{initial_state}{Optional numeric vector, in level units, over either the
+state variables \code{dr$endo_names[dr$state_idx]} or all of
+\code{dr$endo_names}, from which the GIRF is computed.  A named vector is
+matched by name (unknown, missing or duplicated names are an error); an
+unnamed one is read in that order.  When \code{NULL} (default), the function
 starts from the stochastic steady state, reproducing the standard ergodic
 GIRF.  Supply a different state to obtain a state-dependent GIRF (the
 RBC_state_dependent_GIRF use case): the GIRF then measures the response
@@ -49,13 +52,12 @@ a single entry.  \code{NULL} (default) computes all shocks.}
 
 \item{n_replications}{Optional integer.  \code{NULL} (default) uses the
 analytic pruned-state-space GIRF, which integrates future shocks out
-exactly (exact under Gaussianity at order 2).  An integer \code{>= 1}
+exactly (orders 2 and 3).  An integer \code{>= 1}
 instead estimates the GIRF by Monte Carlo (Koop-Pesaran-Potter): the
 pruned simulation is averaged over \code{n_replications} future shock
 paths for both the shocked and the (shock-free-impact) baseline
-expectation.  The MC path is slower but assumption-light -- use it when
-the analytic integration does not apply (order 3+, non-Gaussian shocks,
-occasionally-binding-constraint / regime models).}
+expectation.  The MC path is slower; it is required at orders 4 and 5.
+Its future shocks are Gaussian with covariance \eqn{\Sigma_\varepsilon}.}
 
 \item{seed}{Optional integer seed for the Monte-Carlo path
 (\code{n_replications} non-\code{NULL}); makes the MC GIRF reproducible.
@@ -69,13 +71,13 @@ An \code{IRFCollection} object (same structure as
   Extra attributes: \code{type = "GIRF"},
   \code{sss} = the stochastic steady state vector,
   \code{initial_state} = the state used as the GIRF starting point,
-  \code{order = 2L}, \code{n_periods}, \code{endo_names}, \code{exo_names}.
+  \code{order} (that of \code{dr}), \code{n_periods}, \code{endo_names}, \code{exo_names}.
   The object is accepted by any downstream code that consumes an
   \code{IRFCollection}.
 }
 \description{
 Computes the Koop-Pesaran-Potter (1996) GIRF from the stochastic steady
-state (SSS) of a pruned second-order DSGE model, or from a caller-supplied
+state (SSS) of a pruned DSGE model (order 2 to 5), or from a caller-supplied
 initial state for state-dependent GIRF exercises:
 \deqn{\text{GIRF}_h(k) = E[y_{t+h-1} \mid x_{t-1} = x_0,\;
   \varepsilon_t = e_k]
@@ -111,6 +113,17 @@ where \eqn{\xi^{e}_{t}} is the (known) augmented state one period after
 the impact shock \eqn{e}.  No Monte Carlo and no approximation beyond the
 pruned order-2 solution itself is involved.  At order 1 (all quadratic
 terms zero), GIRFs equal standard IRFs from the deterministic SS.
+
+Order of the rule.  The GIRF is computed at the order of \code{dr}, with the
+pruned recursion of \code{\link{compute_irfs_order3}} at orders 3 to 5.
+The pruned layers start at \eqn{x^{(1)} = x_0 - y^*} and all higher layers
+at zero.  At order 3 the analytic path uses the augmented system of
+\code{\link{pruned_state_space3}} (its size grows with the cube of the
+number of states) and is exact for skewed shocks as well: for h >= 2 the
+GIRF depends on the future shocks only through their mean (zero) and
+covariance.  Orders 4 and 5 have no analytic system: set
+\code{n_replications}, and supply \code{initial_state} (no stochastic steady
+state is computed at these orders).
 }
 \seealso{
 \code{\link{stochastic_steady_state}},

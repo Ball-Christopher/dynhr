@@ -185,6 +185,61 @@
   .spectral_density_core(omega, TT, RR, ZZ, DD, Sigma_e, me_variance)
 
 
+## TRUE when the observables are stochastically singular: fewer independent
+## shocks (plus measurement errors) than observables, so the spectral density
+## has no full rank at any frequency. Tested on a square root
+## [H L_e, sqrt(me) I] of it, rows scaled to unit length, so that a small shock
+## or an observable in small units is not mistaken for a singularity; checked at
+## two generic frequencies, so a spectral zero at one frequency is not either.
+## With measurement error on every observable it is never singular.
+.whittle_singular <- function(TT, RR, ZZ, DD, Sigma_e, me_variance = 0) {
+  if (all(me_variance > 0)) return(FALSE)
+  n_obs <- nrow(ZZ)
+  sd_e <- sqrt(pmax(diag(Sigma_e), 0))
+  on <- sd_e > 0
+  L <- matrix(0, ncol(RR), 0L)
+  if (any(on)) {
+    eg <- eigen(Sigma_e[on, on, drop = FALSE] / tcrossprod(sd_e[on]),
+                symmetric = TRUE)
+    keep <- eg$values > 1e-12      # exactly correlated shocks count once
+    L <- matrix(0, ncol(RR), sum(keep))
+    L[on, ] <- sd_e[on] * sweep(eg$vectors[, keep, drop = FALSE], 2L,
+                                sqrt(eg$values[keep]), "*")
+  }
+  M <- diag(sqrt(rep_len(me_variance, n_obs)), n_obs)
+  deficient <- function(omega) {
+    z <- exp(-1i * omega)
+    H <- DD + 0i
+    if (nrow(TT) > 0L)
+      H <- H + z * (ZZ %*% solve(diag(nrow(TT)) - z * TT, RR + 0i))
+    G <- cbind(H %*% L, M)
+    len <- sqrt(rowSums(Mod(G)^2))
+    if (any(len == 0)) return(TRUE)
+    d <- svd(G / len, nu = 0L, nv = 0L)$d
+    min(d) <= 1e-11 * max(d)
+  }
+  deficient(1) && deficient(2.3)
+}
+
+## TRUE when the Whittle likelihood of this decision rule exists. Shared by the
+## likelihood and its gradient: a unit root has no spectral density, a singular
+## observable system no density (the eigenvalue clamp in .whittle_loglik() is
+## for round-off only and gave such a system a large finite value).
+.whittle_defined <- function(TT, RR, ZZ, DD, Sigma_e, me_variance, dr = NULL) {
+  if (.tt_has_unit_root(TT, dr)) return(FALSE)
+  if (!.whittle_singular(TT, RR, ZZ, DD, Sigma_e, me_variance)) return(TRUE)
+  .dynhr_warn(
+    "Whittle likelihood: stochastically singular system -- the ", nrow(ZZ),
+    " observables are driven by fewer independent shocks and there is no ",
+    "measurement error, so the data have no density. The log-likelihood is ",
+    "-Inf. Drop an observable, add a shock, or set me_variance > 0.",
+    once = !is.null(.dynhr_msg_state$epoch),
+    key = "whittle:singular_system",
+    class = "dynhr_warning_dropped_observations")
+  FALSE
+}
+
+
 ## --------------------------------------------------------------------------
 ## 3.  DEBIASED WHITTLE: AUTOCOVARIANCE SEQUENCE AND EXPECTED PERIODOGRAM
 ## --------------------------------------------------------------------------
@@ -597,6 +652,17 @@
   if (is.null(d)) .WHITTLE_DEBIAS_DEFAULT else d
 }
 
+## make_posterior_grad() arguments a posterior closure was BUILT with beyond
+## those every likelihood shares: the Whittle debias, the cumulant orders,
+## weighting and solution order (attribute "grad_args"), the pruned order. A
+## gradient built for an existing posterior passes all of them, so it
+## differentiates that posterior and not one with the default settings.
+.grad_args_of <- function(fn = NULL, extras = NULL) {
+  a <- if (is.function(fn)) attr(fn, "grad_args", exact = TRUE)
+  c(a[!vapply(a, is.null, logical(1))],
+    list(debias = .whittle_debias_resolve(fn, extras)))
+}
+
 #' Create a Whittle-likelihood log-posterior evaluator
 #'
 #' Returns a closure \code{function(theta) -> list(logpost, loglik, logprior)}
@@ -741,6 +807,8 @@ make_log_posterior_whittle <- function(model, data, prior_spec, obs_vars,
       )
       TT <- ss_mats$T_mat; RR <- ss_mats$R_mat
       ZZ <- ss_mats$Z_mat; DD <- ss_mats$D_mat
+      if (!.whittle_defined(TT, RR, ZZ, DD, Sigma_e, me_variance, dr))
+        return(NULL)
 
       ## Build spectral-density function for this parameter draw. The kernel
       ## returns H Sigma_e H^* + me*I = 2*pi*f(omega); the periodogram

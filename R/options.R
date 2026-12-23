@@ -106,7 +106,8 @@
 #' effective values, and the run record attached to every estimation result
 #' (see \code{\link{dynhr_rerun}}) stores that snapshot so a run made under
 #' global options can be replayed exactly. Setting a name that is not in the
-#' list below is allowed but has no effect.
+#' list below has no effect and signals a warning (class
+#' \code{dynhr_warning_unknown_option}).
 #'
 #' Registered options (default in parentheses):
 #' \describe{
@@ -272,6 +273,16 @@ dynhr_set_options <- function(...) {
   ## option untouched
   if ("pskf_cdf" %in% nms && !is.null(args[["pskf_cdf"]]))
     .pskf_cdf_check(args[["pskf_cdf"]])
+  ## A misspelt name used to be stored in silence and the intended option
+  ## stayed at its default. It is still stored (un-setting stays quiet).
+  unknown <- setdiff(nms[!vapply(args, is.null, logical(1))],
+                     names(.dynhr_option_registry))
+  if (length(unknown))
+    .dynhr_warn("dynhr_set_options: no option is called ",
+                paste0("`", unknown, "`", collapse = ", "),
+                ", so setting it has no effect. See ?dynhr_set_options for ",
+                "the registered names.",
+                class = "dynhr_warning_unknown_option")
   prev <- lapply(nms, function(nm) {
     p <- if (exists(nm, envir = .dynhr_opts, inherits = FALSE))
       get(nm, envir = .dynhr_opts) else NULL

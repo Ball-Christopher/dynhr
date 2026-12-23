@@ -30,6 +30,20 @@
 ## --------------------------------------------------------------------------
 
 
+## `Sigma_e` in the order of the columns of RR (`shocks`), by name. With
+## unnamed RR columns there is nothing to order by: shape and symmetry only.
+## A non-finite matrix (an overflowing draw) passes through, to surface as a
+## NaN covariance that the likelihoods already reject.
+.kf_check_Sigma_e <- function(Sigma_e, shocks, q, caller) {
+  if (is.numeric(Sigma_e) && !all(is.finite(Sigma_e))) return(Sigma_e)
+  if (is.null(shocks)) {
+    nm <- colnames(Sigma_e) %||% rownames(Sigma_e)
+    shocks <- if (length(nm) == q) nm else paste0("shock", seq_len(q))
+  }
+  .match_cov_by_name(Sigma_e, shocks, "Sigma_e", caller)
+}
+
+
 #' Stationary Kalman initialisation P0
 #'
 #' Returns the stationary prediction covariance
@@ -46,6 +60,8 @@
 #' @seealso \code{\link{kf_step}}
 #' @export
 kf_stationary_init <- function(TT, RR, Sigma_e) {
+  Sigma_e <- .kf_check_Sigma_e(Sigma_e, colnames(RR), ncol(RR),
+                               "kf_stationary_init")
   QQ <- tcrossprod(RR %*% Sigma_e, RR)
   P0 <- solve_lyapunov(TT, QQ)
   (P0 + t(P0)) * 0.5
@@ -90,6 +106,10 @@ kf_stationary_init <- function(TT, RR, Sigma_e) {
 kf_step <- function(s, P, y, TT, ZZ, RR, DD, Sigma_e,
                     scale = NULL, d = NULL, me_diag = NULL, me_extra = NULL) {
   n_obs <- length(y)
+  shocks <- colnames(RR)
+  Sigma_e <- .kf_check_Sigma_e(Sigma_e, shocks, ncol(RR), "kf_step")
+  if (!is.null(scale) && !is.null(shocks))
+    scale <- .match_by_name(scale, shocks, "scale", "kf_step")
 
   ## Per-period scaled shock covariance Se_t = diag(scale) Sigma_e diag(scale).
   ## The derived observation/cross terms are rebuilt from the SAME Se_t inside

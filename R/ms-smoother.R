@@ -381,6 +381,8 @@ ms_kim_smoother <- function(data, dr, model, params, obs_vars, ms_spec,
                              lik_init = c("auto", "stationary", "kappa"),
                              regime_pass = c("joint", "kim"),
                              collapse = c("gpb2", "gpb3", "imm")) {
+  .refuse_obs_trends(model, "ms_kim_smoother()", dr = dr)
+  .refuse_obs_aggregation(model, "ms_kim_smoother()")
 
   lik_init    <- match.arg(lik_init)
   regime_pass <- match.arg(regime_pass)
@@ -1275,7 +1277,8 @@ ms_kim_smoother <- function(data, dr, model, params, obs_vars, ms_spec,
 #'   \eqn{\Sigma_e} when \code{Sigma_e_by_regime} is \code{NULL}).
 #' @param obs_vars  Character vector of observed variable names.
 #' @param Sigma_e_by_regime  Optional length-h list of per-regime shock
-#'   covariance matrices; \code{NULL} uses one common \eqn{\Sigma_e}.
+#'   covariance matrices; \code{NULL} builds each regime's as
+#'   \code{\link{ms_kim_filter_struct}} does.
 #' @param me_variance  Scalar variance of TRUE i.i.d. measurement error
 #'   (default \code{0}), forwarded to \code{\link{ms_kim_filter_struct}}: it
 #'   enters both the innovation covariance and the Joseph covariance update
@@ -1341,6 +1344,8 @@ ms_kim_smoother_struct <- function(data, ms_dr, model, params, obs_vars,
                                                  "kappa"),
                                     regime_pass = c("joint", "kim"),
                                     collapse = c("gpb2", "gpb3", "imm")) {
+  .refuse_obs_trends(model, "ms_kim_smoother_struct()")
+  .refuse_obs_aggregation(model, "ms_kim_smoother_struct()")
 
   lik_init    <- match.arg(lik_init)
   regime_pass <- match.arg(regime_pass)

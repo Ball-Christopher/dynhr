@@ -163,6 +163,46 @@
 }
 
 
+#' One ADAPTIVE tempering step, with the hard-support discontinuity handled
+#'
+#' A particle whose tempering score is at the floor (its
+#' likelihood is -Inf / non-finite) has zero target mass at EVERY positive
+#' lambda, so no step, however small, keeps it: the bisection of
+#' \code{.smc_next_lambda()} then returned exactly the current lambda (every
+#' positive trial kills the infeasible mass and drops the ESS below target)
+#' and the loop repeated the identical zero-length stage forever. The first
+#' increment from such a cloud is a restriction of the support, not a
+#' smooth reweighting: the bisection is run on the FEASIBLE particles only
+#' (ESS target relative to their number), the infeasible ones get incremental
+#' weight exactly 0 (log -Inf) so the evidence picks up
+#' \code{log(feasible fraction)}, and the caller resamples them away.
+#' Any other non-advancing step is an error rather than a silent stall.
+#'
+#' @param score Per-particle tempering scores (floored).
+#' @param log_w Unnormalised log weights coming INTO the stage.
+#' @return \code{list(lambda_next, infeasible)}; \code{infeasible} is a
+#'   logical mask (all FALSE when there is no hard restriction).
+#' @noRd
+.smc_adaptive_step <- function(score, lambda_curr, ess_target, N, log_w,
+                               ll_floor = -1e300, who = "SMC") {
+  feas <- score > ll_floor
+  restrict <- any(!feas) && any(feas)
+  lam <- if (restrict)
+    .smc_next_lambda(score[feas], lambda_curr, ess_target, sum(feas),
+                     log_w_prev = log_w[feas])
+  else .smc_next_lambda(score, lambda_curr, ess_target, N, log_w_prev = log_w)
+  lam <- min(lam, 1)
+  if (!(lam > lambda_curr))
+    stop(sprintf(paste0(
+      "%s: the adaptive tempering step did not advance (lambda stays at %.6g ",
+      "with ESS target %.2f). The tempering scores are so dispersed that no ",
+      "positive increment keeps the target ESS; supply a lambda_schedule or ",
+      "check the likelihood for a discontinuity."), who, lambda_curr,
+      ess_target), call. = FALSE)
+  list(lambda_next = lam, infeasible = if (restrict) !feas else rep(FALSE, N))
+}
+
+
 #' What SMC tempers, for one log-posterior evaluation
 #'
 #' A4. SMC draws stage 0 from the PARAMETER prior
@@ -513,6 +553,10 @@
 #'   When model tempering is active, the returned log_marginal_lik equals
 #'   log(Z_M1/Z_M0) + log_Z_approx. With log_Z_approx = 0 (default), the
 #'   output is log(Z_M1/Z_M0).
+#' @param init_weights Optional length-n_particles non-negative weights for
+#'   \code{init_particles} (normalised internally; default equal). The
+#'   model-tempering wrapper passes the M0 run's final weights so the bridge
+#'   starts from the weighted M0 posterior rather than an equal-weight copy.
 #' @param init_particles Optional n_particles x n_par matrix of stage-0
 #'   particle positions, used only with model tempering. For an UNBIASED
 #'   log(Z_M1/Z_M0) these MUST be drawn from the M0 *posterior*
@@ -583,6 +627,7 @@ dynhr_smc <- function(
     phi_schedule      = NULL,
     log_Z_approx      = 0,
     init_particles    = NULL,
+    init_weights      = NULL,
     mixture_weights   = NULL,
     parallel          = FALSE,
     backend           = "mirai",
@@ -720,9 +765,19 @@ dynhr_smc <- function(
       stop(sprintf(paste0("init_particles must have n_particles = %d rows ",
                           "(one M0-posterior draw per particle); got %d."),
                    n_particles, nrow(init_particles)), call. = FALSE)
+    if (!is.null(init_weights)) {
+      if (!is.numeric(init_weights) || length(init_weights) != n_particles ||
+            any(!is.finite(init_weights)) || any(init_weights < 0) ||
+            sum(init_weights) <= 0)
+        stop("init_weights must be a non-negative numeric vector with one ",
+             "entry per init_particles row.", call. = FALSE)
+      init_weights <- init_weights / sum(init_weights)
+    }
     init_par_names <- colnames(init_particles)
     if (is.null(init_par_names)) init_par_names <- names(prior_sampler())
   }
+  if (!is.null(init_weights) && is.null(init_particles))
+    stop("init_weights requires init_particles.", call. = FALSE)
   marginal_valid <- (!use_model_tempering) || !is.null(init_particles)
   if (use_model_tempering && is.null(init_particles) && isTRUE(verbose))
     .dynhr_inform("dynhr_smc: model tempering without init_particles -- the particle ",
@@ -815,7 +870,11 @@ dynhr_smc <- function(
   ess_trace     <- numeric(0)
   accept_trace  <- numeric(0)
   scale_trace   <- numeric(0)
-  log_w         <- rep(0, n_particles)  # current log weights (start uniform)
+  ## Current log weights: uniform, or -- model-tempering bridge -- the
+  ## normalised weights the M0 run ended with (init_weights). Dropping them
+  ## (the old behaviour) re-weights an already-weighted cloud as if equal.
+  log_w         <- if (is.null(init_weights)) rep(0, n_particles)
+                   else log(init_weights)
 
   ## Mutation proposal scale, adapted between stages toward `mut_target`
   ## acceptance (Herbst-Schorfheide). Initialised to the classic 2.38-style
@@ -846,15 +905,21 @@ dynhr_smc <- function(
       schedule <- lambda_schedule
     }
     adaptive_step <- is.null(schedule) || stage > length(schedule)
-    lambda_next <- if (adaptive_step)
-      .smc_next_lambda(score, lambda_curr, ess_target, n_particles,
-                       log_w_prev = log_w)
-    else schedule[stage]
-    lambda_next <- min(lambda_next, 1)
+    hard_out <- rep(FALSE, n_particles)
+    if (adaptive_step) {
+      st <- .smc_adaptive_step(score, lambda_curr, ess_target, n_particles,
+                               log_w, ll_floor, who = "dynhr_smc")
+      lambda_next <- st$lambda_next
+      hard_out    <- st$infeasible
+    } else lambda_next <- min(schedule[stage], 1)
     dlambda <- lambda_next - lambda_curr
 
     # --- Incremental weights ---
     inc_log_w <- dlambda * score
+    ## Hard support restriction: infeasible particles have zero mass at any
+    ## positive lambda (exactly -Inf, so the evidence below accounts for the
+    ## surviving fraction).
+    inc_log_w[hard_out] <- -Inf
 
     # --- Marginal likelihood contribution ---
     # p(Y|M) contribution = sum_i W_prev_i * exp(inc_log_w_i), where W_prev are
@@ -899,7 +964,8 @@ dynhr_smc <- function(
     ## the COMBINED ESS exactly at the target, so the cloud has reached the
     ## resampling threshold: resample. (Not resampling would leave the next
     ## stage's bisection starting AT the target with no room to move.)
-    if (ess < ess_target * n_particles || (adaptive_step && lambda_next < 1)) {
+    if (ess < ess_target * n_particles || (adaptive_step && lambda_next < 1) ||
+          any(hard_out)) {
       idx <- .smc_systematic_resample(w_norm, n_particles)
       particles <- particles[idx]
       log_liks  <- log_liks[idx]
@@ -1141,6 +1207,9 @@ dynhr_smc <- function(
   )
   ## Prior-support box, read by thames_mdd_from_chains() for the B6
   ## ellipsoid-outside-support correction (absent without a prior_spec).
+  ## the prior spec lets marginal_likelihoods() put every row on the
+  ## renormalised-prior convention this run's evidence uses
+  out$prior_spec <- prior_spec
   bnds <- .smc_support_bounds(prior_spec, par_names)
   if (!is.null(bnds$lower)) {
     out$support_lower <- bnds$lower
@@ -1360,6 +1429,10 @@ dynhr_smc_model_tempered <- function(
   log_Z_M0  <- stage1$log_marginal_lik
   ## Extract the M0 posterior particle cloud (rows = particles, cols = params)
   init_cloud <- stage1$chain   # already a matrix (n_particles x d)
+  ## The M0 run can end with NON-uniform weights (its last stage
+  ## need not resample). The bridge must start from the weighted cloud, not
+  ## an equal-weight copy of the locations.
+  init_w <- stage1$smc_weights
 
   ## ── Stage 2: M0->M1 bridge ──────────────────────────────────────────────
   if (verbose) {
@@ -1382,6 +1455,7 @@ dynhr_smc_model_tempered <- function(
     n_mh_steps       = n_mh_steps,
     approx_loglik_fn = approx_loglik_fn,
     init_particles   = init_cloud,
+    init_weights     = init_w,
     log_Z_approx     = log_Z_M0,
     seed_base        = seed_M1,
     verbose          = verbose), dots2))
@@ -1427,8 +1501,8 @@ smc_summary <- function(result, probs = c(0.025, 0.25, 0.5, 0.75, 0.975)) {
   cat(sprintf("  Total evaluations: %d\n", result$n_eval))
   cat(sprintf("  Wall time: %.1f sec\n", result$elapsed_secs))
 
-  # Parameter summary table
-  ch <- result$chain
+  # Parameter summary table (weighted clouds resampled to equal weights)
+  ch <- .posterior_draws(result)
   qmat <- t(apply(ch, 2, quantile, probs = probs))
   means <- colMeans(ch)
   sds   <- apply(ch, 2, sd)
@@ -1485,7 +1559,9 @@ smc_plot_diagnostics <- function(result) {
   .dynhr_cat(sprintf("  Final log marginal likelihood: %.2f\n", result$log_marginal_lik))
 
   # Histogram of final log-posteriors
-  hist(result$post_logpost[is.finite(result$post_logpost)],
+  idx <- .posterior_resample_index(result)
+  lp  <- if (is.null(idx)) result$post_logpost else result$post_logpost[idx]
+  hist(lp[is.finite(lp)],
        breaks = 40, col = "lightblue", border = "white",
        main = "Final Log-Posterior", xlab = "log p(theta|Y)")
 

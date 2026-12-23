@@ -168,6 +168,10 @@
                    seed = NULL),
               extra))
   } else if (identical(likelihood, "sv_rbpf")) {
+    if (!is.null(system_priors))
+      .dynhr_abort("dynhr_smc2: `system_priors` are not available with ",
+                   "likelihood = \"sv_rbpf\".",
+                   class = "dynhr_error_bad_argument")
     .smc2_check_allowed(likelihood_args, .smc2_sv_allow, "sv_rbpf")
     extra <- likelihood_args[intersect(names(likelihood_args), .smc2_sv_allow)]
     do.call(make_log_posterior_sv_rbpf,
@@ -240,7 +244,7 @@
 #'   for \code{"sv_rbpf"} (default 0, matching
 #'   \code{make_log_posterior_sv_rbpf}'s own default).
 #' @param system_priors Optional system priors list forwarded to
-#'   \code{make_log_posterior_tpf} (ignored for \code{"sv_rbpf"}, which has no
+#'   \code{make_log_posterior_tpf} (refused for \code{"sv_rbpf"}, which has no
 #'   such argument).
 #' @param likelihood_args Named list of extra arguments forwarded to the
 #'   chosen factory. For \code{"tpf"}: any of \code{n_particles} (PF particle

@@ -167,16 +167,49 @@ nonlinearity is the object of interest rather than a nuisance, the
 `"global_pf"` likelihood pairs a projection solve with a bootstrap particle
 filter, so the model is never linearised:
 
+`solve_global()` requires every shock to drive one process of the form
+`state = rho*state(-1) + psi*e`, which `nk_demo.mod` does not (`e_m` enters
+the policy rule), so the example uses a small growth model:
+
 ```{r globalpf, eval = FALSE, purl = FALSE}
-log_post_gpf <- make_log_posterior(model, data = Y,
-  prior_spec  = priors,
-  obs_vars    = obs_vars,
-  compiled    = compiled,
+grow <- parse_mod("
+var c k z; varexo eps_z; parameters beta alpha delta rho_z;
+beta = 0.99; alpha = 0.33; delta = 0.025; rho_z = 0.9;
+model;
+  1/c = beta/c(+1)*(alpha*exp(z(+1))*k^(alpha-1) + 1 - delta);
+  c + k = exp(z)*k(-1)^alpha + (1-delta)*k(-1);
+  z = rho_z*z(-1) + eps_z;
+end;
+steady_state_model;
+  z = 0;
+  k = (alpha/(1/beta - 1 + delta))^(1/(1-alpha));
+  c = k^alpha - delta*k;
+end;
+shocks; var eps_z; stderr 0.01; end;
+varobs c;
+estimated_params;
+  rho_z, 0.9, 0.5, 0.99, beta_pdf, 0.85, 0.05;
+  stderr eps_z, inv_gamma_pdf, 0.01, 2;
+end;
+", verbose = FALSE)
+grow_cm <- compile_model(grow, verbose = FALSE)
+grow_ss <- solve_steady(grow_cm, grow$param_values, verbose = FALSE)$values
+grow_dr <- solve_perturbation(grow, grow_cm, grow_ss, grow$param_values,
+                              verbose = FALSE)
+# 40 periods of simulated consumption, in levels
+sim_g <- simulate_model(grow_dr, n_periods = 40L, model = grow)
+Y_g <- matrix(sim_g[, "c"] + grow_ss[["c"]], ncol = 1,
+              dimnames = list(NULL, "c"))
+
+log_post_gpf <- make_log_posterior(grow, data = Y_g,
+  prior_spec  = prior_spec(grow),
+  obs_vars    = "c",
+  compiled    = grow_cm,
   likelihood  = "global_pf",
   n_particles = 1000L,
   poly_degree = 3L,     # Chebyshev degree of the policy approximation
   n_quad      = 5L,     # quadrature nodes for the expectation
-  me_variance = 0.01    # particle filters need observation noise
+  me_variance = 1e-4    # particle filters need observation noise
 )
 ```
 
@@ -197,15 +230,23 @@ aggregate of a higher-frequency model variable, so a monthly model can be
 estimated on quarterly data without leaving the monthly frequency:
 
 ```{r mixedfreq, eval = FALSE, purl = FALSE}
+# For illustration, read the model's period as a month and observe output
+# growth only as a quarterly sum, "gdp_q" (NA in the other months).
+idx   <- seq(3L, nrow(Y), by = 3L)
+gdp_q <- rep(NA_real_, nrow(Y))
+gdp_q[idx] <- Y[idx, "ygr"] + Y[idx - 1L, "ygr"] + Y[idx - 2L, "ygr"]
+Y_mf <- cbind(gdp_q = gdp_q, Y[, c("infl", "intr")])
+
 # The aggregation spec lives on the model; the Gaussian (Kalman) likelihood
-# reads it from model$obs_aggregation. obs_vars must include "gdp_q".
-model$obs_aggregation <- list(
-  gdp_q = list(of = "gdp_m", type = "flow_sum", k = 3L)
+# reads it from model$obs_aggregation. A copy, so `model` stays as it was.
+model_mf <- model
+model_mf$obs_aggregation <- list(
+  gdp_q = list(of = "ygr", type = "flow_sum", k = 3L)
 )
 
-log_post_mf <- make_posterior(model, data = Y,
+log_post_mf <- make_posterior(model_mf, data = Y_mf,
                               prior_spec = priors,
-                              obs_vars   = obs_vars,
+                              obs_vars   = colnames(Y_mf),
                               compiled   = compiled)
 ```
 
@@ -562,9 +603,8 @@ Adapted during warmup:
 
 - `"diagonal"` (default). NUTS starts from the inverse-Hessian diagonal at
   the mode, and HMC from the identity. During warmup both set a diagonal
-  \(M^{-1}\) to the warmup variance of each parameter. NUTS updates it in
-  expanding windows; HMC updates it once, at 70% of warmup. MALA has no
-  adaptation and uses the identity.
+  \(M^{-1}\) to the warmup variance of each parameter, updated in expanding
+  windows. MALA has no adaptation and uses the identity.
 - `"warmup_dense"` (NUTS, HMC). Diagonal windows first, then one dense
   Ledoit–Wolf-shrunk \(M^{-1}\) from the final window's draws.
 - `"fisher_diag"` (NUTS, opt-in). A diagonal
@@ -673,11 +713,16 @@ Two complementary engines are available:
 `ramsey_model()` is the gold standard; `ramsey_nn1()` is lighter weight
 and scales naturally to OBC problems.
 
+Both need a model **without a policy rule**: the instrument is determined by the
+planner's first-order conditions, so there is one equation fewer than there are
+endogenous variables (per instrument). A model that still has its rule is
+refused, so the call below needs `model` without that equation.
+
 Both can be called from `run_full_estimation(..., run_ramsey = TRUE)`:
 
 ```{r ramsey, eval = FALSE, purl = FALSE}
-result_ramsey <- ramsey_model(model, compiled, params,
-                               planner_objective = "log(c)",
+result_ramsey <- ramsey_model(model, compiled, model$param_values,
+                               planner_objective = "-(pi^2 + 0.5*y^2)",
                                order = 1L, verbose = TRUE)
 print(result_ramsey)
 ```
@@ -689,8 +734,8 @@ minimise the unconditional variance of target variables, using CMA-ES:
 
 ```{r osr, eval = FALSE, purl = FALSE}
 osr_result <- osr(model, free_params = c(phi_pi = 1.5, phi_y = 0.5),
-                   loss_vars = c("pi", "y_gap"),
-                   loss_weights = c(pi = 1, y_gap = 0.5),
+                   loss_vars = c("pi", "y"),
+                   loss_weights = c(pi = 1, y = 0.5),
                    lower = c(phi_pi = 1.01, phi_y = 0),
                    upper = c(phi_pi = 5,    phi_y = 2))
 ```
@@ -708,8 +753,8 @@ discretion via Riccati fixed-point iteration:
 
 ```{r disc, eval = FALSE, purl = FALSE}
 disc_result <- discretionary_policy(model,
-                                     policy_instrument = "i",
-                                     loss_vars = c("pi", "y_gap"))
+                                     policy_instrument = "r",
+                                     loss_vars = c("pi", "y"))
 ```
 
 ### 9.4  Nash–Ramsey games
@@ -736,9 +781,14 @@ instrument deviation that minimises a quadratic loss subject to the
 IRF-based transmission:
 
 ```{r opp, eval = FALSE, purl = FALSE}
+# Baseline forecast as deviations from target (rows = periods); without one
+# the forecast is the steady state and the optimal deviation is zero.
+baseline <- cbind(pi = 0.8^(0:39), y = -0.5 * 0.8^(0:39))
 opp_result <- opp_sufficient_stats(model,
-                                    target_vars = c("pi", "y_gap"),
-                                    loss_weights = c(pi = 1, y_gap = 0.5))
+                                    target_vars = c("pi", "y"),
+                                    loss_weights = c(pi = 1, y = 0.5),
+                                    instrument_shock = "e_m",
+                                    baseline_forecast = baseline)
 ```
 
 ### 9.8  Welfare toolkit

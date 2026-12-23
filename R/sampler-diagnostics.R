@@ -24,6 +24,15 @@
 #' \code{run_posterior_estimation()}.  Fields that the sampler does not
 #' record are returned as \code{NA} rather than raising an error.
 #'
+#' @section DIME:
+#' Each DIME walker is treated as a chain, for ESS and R-hat (also for draws
+#' thinned by rows, which keep their walker labels). The walkers interact, so
+#' they are not independent runs: R-hat says whether the walkers agree with
+#' one another, not whether independent runs would, and the ESS approximates
+#' the number of independent draws that would give the same Monte Carlo error
+#' (on Gaussian targets, within a factor of 2 of the value implied by 25
+#' independent runs).
+#'
 #' @param fit List returned by a dynhr sampler.
 #'
 #' @return An S3 object of class \code{"dynhr_sampler_diagnostics"} with
@@ -105,6 +114,11 @@ sampler_diagnostics <- function(fit, chains_list = NULL) {
   # 4. ESS and R-hat from post-warmup chain
   # ------------------------------------------------------------------
   draws <- fit$chain   # NULL for NUTS/MALA with checkpoint$return_chain=FALSE
+  ## A weighted SMC cloud is not a Markov chain: its rows carry no
+  ## autocorrelation ESS or R-hat (computed on the raw rows they describe the
+  ## unweighted cloud). Report the importance-weight ESS in a flag instead.
+  w <- .posterior_weights(fit)
+  if (!is.null(w)) draws <- NULL
 
   ess_bulk_vec <- NA_real_
   ess_tail_vec <- NA_real_
@@ -128,6 +142,10 @@ sampler_diagnostics <- function(fit, chains_list = NULL) {
         m2 <- as.matrix(m); colnames(m2) <- p_names; m2
       })
     else list(draws_m)
+    ## DIME: each walker is a chain (the pooled rows alternate walkers)
+    cl <- if (length(cl) == 1L && identical(tolower(sampler), "dime"))
+      .dime_walker_chains(draws_m, fit$n_walkers) %||% cl
+    else .split_dime_chains(cl)
 
     cs <- .d5_convergence(cl, p_names)
     ess_bulk_vec <- cs$ess_bulk
@@ -161,9 +179,8 @@ sampler_diagnostics <- function(fit, chains_list = NULL) {
   # ------------------------------------------------------------------
   # 6. Gradient evaluations
   # ------------------------------------------------------------------
-  n_gradient_evals <- as.integer(
-    fit$n_grad_evals %||% fit$n_eval %||% NA_integer_
-  )
+  ## n_eval (DIME, SMC, DSMH) counts log-posterior evaluations, not gradients.
+  n_gradient_evals <- as.integer(fit$n_grad_evals %||% NA_integer_)
 
   # ------------------------------------------------------------------
   # 7. HMC/NUTS-specific: divergences, treedepth, BFMI
@@ -189,6 +206,11 @@ sampler_diagnostics <- function(fit, chains_list = NULL) {
   # 8. Flags
   # ------------------------------------------------------------------
   flags <- character(0L)
+
+  if (!is.null(w))
+    flags <- c(flags, sprintf(paste0(
+      "Weighted SMC cloud: chain ESS and R-hat are not defined; ",
+      "importance-weight ESS = %.0f of %d particles"), 1 / sum(w^2), length(w)))
 
   if (!is.na(bfmi) && bfmi < 0.3)
     flags <- c(flags, sprintf("Low BFMI = %.3f (< 0.3): sampler may not explore tails adequately", bfmi))

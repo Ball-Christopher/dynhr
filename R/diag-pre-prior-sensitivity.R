@@ -159,12 +159,86 @@
 }
 
 
+#' What the LIKELIHOOD alone says about each parameter (prior sensitivity)
+#'
+#' Finite-difference curvature of the flat-prior log posterior (the log
+#' likelihood plus a constant) at \code{theta}, in units of each parameter's
+#' informative prior s.d. \code{sd_j}:
+#' \eqn{K_{jk} = -sd_j sd_k \partial^2 l / \partial\theta_j \partial\theta_k}.
+#' \eqn{\sqrt{(K^{-1})_{jj}}} is then the likelihood-only s.d. of parameter j
+#' divided by its prior s.d.; a ridge or a parameter the likelihood ignores
+#' gives an (effectively) zero eigenvalue and a huge ratio. Unit-free.
+#' Costs \eqn{2 n^2 + 1} likelihood evaluations.
+#'
+#' @param logpost_fn The flat run's \code{log_post_fn}.
+#' @param theta Named point (the flat mode).
+#' @param sd_prior,lower,upper Per parameter, in the order of \code{theta}.
+#' @param h Step in prior-s.d. units.
+#' @return list(ratio, no_response, assessed), each named like \code{theta}.
+#' @noRd
+.ps_likelihood_information <- function(logpost_fn, theta, sd_prior, lower, upper,
+                                       h = 1e-3) {
+  n  <- length(theta)
+  s  <- sd_prior
+  ## keep the whole stencil inside the flat supports
+  x0 <- pmin(pmax(theta, lower + 2 * h * s), upper - 2 * h * s)
+  names(x0) <- names(theta)
+  f <- function(j = integer(0), d = numeric(0)) {
+    x <- x0
+    x[j] <- x[j] + d * h * s[j]
+    v <- logpost_fn(x)
+    v <- if (is.list(v)) v$logpost else v
+    if (is.numeric(v) && length(v) == 1L && is.finite(v)) v else NA_real_
+  }
+  f0 <- f()
+  K <- matrix(NA_real_, n, n)
+  for (j in seq_len(n)) {
+    K[j, j] <- -(f(j, 1) - 2 * f0 + f(j, -1)) / h^2
+    for (k in seq_len(j - 1L)) {
+      K[j, k] <- K[k, j] <-
+        -(f(c(j, k), c(1, 1)) - f(c(j, k), c(1, -1)) -
+            f(c(j, k), c(-1, 1)) + f(c(j, k), c(-1, -1))) / (4 * h^2)
+    }
+  }
+  assessed <- is.finite(diag(K))
+  ## drop parameters until the remaining block is finite
+  while (any(assessed) && !all(is.finite(K[assessed, assessed]))) {
+    n_bad <- rowSums(!is.finite(K) & outer(assessed, assessed))
+    assessed[which.max(n_bad)] <- FALSE
+  }
+  ratio <- rep(NA_real_, n)
+  no_response <- assessed
+  if (any(assessed)) {
+    M <- K[assessed, assessed, drop = FALSE]
+    no_response[assessed] <- apply(abs(M), 1, max) < 1e-6
+    e <- eigen(M, symmetric = TRUE)
+    ## clearly negative curvature = not a maximum along that direction
+    neg <- e$values < -0.1
+    var_j <- as.numeric(e$vectors^2 %*% ifelse(neg, 0, 1 / pmax(e$values, 1e-8)))
+    bad <- rowSums(e$vectors[, neg, drop = FALSE]^2) > 0.1
+    ratio[assessed] <- ifelse(bad, NA_real_, sqrt(var_j))
+    assessed[assessed] <- !bad
+  }
+  names(ratio) <- names(no_response) <- names(assessed) <- names(theta)
+  list(ratio = ratio, no_response = no_response, assessed = assessed)
+}
+
+
 #' Prior sensitivity: informative vs flat (uniform) priors
 #'
 #' Re-runs mode-finding with uniform priors over the same support as the
 #' original informative priors, then compares the two mode vectors.
-#' Parameters whose relative shift exceeds \code{threshold} are flagged as
-#' "prior-driven."
+#' A parameter is flagged "prior-driven" when its relative shift exceeds
+#' \code{threshold}, OR when the likelihood alone pins it down no better than
+#' its prior does: the likelihood-only s.d. (from the curvature of the
+#' flat-prior log posterior at the flat mode) is at least the prior s.d.,
+#' which includes a parameter the likelihood does not respond to and a
+#' parameter identified only jointly with another. An unmoved mode alone is
+#' not evidence that the data determine a parameter. The curvature costs
+#' \eqn{2 n^2 + 1} likelihood evaluations. \code{result$comparisons} carries
+#' the ratio (\code{lik_sd_ratio}) and the \code{reason}; parameters whose
+#' curvature cannot be evaluated are "not assessed", and the verdict is then
+#' \code{NA} unless another parameter is flagged.
 #'
 #' The flat-prior model is built in memory from the parsed
 #' \code{model$estimated_params} rows -- no .mod file is rewritten and the model is
@@ -308,6 +382,18 @@ diag_prior_sensitivity <- function(solved,
     improved <- isTRUE(is.finite(logpost_flat_at_inf) &&
                          mode_flat$mode$logpost > logpost_flat_at_inf)
 
+    ## ---- 2c. Does the likelihood itself determine each parameter? ----
+    theta_lik <- mode_flat$mode$theta_mode
+    pn <- names(theta_lik)
+    sup <- support[.match_by_name(stats::setNames(seq_len(nrow(support)), support$name),
+                                  pn, "flat support"), , drop = FALSE]
+    sd_prior <- as.numeric(spec_inf$std)[match(pn, spec_inf$name)]
+    wide <- !is.finite(sd_prior) | sd_prior <= 0
+    sd_prior[wide] <- ((sup$upper - sup$lower) / sqrt(12))[wide]
+    lik <- .ps_likelihood_information(mode_flat$log_post_fn, theta_lik, sd_prior,
+                                      sup$lower, sup$upper)
+    silent <- pn[lik$no_response]
+
     # ---- 3. Compare modes ----
     theta_inf <- mode_inf$mode$theta_mode
     theta_flat <- mode_flat$mode$theta_mode
@@ -320,6 +406,8 @@ diag_prior_sensitivity <- function(solved,
       abs_shift = numeric(),
       rel_shift = numeric(),
       flagged = logical(),
+      lik_sd_ratio = numeric(),
+      reason = character(),
       stringsAsFactors = FALSE
     )
 
@@ -329,7 +417,13 @@ diag_prior_sensitivity <- function(solved,
       abs_shift <- abs(v_inf - v_flat)
       ref_val <- max(abs(v_inf), 1e-10)
       rel_shift <- abs_shift / ref_val
-      flagged <- rel_shift > threshold
+      ratio <- if (p %in% names(lik$ratio)) lik$ratio[[p]] else NA_real_
+      reason <- if (p %in% silent) "no likelihood response"
+        else if (isTRUE(rel_shift > threshold)) "mode shift"
+        else if (isTRUE(ratio >= 1)) "likelihood weaker than prior"
+        else if (is.na(ratio)) "not assessed"
+        else ""
+      flagged <- !reason %in% c("", "not assessed")
       comparisons <- rbind(comparisons, data.frame(
         param = p,
         informative = round(v_inf, 6),
@@ -337,12 +431,15 @@ diag_prior_sensitivity <- function(solved,
         abs_shift = round(abs_shift, 6),
         rel_shift = round(rel_shift, 3),
         flagged = flagged,
+        lik_sd_ratio = signif(ratio, 3),
+        reason = reason,
         stringsAsFactors = FALSE
       ))
     }
 
     n_flagged <- sum(comparisons$flagged)
-    all_pass <- n_flagged == 0
+    not_assessed <- comparisons$param[comparisons$reason == "not assessed"]
+    all_pass <- if (n_flagged > 0) FALSE else if (length(not_assessed)) NA else TRUE
 
     # ---- 4. Build result ----
     result <- list(
@@ -359,6 +456,8 @@ diag_prior_sensitivity <- function(solved,
       theta_inf = theta_inf,
       theta_flat = theta_flat,
       n_flagged = n_flagged,
+      not_assessed = not_assessed,
+      no_likelihood_response = silent,
       threshold = threshold,
       logpost_inf = mode_inf$mode$logpost,
       logpost_flat = mode_flat$mode$logpost,
@@ -379,15 +478,21 @@ diag_prior_sensitivity <- function(solved,
     if (!improved) {
       return(.make_result(
         result  = result,
-        pass    = NA,
+        ## a parameter the likelihood ignores is prior-driven whether or not
+        ## the search moved
+        pass    = if (length(silent)) FALSE else NA,
         errored = FALSE,
         summary = sprintf(paste0(
           "Prior sensitivity: INCONCLUSIVE -- the flat-prior search did not ",
           "converge. Started at the informative mode (flat logpost %.4f) and ",
           "ended at %.4f, no improvement, so the mode comparison is not ",
           "informative about the priors. Raise n_iter (currently %d) or use a ",
-          "stronger optimiser."),
-          logpost_flat_at_inf, mode_flat$mode$logpost, as.integer(n_iter)),
+          "stronger optimiser.%s"),
+          logpost_flat_at_inf, mode_flat$mode$logpost, as.integer(n_iter),
+          if (length(silent))
+            sprintf(" Prior-driven regardless (no likelihood response): %s.",
+                    paste(silent, collapse = ", "))
+          else ""),
         llm_summary = sprintf(
           "[INFO] PriorSensitivity inconclusive: flat search did not converge (start=%.4f end=%.4f n_iter=%d)",
           logpost_flat_at_inf, mode_flat$mode$logpost, as.integer(n_iter))
@@ -395,16 +500,23 @@ diag_prior_sensitivity <- function(solved,
     }
 
     # Summary
-    if (all_pass) {
+    na_txt <- if (length(not_assessed))
+      sprintf(" NOT ASSESSED (likelihood curvature unavailable): %s.",
+              paste(not_assessed, collapse = ", "))
+    else ""
+    if (n_flagged == 0L) {
       summary_str <- sprintf(
-        "Prior sensitivity: %d/%d parameters within threshold (%.0f%%). All parameters are data-driven.",
-        nrow(comparisons) - n_flagged, nrow(comparisons), threshold * 100)
+        "Prior sensitivity: %d/%d parameters within threshold (%.0f%%).%s",
+        nrow(comparisons) - length(not_assessed), nrow(comparisons), threshold * 100,
+        if (length(not_assessed)) na_txt else " All parameters are data-driven.")
     } else {
       flagged_params <- comparisons$param[comparisons$flagged]
       summary_str <- sprintf(
-        "Prior sensitivity: %d/%d parameters flagged (threshold=%.0f%%). Prior-driven: %s.",
+        "Prior sensitivity: %d/%d parameters flagged (threshold=%.0f%%). Prior-driven: %s.%s",
         n_flagged, nrow(comparisons), threshold * 100,
-        paste(flagged_params, collapse = ", "))
+        paste(sprintf("%s (%s)", flagged_params,
+                      comparisons$reason[comparisons$flagged]), collapse = ", "),
+        na_txt)
     }
 
     # ---- 5. Plot ----
@@ -471,7 +583,7 @@ diag_prior_sensitivity <- function(solved,
       summary = summary_str,
       llm_summary = sprintf(
         "[%s] PriorSensitivity flagged=%d/%d threshold=%.2f",
-        if (all_pass) "PASS" else "FAIL",
+        if (is.na(all_pass)) "INFO" else if (all_pass) "PASS" else "FAIL",
         n_flagged, nrow(comparisons), threshold)
     )
 }

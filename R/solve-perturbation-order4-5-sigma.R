@@ -276,6 +276,8 @@ solve_sigma_order4 <- function(dr4, compiled, ss, params,
   if (!inherits(dr4, "DecisionRules4")) {
     stop("dr4 must be a DecisionRules4 object.")
   }
+  .refuse_loglinear_rule(dr4, "solve_sigma_order4")
+  Sigma_e <- .check_sigma_e(Sigma_e, dr4$exo_names, "solve_sigma_order4")
   .refuse_order45_nongaussian(4L, dr4$sigma3, dr4$ghs3, compiled$model,
                               dr4$exo_names, params)
   endo_names <- dr4$endo_names
@@ -426,6 +428,8 @@ solve_sigma_order5 <- function(dr5, compiled, ss, params,
   if (!inherits(dr5, "DecisionRules5")) {
     stop("dr5 must be a DecisionRules5 object.")
   }
+  .refuse_loglinear_rule(dr5, "solve_sigma_order5")
+  Sigma_e <- .check_sigma_e(Sigma_e, dr5$exo_names, "solve_sigma_order5")
   .refuse_order45_nongaussian(5L, dr5$sigma3, dr5$ghs3, compiled$model,
                               dr5$exo_names, params)
   endo_names <- dr5$endo_names

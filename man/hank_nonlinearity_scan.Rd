@@ -48,7 +48,10 @@ An object of class \code{hank_nonlinearity_scan}, a list with
       (\code{nonlinear - linear}), \code{ratio}
       (\code{nonlinear / linear}, \code{NA} when the linear value is 0),
       \code{rel_err} (\code{|gap| / |nonlinear|}, \code{NA} when the
-      nonlinear value is 0), \code{flag} (\code{rel_err > tol}), and
+      nonlinear value is 0; both are also \code{NA} when the linear and
+      the nonlinear value are no larger than \code{10 * nl_tol} (times
+      \code{cum_horizon} for the cumulative measure), as for an output
+      pinned by market clearing), \code{flag} (\code{rel_err > tol}), and
       \code{t_linear}, \code{t_nonlinear} (the date of each value; the
       peaks may fall on different dates; \code{NA} for cumulative).}
     \item{\code{by_size}}{Data frame, one row per size: \code{converged},

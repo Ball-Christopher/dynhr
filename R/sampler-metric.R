@@ -181,54 +181,37 @@ softabs_metric <- function(H, alpha = 1e6) {
     return(NULL)
   }
 
-  ## Sample covariance (n_win rows)
-  S_raw <- cov(win_draws)          # (n_win-1) divisor; fine for Ledoit-Wolf
-  ## Guard: replace any NA/Inf rows/cols with 1 on diagonal
-  bad <- !is.finite(diag(S_raw))
-  if (any(bad)) {
-    S_raw[bad, ] <- 0
-    S_raw[, bad] <- 0
-    S_raw[cbind(which(bad), which(bad))] <- 1
-  }
-
-  ## Ledoit-Wolf shrinkage (use n_win - 1 = cov() denominator's effective n)
-  lw    <- .ledoit_wolf_shrink(S_raw, n = n_win - 1L)
-  S_shr <- lw$S_shrunk
-
-  ## M_inv = S_shrunk (the estimated target covariance = inverse mass matrix).
-  ## This follows the same convention as metric="hessian" where M_inv = Sigma_prop
-  ## (the posterior covariance from mode-finding): M_inv encodes the TARGET
-  ## COVARIANCE, so the mass M = solve(M_inv) = precision matrix.
-  ## Momentum is drawn from N(0, M) = N(0, precision), which correctly
-  ## whitens the geometry: Var(position) ~ Var(theta) ~ M_inv.
-  ##
-  ## chol_M = chol(M) = chol(solve(S_shrunk)) (upper triangular) is needed
-  ## by .hmc_sample_momentum: r = t(chol_M) %*% z, Cov(r) = M.
-  M_inv <- S_shr   ## M_inv = covariance estimate (convention: M_inv = Sigma)
-
-  ## Symmetrise M_inv to kill floating-point skew
-  M_inv <- (M_inv + t(M_inv)) / 2
-
-  ## Verify M_inv is PD (should hold after Ledoit-Wolf; guard for edge cases)
-  ev_inv <- tryCatch(eigen(M_inv, only.values = TRUE)$values, error = function(e) NULL)
-  if (is.null(ev_inv) || any(ev_inv <= 0)) {
-    if (verbose) .dynhr_inform("warmup_dense: S_shrunk not PD after shrinkage; falling back to diagonal.")
+  ## Sample covariance as standard deviations and a correlation matrix, so that
+  ## nothing below depends on the units of the parameters. (Shrinking the
+  ## covariance itself towards mean(variance) * I, as before 0.9.4.89, gave a
+  ## parameter of small spread the scale of the others.)
+  S_raw <- stats::cov(win_draws)
+  sds   <- sqrt(diag(S_raw))
+  if (any(!is.finite(sds)) || any(sds <= 0)) {
+    if (verbose) .dynhr_inform("warmup_dense: a parameter did not move in the window; falling back to diagonal.")
     return(NULL)
   }
+  lw <- .ledoit_wolf_shrink(S_raw / tcrossprod(sds), n = n_win - 1L)
+  R  <- (lw$S_shrunk + t(lw$S_shrunk)) / 2
 
-  ## M = solve(M_inv) = precision matrix; chol_M = chol(M)
-  M_for_chol <- tryCatch(solve(M_inv), error = function(e) NULL)
-  if (is.null(M_for_chol) || !all(is.finite(M_for_chol))) {
-    if (verbose) .dynhr_inform("warmup_dense: S_shrunk not invertible; falling back to diagonal.")
+  ## M_inv = the shrunk covariance: M_inv encodes the TARGET COVARIANCE (as
+  ## metric = "hessian", where M_inv = Sigma_prop), so the mass M = solve(M_inv)
+  ## is the precision. Momentum is drawn from N(0, M): .hmc_sample_momentum()
+  ## uses r = t(chol_M) %*% z with chol_M = chol(M) = chol(R^-1) diag(1 / sds).
+  S_shr <- R * tcrossprod(sds)
+  M_inv <- S_shr
+
+  if (rcond(R) <= d * .Machine$double.eps) {
+    if (verbose) .dynhr_inform("warmup_dense: the shrunk correlation matrix is singular; falling back to diagonal.")
     return(NULL)
   }
-  M_for_chol <- (M_for_chol + t(M_for_chol)) / 2   ## symmetrise before chol
-  chol_M <- tryCatch(chol(M_for_chol), error = function(e) NULL)
-
-  if (is.null(chol_M)) {
-    if (verbose) .dynhr_inform("warmup_dense: M=solve(S_shrunk) not PD; falling back to diagonal.")
+  R_inv  <- solve(R)
+  R_inv  <- (R_inv + t(R_inv)) / 2             ## symmetrise before chol
+  if (min(eigen(R_inv, symmetric = TRUE, only.values = TRUE)$values) <= 0) {
+    if (verbose) .dynhr_inform("warmup_dense: the precision matrix is not positive definite; falling back to diagonal.")
     return(NULL)
   }
+  chol_M <- chol(R_inv) / rep(sds, each = d)
 
   if (verbose) .dynhr_inform(sprintf(
     "warmup_dense: lambda=%.3f mu=%.4g n=%d d=%d -> dense mass matrix set.",

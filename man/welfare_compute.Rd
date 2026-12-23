@@ -30,7 +30,9 @@ block.}
 
 \item{planner_objective}{Character: planner objective expression.}
 
-\item{discount}{Discount factor. Defaults to \code{beta} parameter.}
+\item{discount}{Discount factor. Defaults to the \code{.mod}'s
+\code{planner_discount}, else the parameter \code{beta} / \code{betta};
+an error when there is none.}
 
 \item{ss}{Steady-state vector. If NULL, extracted from model
 or computed.}
@@ -53,8 +55,8 @@ A list with welfare components, class \code{dynhr_welfare_computed}.
 }
 \description{
 Given decision rules, a planner objective, and a model, computes the
-unconditional welfare using either Lyapunov-based (order 1) or
-simulation-based methods.
+unconditional welfare as the mean of the objective over a simulation, at
+the order of the rules.
 }
 \details{
 This is useful when you have custom decision rules (e.g., from OSR or

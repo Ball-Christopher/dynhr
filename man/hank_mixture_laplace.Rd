@@ -55,8 +55,16 @@ tightest-direction \code{sd} looks under-estimated (Hessian noise-dominated);
 DECREASE it if a probe walks off the GE-solvable region (\code{cov = NULL}).}
 
 \item{optim_control}{Extra \code{control} list merged into
-\code{list(fnscale = -1, reltol = 1e-10)} (the negative \code{fnscale}
-makes \code{optim} MAXIMISE the log-posterior).}
+  \code{list(fnscale = -1, reltol = 1e-10)} (no \code{reltol} for
+  \code{"L-BFGS-B"}; the negative \code{fnscale} makes \code{optim}
+  MAXIMISE the log-posterior).
+
+If any finite-difference point falls outside \code{[lower, upper]} or where
+the log-posterior is not finite (for example a mode on a bound of the prior
+support), no curvature is computed for it: \code{cov} is \code{NULL},
+\code{sd} is \code{NA}, \code{converged} is \code{FALSE} and a warning is
+raised. \code{converged} is also \code{FALSE} whenever \code{cov} is
+\code{NULL}.}
 }
 \value{
 A list with \item{mode}{named numeric, the posterior mode over

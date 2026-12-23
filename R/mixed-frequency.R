@@ -274,19 +274,19 @@ mf_aggregation_weights <- function(type = .MF_TYPES, k = 1L) {
 ##
 ## `data` is n_obs x T (the filter's orientation).
 #' @noRd
-.mf_check_pattern <- function(data, mf, obs_names) {
+.mf_check_pattern <- function(data, mf, obs_names, what = "kalman_filter") {
   for (i in which(mf$agg)) {
     if (mf$k[i] <= 1L) next
     obs_t <- which(!is.na(data[i, ]))
     if (length(obs_t) < 2L) next
     if (any(diff(obs_t) %% mf$k[i] != 0L))
       .dynhr_warn(sprintf(
-        paste0("kalman_filter: observable '%s' is declared as a %d-period ",
+        paste0("%s: observable '%s' is declared as a %d-period ",
                "aggregate but its non-missing observations are not spaced in ",
                "multiples of %d. Low-frequency observations must sit at the ",
                "LAST high-frequency period of each aggregation window, with ",
                "NA elsewhere."),
-        obs_names[i], mf$k[i], mf$k[i]), call. = FALSE)
+        what, obs_names[i], mf$k[i], mf$k[i]), call. = FALSE)
   }
   invisible(NULL)
 }
@@ -343,9 +343,12 @@ mf_expand_observations <- function(x, k, n_T = NULL, offset = 0L) {
 #' one whose observables are \code{k}-period aggregates of the higher-frequency
 #' model variables, by appending the lag states the aggregator needs (see the
 #' file header of \code{R/mixed-frequency.R} for the algebra).  The result is
-#' an ordinary \code{dsge_ss}, so \code{\link{kalman_smoother}} smooths it
-#' unchanged -- which is how a monthly latent is recovered from quarterly
-#' data.
+#' an ordinary \code{dsge_ss}. To filter or smooth mixed-frequency data there
+#' is no need to call this: set \code{model$obs_aggregation}, and
+#' \code{\link{kalman_filter}} and \code{\link{kalman_smoother}} augment the
+#' state space themselves (the latent monthly value is the state
+#' \code{"<observable>_L0"} of the result). \code{kalman_smoother()} takes a
+#' model and decision rules, not a \code{dsge_ss}.
 #'
 #' The state block, the shock block and every non-aggregated observation row
 #' are carried over unchanged, so the identity spec is a no-op.
@@ -365,8 +368,9 @@ mf_expand_observations <- function(x, k, n_T = NULL, offset = 0L) {
 #'   \code{ghx}/\code{ghu} fields are dropped: they describe the
 #'   UNaugmented model, so \code{\link{historical_decomposition}} (which
 #'   consumes them) is not available on an augmented state-space.
-#' @seealso \code{\link{kalman_filter}} (which does the same augmentation
-#'   internally from \code{model$obs_aggregation}),
+#' @seealso \code{\link{kalman_filter}} and \code{\link{kalman_smoother}}
+#'   (which do the same augmentation internally from
+#'   \code{model$obs_aggregation}),
 #'   \code{\link{mf_expand_observations}}
 #' @export
 # ---------------------------------------------------------------------------

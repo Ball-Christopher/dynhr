@@ -361,8 +361,10 @@ whittle_fim <- function(TT, RR, ZZ, DD, Sigma_e,
     h  <- 1e-6 * max(abs(theta[[nm]]), 1e-3)
     tp <- theta; tm <- theta
     tp[nm] <- tp[nm] + h; tm[nm] <- tm[nm] - h
-    pp <- .apply_theta_to_params(model, tp, params)
-    pm <- .apply_theta_to_params(model, tm, params)
+    pp <- .ssm_consistent_params(model,
+                                 .apply_theta_to_params(model, tp, params))
+    pm <- .ssm_consistent_params(model,
+                                 .apply_theta_to_params(model, tm, params))
     (.get_shock_cov(model, exo, pp) - .get_shock_cov(model, exo, pm)) / (2 * h)
   }
 

@@ -38,7 +38,8 @@ this thin diagnostic; use a burn-in and stick with \code{"stationary"}
 on near-unit-root models, or pre-filter with \code{\link{kalman_filter}}
 and inspect its residuals directly.}
 
-\item{me_variance}{scalar measurement-error variance: true i.i.d.
+\item{me_variance}{measurement-error variance, a scalar or one per
+observable (matched by name, else in \code{obs_vars} order): true i.i.d.
 observation noise, entering both the innovation covariance and the
 state-covariance update, matching \code{\link{kalman_filter}}'s
 \code{me_variance} convention (default \code{0}).}

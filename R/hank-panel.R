@@ -83,6 +83,12 @@
 #' Normalize \code{me_variance} to a named per-\code{obs_spec} standard-deviation vector
 #' @keywords internal
 .hank_hh_me_sd <- function(me_variance, obs_spec) {
+  ## one variance for all series may carry a parameter's name
+  if (length(me_variance) == 1L && !(names(me_variance) %||% "") %in% obs_spec) {
+    .refuse_near_name(names(me_variance), obs_spec, "me_variance",
+                      "hank_hh_hmm_loglik")
+    names(me_variance) <- NULL
+  }
   if (is.null(names(me_variance))) {
     if (length(me_variance) == 1L) {
       me_variance <- setNames(rep(me_variance, length(obs_spec)), obs_spec)
@@ -93,10 +99,10 @@
            "length(obs_spec).")
     }
   }
-  missing_v <- setdiff(obs_spec, names(me_variance))
-  if (length(missing_v))
-    stop("hank_hh_hmm_loglik: 'me_variance' is missing entries for: ",
-         paste(missing_v, collapse = ", "))
+  ## variances of series that are not observed here are allowed
+  me_variance <- .match_by_name(
+    me_variance[names(me_variance) %in% obs_spec], obs_spec, "me_variance",
+    "hank_hh_hmm_loglik")
   if (any(me_variance[obs_spec] <= 0) || any(!is.finite(me_variance[obs_spec])))
     stop("hank_hh_hmm_loglik: 'me_variance' entries must be finite and > 0.")
   sqrt(me_variance[obs_spec])
@@ -140,10 +146,19 @@
   w_path <- aggregate_path$w_path
   if (is.null(r_path)) r_path <- rep(blocks_k$r, T)
   if (is.null(w_path)) w_path <- rep(blocks_k$w, T)
-  stopifnot(length(r_path) == T, length(w_path) == T)
+  ## A path longer than this household's sample (unbalanced panel) starts at
+  ## its first period: solve over the whole path, keep the first T periods.
+  n_path <- length(r_path)
+  if (length(w_path) != n_path || n_path < T)
+    .dynhr_abort("hank_hh_hmm_loglik: `aggregate_path` r_path and w_path must ",
+                 "have one common length >= the household's ", T,
+                 " periods; got ", n_path, " and ", length(w_path), ".",
+                 class = "dynhr_error_invalid_argument")
   vt <- hank_td_nonlinear(blocks_k, r_path = r_path, w_path = w_path,
-                          T_h = T, keep_policies = TRUE)
-  list(a_pol = vt$a_pol, c_pol = vt$c_pol, Lambda = vt$Lambda)
+                          T_h = n_path, keep_policies = TRUE)
+  keep <- seq_len(T)
+  list(a_pol = vt$a_pol[keep], c_pol = vt$c_pol[keep],
+       Lambda = vt$Lambda[keep])
 }
 
 
@@ -198,8 +213,9 @@
 #'   \code{blocks_k$Pi}; passed explicitly, and
 #'   checked for consistency).
 #' @param aggregate_path \code{NULL} for the steady-state path, or a list
-#'   \code{list(r_path, w_path)} of length-\code{T} level paths for a
-#'   time-varying path (see Details).
+#'   \code{list(r_path, w_path)} of level paths for a time-varying path (see
+#'   Details), of length at least \code{T}; period 1 of the path is the
+#'   household's first period.
 #' @param me_variance Measurement-error variance: a scalar (recycled across
 #'   \code{obs_spec}) or a named numeric vector keyed by \code{obs_spec}.
 #' @param a0_dist Optional length-\code{n_e*n_a} initial distribution over
@@ -237,7 +253,8 @@ hank_hh_hmm_loglik <- function(y_i, obs_spec, blocks_k, Pi, aggregate_path,
     stop("hank_hh_hmm_loglik: 'a0_dist' must have length n_e*n_a.")
   a0 <- a0 / sum(a0)
 
-  a_level_cell <- rep(blocks_k$a_grid, each = n_e)  # distribution order: (e,a)
+  ## Distribution order is (e-1)*n_a + a: income outer, asset inner.
+  a_level_cell <- rep(blocks_k$a_grid, times = n_e)
 
   paths <- .hank_hh_type_path(blocks_k, aggregate_path, T_h)
 

@@ -48,8 +48,10 @@
   z     <- exp(-1i * omega)           # e^{-i*omega}
   ## (I - TT z)
   A     <- diag(n_state) - TT * z
-  rcond_A <- rcond(A)
-  if (is.finite(rcond_A) && rcond_A > .Machine$double.eps * 1e4) {
+  rcond_A <- if (n_state) rcond(A) else 1
+  if (n_state == 0L) {
+    H <- DD + 0i                      # no lags: white noise
+  } else if (is.finite(rcond_A) && rcond_A > .Machine$double.eps * 1e4) {
     ## H = ZZ * z * (I - TT z)^{-1} * RR + DD
     H <- ZZ %*% (z * solve(A, RR)) + DD
   } else {
@@ -67,7 +69,7 @@
   }
 
   S <- H %*% Sigma_e %*% Conj(t(H))
-  if (me_variance > 0) S <- S + me_variance * diag(n_obs)
+  if (any(me_variance > 0)) S <- S + diag(me_variance, n_obs)
   S
 }
 
@@ -161,7 +163,8 @@
 #' @param ss          A \code{dsge_ss} object (from \code{\link{new_dsge_ss}} or
 #'                    \code{\link{build_dsge_state_space}}).
 #' @param omega       A single angular frequency in \eqn{(0, \pi]}.
-#' @param me_variance Non-negative scalar; added to the diagonal of \eqn{S}
+#' @param me_variance Non-negative scalar, or one value per observable
+#'                    (matched by name); added to the diagonal of \eqn{S}
 #'                    as measurement-error variance (before any
 #'                    \code{normalise} scaling).
 #' @param normalise   \code{"2pi"} (default) returns
@@ -179,6 +182,14 @@ spectral_density <- function(ss, omega, me_variance = 0,
   normalise <- match.arg(normalise)
   if (!inherits(ss, "dsge_ss"))
     stop("spectral_density: 'ss' must be a dsge_ss object.", call. = FALSE)
+  if (!is.numeric(omega) || length(omega) != 1L || !is.finite(omega))
+    .dynhr_abort("spectral_density: `omega` must be a single frequency; got ",
+                 "length ", length(omega), ".",
+                 class = "dynhr_error_invalid_argument")
+  me_variance <- .kf_me_variance(me_variance,
+                                 ss$obs_names %||%
+                                   paste0("obs", seq_len(nrow(ss$Z_mat))),
+                                 "spectral_density")
   ## Normalise to lagged-state convention
   if (ss$timing != "lagged")
     ss <- ss_convert_timing(ss)

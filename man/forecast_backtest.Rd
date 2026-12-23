@@ -59,7 +59,11 @@ like. Must not contain \code{NA}.}
 with \code{estimator = "fixed"} pins every window to the same parameters.}
 
 \item{me_variance}{Measurement-error variance (scalar or one per
-observable), used in both the filter and the predictive variance.}
+observable), used in both the filter and the predictive variance.  A
+named vector is matched to the observables by name (order is
+irrelevant); a vector of the wrong length, or with names that are not
+exactly the observables, is an error (same rule as
+\code{\link{kalman_filter}}).}
 
 \item{rules}{Scoring rules passed to \code{\link{score_forecast}}.  Default
 \code{c("crps", "logs", "pit", "coverage")}.}
@@ -143,6 +147,17 @@ AR(1) with intercept) or \code{"mean"} (unconditional sample moments) runs
 the same driver on a naive reduced-form benchmark.  Score the structural
 model and the benchmark over the same origins and hand the two score series
 to \code{\link{diebold_mariano_test}}.
+}
+
+\section{Trends and mixed frequency}{
+
+For a model with \code{observation_trends} or balanced growth, the trend
+is removed before filtering and added back to the predictive mean; row 1 of
+\code{data} is period \code{first_obs}. The benchmarks are fitted to the
+data as supplied and know nothing of the model's trend: \code{"rw"} has no
+drift, \code{"mean"} forecasts the sample mean, and \code{"ar1"} has an
+intercept but no time trend, so on trending data detrend or difference
+before comparing. \code{model$obs_aggregation} is refused.
 }
 
 \examples{

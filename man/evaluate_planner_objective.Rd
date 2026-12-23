@@ -14,5 +14,8 @@ Numeric scalar unconditional welfare value
 }
 \description{
 Accepts either a \code{dynhr_ramsey_result} (from \code{ramsey_policy()})
-or a \code{dynhr_ramsey_result2} (from \code{ramsey_model()}).
+or a \code{dynhr_ramsey_result2} (from \code{ramsey_model()}).  For the
+latter the unconditional welfare is computed from the second moments of the
+optimal rule (linear model, quadratic objective); when it cannot be
+computed the call errors.  It never returns the steady-state welfare.
 }

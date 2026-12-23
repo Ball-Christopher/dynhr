@@ -29,7 +29,8 @@ path to a \code{.mod} file.}
 
 \item{params_init}{Named numeric vector of starting values.  Must supply a
 value for every name in \code{free_params}.  Names not in
-\code{free_params} are treated as fixed calibration overrides for the
+\code{free_params} are treated as fixed calibration overrides (they must
+be parameters of the model) for the
 duration of the fit (the model's own \code{param_values} provide any
 remaining defaults).}
 
@@ -37,15 +38,15 @@ remaining defaults).}
 \code{horizon x variable} numeric matrix (column names = model variable
 names) for the chosen \code{shock}, or (b) an \code{IRFCollection} /
 named list keyed by shock name (the \code{shock} entry is extracted).
-Only the variables present as columns are matched; extra model variables
-are ignored.}
+Only the variables present as columns are matched; every column must be a
+variable of the model.}
 
 \item{free_params}{Character vector of parameter names to estimate (a
 subset of \code{model$param_names}).}
 
 \item{shock}{Name of the exogenous shock whose IRF is matched.  Required
-when \code{target_irfs} is keyed by shock; for a bare matrix it selects
-which model shock generated the target.}
+unless the model has a single shock; for a bare matrix it selects which
+model shock generated the target.}
 
 \item{horizons}{Integer vector of horizons (1-based periods) to match.
 \code{NULL} (default) uses all horizons (rows) present in
@@ -74,11 +75,17 @@ region on poorly-scaled single-parameter problems, so prefer
 \code{"csminwel"}, if you want a quasi-Newton method.  With
 \code{"csminwel"}, \code{control$reltol} and \code{control$maxit} map to
 csminwel's \code{crit}/\code{nit} and \code{lower}/\code{upper} are
-ignored (csminwel is unconstrained).}
+ignored (csminwel is unconstrained).  csminwel runs on the objective
+divided by its value at a zero response (\code{sum(weight *
+target^2)}), so \code{reltol} is relative to the size of the target; a
+first-order check follows, with restarts, and \code{convergence} is
+non-zero (with a warning) when it fails.}
 
-\item{lower, upper}{Optional parameter bounds (named or positional, length
-\code{free_params}) forwarded to \code{optim} for box-constrained methods
-such as \code{"L-BFGS-B"}.}
+\item{lower, upper}{Optional parameter bounds for the box-constrained methods
+(\code{"L-BFGS-B"}, \code{"Brent"}): one value for all, one per entry of
+\code{free_params} in that order, or a vector named by parameter, in any
+order (a parameter left out is unbounded).  Other methods ignore them,
+with a warning.}
 
 \item{penalty}{Finite objective value returned for non-solvable candidate
 parameters.  Default \code{1e10}.}
@@ -125,7 +132,7 @@ default identity weight this is the unweighted distance \eqn{\lVert g(\theta) - 
 Candidate \eqn{\theta} values that fail to solve (steady state does not
 converge, Blanchard--Kahn violated, non-finite IRFs) are penalised with a
 large finite objective so the optimiser steers away from them rather than
-crashing.
+crashing.  If no candidate can be solved the call stops with an error.
 }
 \section{Empirical targets and optimiser}{
 

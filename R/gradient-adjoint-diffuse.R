@@ -552,25 +552,12 @@
   ## and P_inf_0 (spectral projector)
   ## ============================================================
 
-  ## Re-derive the Schur decomposition used in .kf_diffuse_P0 (SAME swap logic).
-  schur <- Matrix::Schur(Matrix::Matrix(TT, sparse = FALSE))
-  Ts    <- as.matrix(schur@T)
-  U     <- as.matrix(schur@Q)
-
-  ur_target <- 0L
-  n <- n_state
-  for (i in seq_len(n)) {
-    if (abs(abs(diag(Ts)[i]) - 1) < ur_tol) {
-      j <- i
-      while (j > ur_target + 1L) {
-        sw <- .swap_schur_11(Ts, U, j - 1L)
-        Ts <- sw$T; U <- sw$Q
-        j  <- j - 1L
-      }
-      ur_target <- ur_target + 1L
-    }
-  }
-  ## Now U, Ts match exactly what .kf_diffuse_P0 used.
+  ## The split .kf_diffuse_P0() used (one source: .unit_root_split()), so the
+  ## init adjoint differentiates the same ordered Schur basis.
+  split <- .unit_root_split(TT, ur_tol)
+  Ts    <- split$T
+  U     <- split$U
+  n     <- n_state
 
   stage1_ok <- TRUE   # forward pass + diffuse/stationary recursion adjoint done
   stage2_ok <- TRUE   # full analytic init adjoint below (FALSE only on failure)

@@ -43,12 +43,20 @@
 # mis-tagged `shock` unless declared. The classifier therefore marks every
 # auto-decision with `source = "auto"` so the passport can warn.
 # ---------------------------------------------------------------------------
-.auto_classify_param <- function(pname) {
+.auto_classify_param <- function(pname, shock_names = character(0)) {
   p <- tolower(pname)
   # Shock standard deviations / measurement-error scales. Note the trailing
   # underscores: `sig_a`/`sigma_e` are shock sds, but bare `sigma` (risk
   # aversion) and `sd` would be deep primitives, so we do NOT match `^sig`/`^sd`.
-  if (grepl("^(sig_|sigma_|sd_|std_|se_|me_)", p) ||
+  # `sig_`/`sigma_`/`se_` also name primitives (sigma_c, risk aversion), so
+  # they count only when the rest names a declared shock (with or without the
+  # shock's own e_/eps_ prefix).
+  shocks <- tolower(shock_names)
+  shocks <- c(shocks, sub("^(epsilon_|epsilon|eps_|eps|eta_|e_|u_|v_|e)", "",
+                          shocks))
+  stem <- if (grepl("^(sig|sigma|se)_", p)) sub("^(sig|sigma|se)_", "", p)
+  if ((!is.null(stem) && stem %in% shocks[nzchar(shocks)]) ||
+      grepl("^(sd_|std_|me_)", p) ||
       grepl("(_sd|_std|_se|_sig|_vol)$", p) ||
       grepl("^stderr", p)) {
     return(list(class = "shock", role = "auxiliary", source = "auto"))
@@ -110,7 +118,7 @@ build_deep_spec <- function(model = NULL, param_names = NULL, block = NULL) {
   rows <- lapply(param_names, function(pn) {
     sp <- block[[pn]]
     if (is.null(sp)) {
-      a <- .auto_classify_param(pn)
+      a <- .auto_classify_param(pn, model$varexo_names %||% character(0))
       sp <- list(class = a$class, role = a$role,
                  reduced_form = NA_character_, from = NA_character_,
                  source = "auto")

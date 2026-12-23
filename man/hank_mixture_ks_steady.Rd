@@ -41,7 +41,8 @@ A list of class \code{hank_mixture_ks} with \code{r}, \code{w},
   \code{blocks} (list of \code{K} \code{\link{hank_het_block}} objects, all
   solved at the clearing \code{(r, w)}), and \code{mkt_residual}
   (\code{Sum_k omega_k*blocks[[k]]$A - K}, the mixture analog of
-  \code{hank_ks}'s \code{mkt_residual}).
+  \code{hank_ks}'s \code{mkt_residual}), and \code{goods_gap}, as in
+  \code{hank_ks_steady}.
 }
 \description{
 Generalizes \code{\link{hank_ks_steady}} to a household that is a

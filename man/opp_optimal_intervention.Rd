@@ -28,7 +28,10 @@ deviations from target. Same dimensions as \code{instrument_irf}. If a
 vector, it is treated as the value at horizon 0.}
 
 \item{loss_weights}{Numeric vector of weights on target variables, or
-a square weight matrix. Defaults to equal weights (identity matrix).}
+a square weight matrix. Defaults to equal weights (identity matrix).
+Forecast columns, weights, targets and every instrument's IRF columns are
+matched to the IRF's column names when named (unknown or missing names are
+an error); unnamed input is read in order.}
 
 \item{target_values}{Numeric vector of target (steady-state) values for
 each variable. If NULL, assumed to be zero (deviation from steady state).}

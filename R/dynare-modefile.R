@@ -40,18 +40,23 @@
 #' @return A list with elements:
 #'   \describe{
 #'     \item{\code{xparam1}}{Numeric vector of estimated parameters at the
-#'       mode (in \code{estimated_params} order). Named with
-#'       \code{parameter_names} when the lengths match.}
+#'       mode, named with \code{parameter_names} when the lengths match. The
+#'       order is Dynare's: standard errors, then correlations, then structural
+#'       parameters, whatever the order of the \code{estimated_params} block.}
 #'     \item{\code{parameter_names}}{Character vector of estimated parameter
 #'       names (from a top-level \code{parameter_names} field or
-#'       \code{M_.param_names}), or \code{NULL} if not present.}
+#'       \code{M_.param_names}) as \code{extract_prior_spec()} writes them:
+#'       Dynare's \code{"stderr e"} is \code{"e"} and \code{"corr e, u"} is
+#'       \code{"corr e,u"}. \code{NULL} if not present.}
 #'     \item{\code{Sigma_e}}{Numeric matrix, the shock covariance at the mode
-#'       (from \code{M_.Sigma_e}), or \code{NULL} if not present.}
+#'       (from \code{M_.Sigma_e}), or \code{NULL} if not present; the mode
+#'       files of recent Dynare versions do not carry it.}
 #'     \item{\code{exo_names}}{Character vector of shock (exogenous variable)
 #'       names (from \code{M_.exo_names}), or \code{NULL} if not present.}
-#'     \item{\code{hh}}{Numeric matrix, the inverse Hessian at the mode, if
-#'       present (Dynare's \code{hh} / \code{hessian} field); else
-#'       \code{NULL}.}
+#'     \item{\code{hh}}{Numeric matrix, the Hessian of minus the log posterior
+#'       at the mode, if present (Dynare's \code{hh} / \code{hessian} field);
+#'       else \code{NULL}. Dynare's posterior covariance, and a proposal
+#'       covariance, is \code{solve(hh)}, not \code{hh}.}
 #'     \item{\code{raw}}{The full object returned by \code{R.matlab::readMat()},
 #'       for callers that need to dig further.}
 #'   }
@@ -102,12 +107,12 @@ read_dynare_mode_file <- function(path) {
     NULL
   }
 
-  ## A top-level struct variable "M_" is renamed "M." by readMat (dots are
-  ## not valid R names and the trailing underscore becomes a dot); try both.
+  ## readMat turns the underscores of a top-level name into dots
+  ## ("M_" -> "M.", "parameter_names" -> "parameter.names"); try both.
   .get_top <- function(name) {
     v <- .get_field(raw, name)
     if (!is.null(v)) return(v)
-    alt <- sub("_$", ".", name)
+    alt <- gsub("_", ".", name, fixed = TRUE)
     if (!identical(alt, name)) {
       v <- .get_field(raw, alt)
       if (!is.null(v)) return(v)
@@ -158,7 +163,7 @@ read_dynare_mode_file <- function(path) {
   ## ------------------------------------------------------------------
   pn_raw <- .get_top("parameter_names")
   if (is.null(pn_raw)) pn_raw <- .get_struct_field(M_, "param_names")
-  parameter_names <- .unwrap_char_field(pn_raw)
+  parameter_names <- .dynare_param_names(.unwrap_char_field(pn_raw))
 
   if (!is.null(xparam1) && !is.null(parameter_names) &&
         length(xparam1) == length(parameter_names)) {
@@ -187,7 +192,7 @@ read_dynare_mode_file <- function(path) {
   }
 
   ## ------------------------------------------------------------------
-  ## hh: inverse Hessian at the mode (top-level "hh", else "hessian")
+  ## hh: Hessian of minus the log posterior (top-level "hh", else "hessian")
   ## ------------------------------------------------------------------
   hh_raw <- .get_top("hh")
   if (is.null(hh_raw)) hh_raw <- .get_top("hessian")
@@ -205,6 +210,18 @@ read_dynare_mode_file <- function(path) {
     hh              = hh,
     raw             = raw
   )
+}
+
+
+## Dynare labels an estimated standard error "stderr e" and a correlation
+## "corr e, u"; prior specs use "e" and "corr e,u".
+.dynare_param_names <- function(nm) {
+  if (is.null(nm)) return(NULL)
+  nm <- sub("^stderr\\s+", "", nm)
+  is_corr <- grepl("^corr\\s+.*,", nm)
+  nm[is_corr] <- vapply(strsplit(sub("^corr\\s+", "", nm[is_corr]), ","),
+                        function(p) .corr_key(trimws(p[1L]), trimws(p[2L])), "")
+  nm
 }
 
 
@@ -297,6 +314,13 @@ polish_dynare_mode <- function(mode, model, data, prior_spec, obs_vars,
          "estimated parameters.", call. = FALSE)
 
   est_names <- prior_spec$name
+  names(xparam1) <- .dynare_param_names(names(xparam1))
+  ## a correlation is the same parameter whichever shock is named first
+  swapped <- vapply(names(xparam1), function(k) {
+    pair <- .corr_pair(k)
+    if (is.null(pair) || k %in% est_names) k else .corr_key(pair[2L], pair[1L])
+  }, "")
+  names(xparam1) <- ifelse(swapped %in% est_names, swapped, names(xparam1))
   unmatched <- setdiff(names(xparam1), est_names)
   if (length(unmatched) > 0L)
     stop(sprintf(

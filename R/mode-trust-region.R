@@ -123,8 +123,20 @@ mode_trust_region <- function(fn, x0, gr = NULL, he = NULL,
     } else .tr_num_hess(fn, x, ...)
   }
 
+  ## A finite-difference stencil that leaves the region where fn is defined
+  ## gives a non-finite curvature: take the smaller-step stencil, and steepest
+  ## descent (identity, radius-controlled) if that leaves it too.
+  safe_hess <- function(x) {
+    H <- hess_fn(x)
+    if (!all(is.finite(H)) && is.null(he)) H <- .tr_num_hess(fn, x, ...)
+    if (!all(is.finite(H))) H <- diag(length(x))
+    H
+  }
+
   x  <- x0
   fx <- fn(x, ...)
+  if (!is.finite(fx))
+    stop("mode_trust_region: the objective is not finite at `x0`.")
   g  <- grad_fn(x)
   delta <- ctrl$delta0
   converged <- FALSE
@@ -135,12 +147,14 @@ mode_trust_region <- function(fn, x0, gr = NULL, he = NULL,
     if (sqrt(sum(g^2)) < ctrl$tol_g) {
       converged <- TRUE; msg <- "gradient tolerance"; break
     }
-    B  <- .tr_modify_pd(hess_fn(x))
+    B  <- .tr_modify_pd(safe_hess(x))
     p  <- .tr_dogleg(g, B, delta)
     np <- sqrt(sum(p^2))
 
     pred_red <- -(sum(g * p) + 0.5 * as.numeric(t(p) %*% B %*% p))
     fx_new   <- fn(x + p, ...)
+    ## an undefined trial point is rejected and shrinks the radius
+    if (!is.finite(fx_new)) fx_new <- Inf
     act_red  <- fx - fx_new
     rho <- if (pred_red > 0) act_red / pred_red else -Inf
 
@@ -162,7 +176,7 @@ mode_trust_region <- function(fn, x0, gr = NULL, he = NULL,
     }
   }
 
-  list(par = x, value = fx, gradient = g, hessian = hess_fn(x),
+  list(par = x, value = fx, gradient = g, hessian = safe_hess(x),
        iterations = it, converged = converged, delta = delta,
        convergence_message = msg)
 }
@@ -185,7 +199,15 @@ mode_trust_region <- function(fn, x0, gr = NULL, he = NULL,
     fp <- fz(xp, ...)
     if (i == 1L && .pskf_freeze_anchor(function(z) fz(z, ...), x))
       fp <- fz(xp, ...)
-    g[i] <- (fp - fz(xm, ...)) / (2 * step)
+    fm <- fz(xm, ...)
+    g[i] <- (fp - fm) / (2 * step)
+    ## one side undefined: difference towards the other
+    if (!is.finite(g[i])) {
+      f0 <- fz(x, ...)
+      g[i] <- if (is.finite(fp)) (fp - f0) / step
+              else if (is.finite(fm)) (f0 - fm) / step
+              else 0
+    }
   }
   g
 }

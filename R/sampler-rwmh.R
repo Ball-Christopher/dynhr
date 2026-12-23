@@ -154,7 +154,80 @@
     msg <- rules[[nm]](v, nm, n_par)
     if (!is.null(msg)) problems <- c(problems, msg)
   }
+  ## The dense metric is a pair: only meaningful once each part is valid.
+  if (!length(problems))
+    problems <- c(problems, .mcmc_metric_pair_problem(args[["M_inv"]],
+                                                      args[["chol_M"]]))
   problems
+}
+
+## M_inv (inverse mass matrix) and chol_M (a square root U of the mass matrix,
+## t(U) %*% U = M) describe ONE metric: the momentum is drawn from chol_M and
+## the kinetic energy / position update use M_inv. Either determines the
+## other (.dense_metric_pair()); a pair that disagrees samples the wrong
+## distribution and is refused. Returns character(0) when fine.
+.mcmc_metric_pair_problem <- function(M_inv, chol_M) {
+  lr_i <- inherits(M_inv, "dynhr_lowrank_metric")
+  lr_c <- inherits(chol_M, "dynhr_lowrank_metric")
+  if (lr_i || lr_c) {
+    if (is.null(M_inv) || is.null(chol_M) || identical(M_inv, chol_M))
+      return(character(0))
+    return("`M_inv` and `chol_M` must be the same low-rank metric object.")
+  }
+  if (is.null(M_inv) && is.null(chol_M)) return(character(0))
+  if (is.null(chol_M)) {
+    v <- diag(M_inv)
+    bad <- .mcmc_r_spd(strict = TRUE)(
+      if (all(is.finite(v)) && all(v > 0)) M_inv / tcrossprod(sqrt(v)) else M_inv,
+      "M_inv", NULL)
+    return(if (is.null(bad)) character(0) else
+      paste(bad, "Without `chol_M` the mass matrix is solve(M_inv)."))
+  }
+  if (is.null(M_inv)) {
+    len <- sqrt(colSums(chol_M^2))
+    if (any(len == 0) ||
+        rcond(chol_M / rep(len, each = nrow(chol_M))) <= .Machine$double.eps)
+      return("`chol_M` must be non-singular: without `M_inv` it is solve(t(chol_M) %*% chol_M).")
+    return(character(0))
+  }
+  if (nrow(M_inv) != nrow(chol_M))
+    return("`M_inv` and `chol_M` must have the same order.")
+  ## chol_M %*% M_inv %*% t(chol_M) = I whatever the units of the parameters.
+  ## The round-off of a pair computed as chol(solve(M_inv)) grows with the
+  ## SQUARED condition number of the metric in correlation units (solve() is not
+  ## exactly symmetric and chol() reads one triangle).
+  err <- max(abs(chol_M %*% M_inv %*% t(chol_M) - diag(nrow(M_inv))))
+  v   <- abs(diag(M_inv))
+  rc  <- if (all(is.finite(v)) && all(v > 0)) rcond(M_inv / tcrossprod(sqrt(v)))
+         else 1
+  tol <- max(1e-4, min(.05, 100 * .Machine$double.eps / rc^2))
+  if (err > tol)
+    return(sprintf(paste0("`M_inv` and `chol_M` contradict each other: chol_M must satisfy ",
+                          "t(chol_M) %%*%% chol_M = solve(M_inv) (max |chol_M %%*%% M_inv %%*%% ",
+                          "t(chol_M) - I| = %s). Supply one of them only."),
+                   format(err, digits = 3)))
+  character(0)
+}
+
+## Complete a validated (M_inv, chol_M) pair from whichever part was given.
+## The inverse is taken with every parameter in its own units (unit diagonal),
+## so standard deviations of 1e-6 and 1e2 side by side are not "singular".
+.dense_metric_pair <- function(M_inv, chol_M) {
+  if (inherits(M_inv, "dynhr_lowrank_metric") ||
+      inherits(chol_M, "dynhr_lowrank_metric")) {
+    m <- if (is.null(M_inv)) chol_M else M_inv
+    return(list(M_inv = m, chol_M = m))
+  }
+  sym <- function(A) (A + t(A)) / 2
+  if (!is.null(M_inv) && is.null(chol_M)) {
+    u <- sqrt(diag(M_inv))
+    chol_M <- chol(sym(solve(M_inv / tcrossprod(u)))) / rep(u, each = length(u))
+  } else if (is.null(M_inv) && !is.null(chol_M)) {
+    u <- sqrt(colSums(chol_M^2))
+    M_inv <- sym(solve(crossprod(chol_M / rep(u, each = length(u))))) /
+      tcrossprod(u)
+  }
+  list(M_inv = M_inv, chol_M = chol_M)
 }
 
 ## The value of `nm`: the supplied one, else the sampler's own default.
@@ -447,6 +520,7 @@ rwmh <- function(log_post_fn, theta0, Sigma_prop,
 
   n_accept <- 0L
   i_start  <- 1L
+  stored_only <- FALSE   # resume that asks for no new iterations
   t_start  <- Sys.time()
 
   if (ckpt_resume) {
@@ -473,6 +547,11 @@ rwmh <- function(log_post_fn, theta0, Sigma_prop,
     L             <- .robust_chol(Sigma_curr, n_par)
     n_accept      <- st$n_accept
     n_burn        <- st$n_burn          # original burn-in fixes the retained set
+    if (n_draws <= n_burn)
+      .dynhr_abort("checkpoint resume (rwmh): n_draws = ", n_draws, " does not ",
+                   "exceed the saved burn-in of ", n_burn, ", so no draw would ",
+                   "be retained. Nothing was modified.",
+                   class = "dynhr_error_checkpoint_n_draws")
     i_start       <- st$n_done
     ## Adapter state (saved AFTER the saved iteration's updates).
     if (!is.null(st$accepted))
@@ -488,7 +567,8 @@ rwmh <- function(log_post_fn, theta0, Sigma_prop,
     block_total_window  <- st$block_total_window  %||% 0L
     block_accept_total  <- st$block_accept_total  %||% 0L
     block_total_total   <- st$block_total_total   %||% 0L
-    .ckpt_truncate(ckpt_paths, st$n_done, n_par)  # drop any post-state partial flush
+    # drop any post-state partial flush (nothing to run: files left untouched)
+    stored_only <- .ckpt_resume_history(ckpt_paths, st$n_done, n_draws, n_par)
     assign(".Random.seed", st$rng, envir = .GlobalEnv)
   } else {
     # ---- Fresh run: record draw 1 (to the streaming buffer or the in-RAM chain).
@@ -657,9 +737,10 @@ rwmh <- function(log_post_fn, theta0, Sigma_prop,
     # Materialize the full chain from the streamed files for the return value.
     # checkpoint$return_chain = FALSE skips this for very long runs (the draws
     # remain on disk; read them with .ckpt_read_draws() or resume to extend).
-    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp)
+    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp, n_draws, head = stored_only)
     chain <- if (isFALSE(checkpoint$return_chain)) NULL else
-      .ckpt_read_draws(ckpt_paths$draws, n_par, par_names)
+      .ckpt_read_draws(ckpt_paths$draws, n_par, par_names, n_draws,
+                       head = stored_only)
   }
   post_chain   <- if (is.null(chain)) NULL else
     chain[(n_burn + 1):n_draws, , drop = FALSE]
@@ -680,7 +761,8 @@ rwmh <- function(log_post_fn, theta0, Sigma_prop,
     full_chain        = chain,
     logpost_trace     = logpost_trace,
     post_logpost      = post_logpost,
-    acceptance_rate   = n_accept / (n_draws - 1),
+    ## n_accept covers every iteration run, including stored ones not returned
+    acceptance_rate   = n_accept / (max(n_draws, i_start) - 1),
     scale             = scale,
     n_draws           = n_draws,
     n_burn            = n_burn,
@@ -772,8 +854,13 @@ rwmh_cpm <- function(log_post_fn, theta0, Sigma_prop,
     names(th) <- par_names
     th
   }
+  ## The priming call must capture the mutation buffers (capture_U); mocks
+  ## without that formal keep the old two-argument call.
+  has_capture <- "capture_U" %in% names(formals(log_post_fn))
   .cpm_eval <- function(state, U_list) {
-    r <- log_post_fn(.cpm_theta(state), U_list = U_list)
+    r <- if (has_capture) {
+      log_post_fn(.cpm_theta(state), U_list = U_list, capture_U = TRUE)
+    } else log_post_fn(.cpm_theta(state), U_list = U_list)
     r$lp_theta <- r$logpost
     if (!is.null(transform) && !is.null(r$logpost))
       r$logpost <- r$logpost + transform$log_jacobian(state)
@@ -794,6 +881,36 @@ rwmh_cpm <- function(log_post_fn, theta0, Sigma_prop,
   if (is.null(U_curr))
     stop("rwmh_cpm: log_post_fn did not return U_list. ",
          "Use make_log_posterior_tpf (TPF likelihood only).", call. = FALSE)
+
+  ## The U_list=NULL priming call may return NA in scalar/K-vector z slots (the
+  ## filter drew those uniforms internally and recorded no z). NA would
+  ## propagate through the AR(1) update, silently disabling sorted-CPM
+  ## resampling for the whole chain, so fill them with fresh z ~ N(0,1) now.
+  ## Review 35 / F6: the INITIAL log posterior must be computed with exactly
+  ## the list that is later replayed. It used to be computed first (on the
+  ## kernel's own unsorted resampling draws) and the slots filled afterwards,
+  ## so the first acceptance comparison used a likelihood from a different
+  ## resampling path than every proposal -- and the mismatch could persist
+  ## through rejections. Fill first, re-evaluate WITH the filled list, and
+  ## take lp_curr / U_curr from that replay. (make_log_posterior_tpf pre-draws
+  ## these z under capture_U, so for it only fully-missing periods are NA.)
+  .cpm_fill_na <- function(U) lapply(U, function(u) {
+    if (!is.matrix(u) && is.numeric(u) && anyNA(u)) rnorm(length(u)) else u
+  })
+  if (any(vapply(U_curr, function(u) !is.matrix(u) && is.numeric(u) && anyNA(u),
+                 logical(1L)))) {
+    res0 <- .cpm_eval(state0, U_list = .cpm_fill_na(U_curr))
+    lp_curr <- res0$logpost
+    lp_theta_curr <- res0$lp_theta
+    if (!is.finite(lp_curr))
+      stop("rwmh_cpm: Initial parameter vector has -Inf log-posterior ",
+           "under the replayed auxiliary draws. Check starting values.",
+           call. = FALSE)
+    if (is.null(res0$U_list))
+      stop("rwmh_cpm: log_post_fn did not return U_list on replay.",
+           call. = FALSE)
+    U_curr <- res0$U_list
+  }
 
   ## Infer dimensions from U_curr.
   ## U_curr layout (3T+1 entries; 2T+1 for the legacy layout):
@@ -821,15 +938,11 @@ rwmh_cpm <- function(log_post_fn, theta0, Sigma_prop,
   ## filter drew its uniforms internally and did not record a z). NA would
   ## propagate through the AR(1) update, silently disabling sorted-CPM resampling
   ## for the whole chain — draw fresh z ~ N(0,1) now for each NA-filled slot.
-  U_curr <- lapply(U_curr, function(u) {
-    if (!is.matrix(u) && is.numeric(u) && any(is.na(u)))
-      rnorm(length(u))
-    else u
-  })
+  U_curr <- .cpm_fill_na(U_curr)
 
   ## Pre-record per-slot dimensions for the AR(1) update (only for matrix slots)
   U_dims <- lapply(U_curr, function(U_t) {
-    if (is.matrix(U_t)) c(nrow(U_t), N) else c(length(U_t), 1L)
+    if (is.matrix(U_t)) c(nrow(U_t), ncol(U_t)) else c(length(U_t), 1L)
   })
 
   state_curr <- state0
@@ -839,7 +952,7 @@ rwmh_cpm <- function(log_post_fn, theta0, Sigma_prop,
   n_accept         <- 0L
   t_start          <- Sys.time()
 
-  for (i in 2:n_draws) {
+  for (i in seq_len(n_draws)[-1L]) {
 
     ## -- Propose theta ---------------------------------------------------------
     z          <- rnorm(n_par)
@@ -855,8 +968,8 @@ rwmh_cpm <- function(log_post_fn, theta0, Sigma_prop,
     ##   same N(0,1) marginal is preserved by the AR(1) update.
     U_prop <- mapply(function(U_t, dims, utype) {
       if (identical(utype, "matrix")) {
-        nr <- dims[1L]
-        rho_u * U_t + rho_c * matrix(rnorm(nr * N), nr, N)
+        nr <- dims[1L]; nc <- dims[2L]  # mutation slots are nr x (stages*n_mh*N)
+        rho_u * U_t + rho_c * matrix(rnorm(nr * nc), nr, nc)
       } else {
         ## Scalar z OR K-vector z: AR(1) update preserving N(0,1) marginal
         ## (length(U_t) == 1 for scalar, length(U_t) == K for kvec)

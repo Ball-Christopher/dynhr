@@ -49,7 +49,8 @@ An object of class \code{dynhr_bk_distance}: a list with
     \eqn{|\lambda| = 1}).}
   \item{grad_lambda}{named complex \eqn{\partial_\theta \lambda_c}.}
   \item{determinate}{logical Blanchard-Kahn verdict at \code{params}.}
-  \item{n_unstable,n_forward}{the BK counts behind \code{determinate}.}
+  \item{n_unstable,n_forward}{the BK counts behind \code{determinate};
+    \code{n_unstable} includes the infinite generalized eigenvalues.}
 }
 \description{
 At the parameter point \code{params}, finds the generalized eigenvalue of

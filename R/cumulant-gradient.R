@@ -113,7 +113,12 @@
   c3_model <- NULL
   c4_model <- NULL
 
-  if (any(orders >= 3L) && dr_order >= 2L) {
+  skewed <- !is.null(.cumulant_shock_skew(
+    model, dr2$exo_names, params, .resolve_sigma_e(dr2, model, params)))
+  if (skewed)
+    .check_skew_moments(dr_order, orders, lags, what = "cumulant moments")
+
+  if (any(orders >= 3L) && (dr_order >= 2L || (skewed && 3L %in% orders))) {
     c3_result <- tryCatch(
       compute_third_cumulant(dr2, model, params),
       error = function(e) .dynhr_reraise_bug(e, NULL)
@@ -291,8 +296,11 @@ cumulant_loglik_grad <- function(model, compiled, dr, params, param_names,
 
     h <- h_rel * (abs(pval) + 1e-8)   # absolute step
 
+    ## with the parameters the steady_state_model computes at the point
     params_p <- params; params_p[pnm] <- pval + h
     params_m <- params; params_m[pnm] <- pval - h
+    params_p <- .ssm_consistent_params(model, params_p)
+    params_m <- .ssm_consistent_params(model, params_m)
 
     dr_p <- .resolve_order2(model, compiled, params_p, dr)
     dr_m <- .resolve_order2(model, compiled, params_m, dr)

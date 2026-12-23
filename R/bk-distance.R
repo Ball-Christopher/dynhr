@@ -79,9 +79,10 @@
 
 #' Generalized eigenvalues, right and left eigenvectors of a pencil
 #'
-#' Solves \eqn{E x = \lambda D x} and \eqn{y^H E = \lambda y^H D}. Returns
-#' FINITE eigenvalues only (infinite generalized eigenvalues, \eqn{\beta \approx
-#' 0}, are the pencil's static/redundant directions and never the BK wall).
+#' Solves \eqn{E x = \lambda D x} and \eqn{y^H E = \lambda y^H D}. Returns all
+#' eigenvalues and a logical \code{finite}. Infinite generalized eigenvalues
+#' (\eqn{\beta \approx 0}) are never the BK wall, but they do count as unstable
+#' roots in the Blanchard-Kahn condition.
 #'
 #' @keywords internal
 .bk_geigen <- function(D, E, finite_tol = 1e-9) {
@@ -95,6 +96,19 @@
   W    <- geL$vectors
   finite <- is.finite(lam) & (abs(ge$beta) > finite_tol * max(abs(ge$alpha), 1))
   list(lambda = lam, V = V, lambdaL = lamL, W = W, finite = finite)
+}
+
+
+## Number of unstable roots for the BK count. Infinite generalised eigenvalues
+## (the non-finite ones) ARE unstable: they are matched by forward-looking
+## variables like any explosive root. Unit roots follow solve_perturbation():
+## unstable if that satisfies the count (always in a Ramsey model), else stable.
+.bk_n_unstable <- function(eg, n_forward, ramsey = FALSE, tol = 1e-6) {
+  mods <- Mod(eg$lambda[eg$finite])
+  n <- sum(!eg$finite) + sum(mods > 1 + tol)
+  n_unit <- sum(abs(mods - 1) <= tol)
+  if (n_unit > 0 && (ramsey || n + n_unit == n_forward)) n <- n + n_unit
+  n
 }
 
 
@@ -159,7 +173,8 @@
 #'     \eqn{|\lambda| = 1}).}
 #'   \item{grad_lambda}{named complex \eqn{\partial_\theta \lambda_c}.}
 #'   \item{determinate}{logical Blanchard-Kahn verdict at \code{params}.}
-#'   \item{n_unstable,n_forward}{the BK counts behind \code{determinate}.}
+#'   \item{n_unstable,n_forward}{the BK counts behind \code{determinate};
+#'     \code{n_unstable} includes the infinite generalized eigenvalues.}
 #' @seealso \code{\link{bk_collision_prob}}
 #' @examples
 #' \dontrun{
@@ -216,10 +231,11 @@ bk_distance <- function(model, compiled, params = NULL, param_names = NULL,
          "0) at the crossing eigenvalue -- eigenvalue is (near) defective; ",
          "the analytic derivative is not defined here.")
 
-  ## BK verdict (finite unstable count vs forward-looking count).
-  mods <- Mod(eg$lambda[fin])
-  n_unstable <- sum(mods > 1 + 1e-8)
+  ## BK verdict: unstable roots vs forward-looking count, counted as
+  ## solve_perturbation() counts them.
   n_forward  <- pen$p - pen$n_minus
+  ramsey <- isTRUE(model$ramsey_context) || any(grepl("^MULT_", model$var_names))
+  n_unstable <- .bk_n_unstable(eg, n_forward, ramsey)
   determinate <- (n_unstable == n_forward)
 
   ## --- analytic gradient via FD of the pencil only -------------------------

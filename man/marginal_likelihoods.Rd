@@ -8,7 +8,8 @@ marginal_likelihoods(
   result,
   tau = 0.5,
   mode_result = NULL,
-  se_method = c("batch", "iid")
+  se_method = c("batch", "iid"),
+  prior_spec = NULL
 )
 }
 \arguments{
@@ -26,6 +27,10 @@ does not carry one.}
 
 \item{se_method}{\code{"batch"} (default; honest for autocorrelated MCMC
 draws) or \code{"iid"}, for the MHM and THAMES standard errors.}
+
+\item{prior_spec}{Optional prior specification used to renormalise the
+prior when \code{result} does not carry one (e.g. a \code{dynhr_chains}
+object from \code{\link{dynhr_mcmc}}); see Details.}
 }
 \value{
 A data frame with columns \code{estimator}, \code{log_mdd},
@@ -50,6 +55,19 @@ An estimator the result cannot support is reported as \code{NA} with the
 reason in \code{note}; the function does not error for that.
 }
 \details{
+\strong{Prior convention.} Every row is the evidence under the prior
+RENORMALISED over its bounds, \eqn{p(\theta)/c} with \eqn{c} the prior
+probability inside \code{[lower, upper]}. SMC samples from that prior.
+\code{\link{log_prior}} does not renormalise, so the Laplace, MHM and THAMES
+estimates, which are built from log-posterior values, have \eqn{\log c}
+subtracted. \eqn{c} is computed from the prior CDFs (independent across
+parameters), from \code{prior_spec} or the specification the result
+carries; this assumes the log posterior was built with \code{log_prior()}.
+When no specification is available, those three rows are left as they are
+and \code{note} labels them \code{UNNORMALISED prior}: with a truncating
+bound they differ from the SMC row by \eqn{-\log c}. A system prior enters
+every row as the same unnormalised factor.
+
 Disagreement between the draw-based estimators well beyond their
 \code{se} is itself a diagnostic (non-Gaussian or multimodal posterior,
 draws piled against a bound); do not pick the most favourable row.

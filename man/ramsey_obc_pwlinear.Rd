@@ -63,6 +63,7 @@ An object of class \code{dynhr_ramsey_obc_pwl} containing:
   \item{regime_path}{Integer vector: optimal regime path (bitfield encoding).}
   \item{irf}{T x n_aug matrix (rows = periods) of deviations from the Ramsey steady state
     under the Ramsey OBC policy.}
+  \item{converged}{Logical: the regime path satisfies complementarity.}
   \item{meta}{Metadata.}
 }
 \description{
@@ -76,8 +77,9 @@ OBC-constrained Ramsey equilibrium.
 The algorithm:
   1. Build the augmented Ramsey system via \code{\link{ramsey_model}}.
   2. Extract the linear system matrices from the augmented compiled model.
-  3. For each OBC spec, construct the binding-regime system by replacing
-     the constrained equation with the binding constraint.
+  3. For each bound on \code{x}, construct the binding-regime system by
+     replacing the planner's first-order condition with respect to \code{x}
+     with \code{x = bound}.
   4. Run the OccBin guess-and-verify iteration of
      \code{\link{boehl_solve_regime_path}} on the impulse path: each
      candidate regime path is solved with its time-varying rules (the

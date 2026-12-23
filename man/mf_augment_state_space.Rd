@@ -31,16 +31,20 @@ Turns a compact state-space from \code{\link{build_dsge_state_space}} into
 one whose observables are \code{k}-period aggregates of the higher-frequency
 model variables, by appending the lag states the aggregator needs (see the
 file header of \code{R/mixed-frequency.R} for the algebra).  The result is
-an ordinary \code{dsge_ss}, so \code{\link{kalman_smoother}} smooths it
-unchanged -- which is how a monthly latent is recovered from quarterly
-data.
+an ordinary \code{dsge_ss}. To filter or smooth mixed-frequency data there
+is no need to call this: set \code{model$obs_aggregation}, and
+\code{\link{kalman_filter}} and \code{\link{kalman_smoother}} augment the
+state space themselves (the latent monthly value is the state
+\code{"<observable>_L0"} of the result). \code{kalman_smoother()} takes a
+model and decision rules, not a \code{dsge_ss}.
 }
 \details{
 The state block, the shock block and every non-aggregated observation row
 are carried over unchanged, so the identity spec is a no-op.
 }
 \seealso{
-\code{\link{kalman_filter}} (which does the same augmentation
-  internally from \code{model$obs_aggregation}),
+\code{\link{kalman_filter}} and \code{\link{kalman_smoother}}
+  (which do the same augmentation internally from
+  \code{model$obs_aggregation}),
   \code{\link{mf_expand_observations}}
 }

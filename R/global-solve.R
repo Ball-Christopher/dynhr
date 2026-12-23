@@ -31,6 +31,14 @@
 #' Uses the simultaneous-Newton approach: at each collocation node, all
 #' current-period endogenous variables are found jointly via \code{nleqslv}.
 #'
+#' Expectations integrate over \eqn{\epsilon_{t+1} \sim N(0, \Sigma_e)} with
+#' the correlations (and covariances) of the model's \code{shocks} block:
+#' the tensor-product Gauss-Hermite nodes are mapped through a Cholesky factor
+#' of \eqn{\Sigma_e} (an eigendecomposition root when it is singular). A
+#' \eqn{\Sigma_e} that is not positive semidefinite is an error. The
+#' solution stores \code{Sigma_e}, which \code{simulate()} and the accuracy
+#' checks draw from.
+#'
 #' @param compiled  dynhr_compiled from \code{compile_model()}.
 #' @param ss        Steady-state result from \code{solve_steady()} or named
 #'   numeric of steady-state values.
@@ -148,6 +156,12 @@ solve_global <- function(compiled,
   idx_exo <- vapply(exo, function(nm) col_of(nm, 0L), integer(1))
   names(idx_exo) <- exo
 
+  ## Parameters that steady_state_model computes: their values at this steady
+  ## state, not the calibrated placeholders (equations AND shock stderr).
+  params <- .params_at_ss(model, params,
+                          solved = (if (inherits(ss, "dynhr_steady"))
+                                      ss$params) %||% params)
+
   ## ------------------------------------------------------------------
   ## 2b. VALIDATE the model class, before anything can fail obscurely.
   ## ------------------------------------------------------------------
@@ -162,7 +176,10 @@ solve_global <- function(compiled,
   ## ------------------------------------------------------------------
   ## 3. Shock standard deviations
   ## ------------------------------------------------------------------
-  shock_sds <- .get_shock_sds(model, params)
+  ## The shock law N(0, Sigma_e), correlations included: the quadrature, the
+  ## simulator, the particle filter and the accuracy checks all use it.
+  law       <- .global_shock_law(model, exo, params)
+  shock_sds <- law$sds
 
   ## ------------------------------------------------------------------
   ## 4. State domain
@@ -198,7 +215,10 @@ solve_global <- function(compiled,
       pairing     = pairing,
       exo         = exo,
       state_sd    = sd_state,
-      n_quad      = n_quad
+      n_quad      = n_quad,
+      ## With correlated shocks the tensor nodes mapped through the root reach
+      ## further, per shock, than the largest scalar node times its sd.
+      shock_reach = stats::setNames(rowSums(abs(law$root)) / shock_sds, exo)
     )
   } else {
     for (nm in state_names)
@@ -209,9 +229,7 @@ solve_global <- function(compiled,
   ## ------------------------------------------------------------------
   ## 5. Gauss-Hermite quadrature
   ## ------------------------------------------------------------------
-  gh        <- gauss_hermite(n_quad)
-  q_nodes   <- gh$nodes
-  q_weights <- gh$weights
+  quad      <- .global_quad(n_quad, law$root)
 
   ## ------------------------------------------------------------------
   ## 6. Chebyshev collocation grid
@@ -452,20 +470,10 @@ solve_global <- function(compiled,
   ## Returns a numeric vector of length n_eq.
   ## ------------------------------------------------------------------
   expected_residual <- function(y_lag_vec, y_cur_vec) {
-    ## Build shock combinations (tensor product for multi-shock models)
-    ## Each draw = sigma_k * standard_node_k
-    if (n_exo == 1L) {
-      shock_mat  <- matrix(q_nodes * shock_sds[1L], ncol = 1L)
-      w_combined <- q_weights
-    } else {
-      qn_list <- lapply(seq_len(n_exo), function(k) q_nodes * shock_sds[k])
-      shock_mat  <- as.matrix(expand.grid(qn_list))
-      qw_list    <- replicate(n_exo, q_weights, simplify = FALSE)
-      w_mat      <- as.matrix(expand.grid(qw_list))
-      w_combined <- apply(w_mat, 1L, prod)
-      w_combined <- w_combined / sum(w_combined)
-    }
-    n_combo <- nrow(shock_mat)
+    ## Correlated t+1 shock nodes (rows) and their weights.
+    shock_mat  <- quad$nodes
+    w_combined <- quad$weights
+    n_combo    <- nrow(shock_mat)
 
     acc <- numeric(n_eq)
 
@@ -625,8 +633,8 @@ solve_global <- function(compiled,
                            eval_policy = eval_policy,
                            norm_state_lag = norm_state_lag,
                            compute_next_lag = compute_next_lag,
-                           endo = endo, exo = exo,
-                           shock_sds = shock_sds, n_quad = n_quad)
+                           endo = endo,
+                           shock_mat = quad$nodes)
   domain_clip_solve <- clip_at(grid_nat)
 
   erg_grid <- .gs_ergodic_grid(state_names, ss_vals, sd_state,
@@ -656,6 +664,8 @@ solve_global <- function(compiled,
       all_endo_names = endo,           # all endogenous vars
       shock_names    = exo,
       shock_sds      = shock_sds,
+      Sigma_e        = law$Sigma_e,  # shock law of the quadrature / simulator
+      shock_root     = law$root,     # tcrossprod(shock_root) = Sigma_e
       state_domain   = state_domain,
       ss_vals        = ss_vals,
       params         = params,
@@ -709,18 +719,73 @@ solve_global <- function(compiled,
 ##   * Even on the single-shock path it read the frozen numeric `stderr`, so
 ##     an ESTIMATED shock standard deviation (`stderr sig_a;`) had no effect
 ##     on the projection solution -- the P0 bug, in the global solver.
-## The 0.01 fallback is kept for shocks whose std resolves to 0 (no shocks
-## block at all): a zero-variance shock would collapse the quadrature.
+## A shock whose std resolves to 0 (no entry in the shocks block) keeps sd 0,
+## as in the particle filter; its state gets a small box
+## (.auto_state_domain()).
 .get_shock_sds <- function(model, params) {
   exo <- model$varexo_names
-  sds <- setNames(rep(0.01, length(exo)), exo)
-  se  <- tryCatch(.get_shock_stderr(model, exo, params),
-                  error = function(e) .dynhr_reraise_bug(e, NULL))
-  if (!is.null(se)) {
-    ok <- is.finite(se) & se > 0
-    sds[ok] <- se[ok]
+  ## the same law as the particle filter's .get_shock_cov(): a shock without a
+  ## variance in the shocks block has sd 0 (it was given 0.01 here)
+  setNames(abs(.get_shock_stderr(model, exo, params))[seq_along(exo)], exo)
+}
+
+## A factor `root` with tcrossprod(root) = Sigma: diagonal for a diagonal
+## Sigma, the lower Cholesky factor when Sigma is positive definite, and an
+## eigendecomposition root when it is singular. NULL when Sigma is not a
+## covariance matrix (the caller refuses or rejects the draw).
+.global_shock_root <- function(Sigma) {
+  Sigma <- as.matrix(Sigma)
+  v <- diag(Sigma)
+  if (!all(is.finite(Sigma)) || any(v < 0)) return(NULL)
+  s <- sqrt(v)
+  off <- Sigma
+  diag(off) <- 0
+  if (all(off == 0)) return(diag(s, nrow = length(s)))
+  ## Rank decisions on the correlation scale, so shock units do not matter.
+  si <- ifelse(s > 0, s, 1)
+  eg <- eigen(Sigma / tcrossprod(si), symmetric = TRUE)
+  tol <- 1e-10
+  if (min(eg$values) < -tol) return(NULL)
+  if (min(eg$values) > tol) return(t(chol(Sigma)))
+  si * (eg$vectors %*% diag(sqrt(pmax(eg$values, 0)), nrow = length(v)))
+}
+
+## The shock law of the global solver: the standard deviations of
+## .get_shock_sds() (or `sds`, which override them) with the correlations of
+## the model's shock covariance.
+.global_shock_law <- function(model, exo, params, sds = NULL) {
+  if (is.null(sds)) sds <- .get_shock_sds(model, params)
+  sds <- sds[exo]
+  Se <- .get_shock_cov(model, exo, params)
+  s0 <- sqrt(pmax(diag(Se), 0))
+  ok <- s0 > 0
+  C  <- diag(length(exo))
+  C[ok, ok] <- Se[ok, ok] / tcrossprod(s0[ok])
+  diag(C) <- 1
+  Sigma <- C * tcrossprod(sds)
+  dimnames(Sigma) <- list(exo, exo)
+  bad <- any(Se[!ok, ] != 0 & row(Se)[!ok, ] != col(Se)[!ok, ])
+  root <- if (bad) NULL else .global_shock_root(Sigma)
+  if (is.null(root))
+    .dynhr_abort("solve_global: the shock covariance (stderr / corr entries ",
+                 "of the shocks block) is not positive semidefinite.",
+                 class = "dynhr_error_shocks_spec")
+  list(sds = sds, Sigma_e = Sigma, root = root)
+}
+
+## Tensor-product Gauss-Hermite rule for eps = root %*% z, z ~ N(0, I).
+## `nodes` is n_combo x n_exo.
+.global_quad <- function(n_quad, root) {
+  gh    <- gauss_hermite(n_quad)
+  n_exo <- nrow(root)
+  Z <- as.matrix(expand.grid(replicate(n_exo, gh$nodes, simplify = FALSE)))
+  w <- if (n_exo == 1L) gh$weights else {
+    w_mat <- as.matrix(expand.grid(replicate(n_exo, gh$weights,
+                                             simplify = FALSE)))
+    w_prod <- apply(w_mat, 1L, prod)
+    w_prod / sum(w_prod)
   }
-  sds
+  list(nodes = Z %*% t(root), weights = w)
 }
 
 ## Unconditional (stationary) standard deviation of each state under the
@@ -737,13 +802,15 @@ solve_global <- function(compiled,
 ## Returns NULL when the rule cannot be applied (no order-1 solution, or a
 ## non-stationary Lyapunov solve).
 #' @noRd
-.dr_state_sd <- function(dr, model, params, shock_sds = NULL) {
+.dr_state_sd <- function(dr, model, params, shock_sds = NULL,
+                         Sigma_e = NULL) {
   if (is.null(dr) || is.null(dr$state_vars) || !length(dr$state_vars))
     return(NULL)
   TT <- dr$ghx[dr$state_idx, , drop = FALSE]
   RR <- dr$ghu[dr$state_idx, , drop = FALSE]
-  Se <- tryCatch(.get_shock_cov(model, dr$exo_names, params),
-                 error = function(e) .dynhr_reraise_bug(e, NULL))
+  Se <- Sigma_e %||%
+    tryCatch(.get_shock_cov(model, dr$exo_names, params),
+             error = function(e) .dynhr_reraise_bug(e, NULL))
   if (is.null(Se)) return(NULL)
   if (!is.null(shock_sds)) {
     s0 <- sqrt(pmax(diag(as.matrix(Se)), 0))
@@ -817,18 +884,13 @@ solve_global <- function(compiled,
 ##
 #' @noRd
 .gs_clip_frac <- function(state_names, state_domain, eval_policy,
-                          norm_state_lag, compute_next_lag, endo, exo,
-                          shock_sds, n_quad) {
+                          norm_state_lag, compute_next_lag, endo,
+                          shock_mat) {
   n_state <- length(state_names)
-  n_exo   <- length(exo)
   lo <- vapply(state_names, function(nm) state_domain[[nm]][1L], numeric(1))
   hi <- vapply(state_names, function(nm) state_domain[[nm]][2L], numeric(1))
 
-  ## The SAME tensor-product Gauss-Hermite node set expected_residual() uses.
-  gh <- gauss_hermite(n_quad)
-  shock_mat <- if (n_exo == 1L) matrix(gh$nodes * shock_sds[1L], ncol = 1L) else
-    as.matrix(expand.grid(lapply(seq_len(n_exo),
-                                 function(k) gh$nodes * shock_sds[k])))
+  ## `shock_mat` is the node set expected_residual() integrates over.
   n_combo <- nrow(shock_mat)
 
   function(grid_nat) {
@@ -918,7 +980,7 @@ solve_global <- function(compiled,
                                level_cap_min = 0.1, pos_floor_frac = 0.05,
                                boundary_frac = 0.4,
                                n_quad = 5L, erg_cover = .gs_clip_n_sd,
-                               reach_margin = 1.05) {
+                               reach_margin = 1.05, shock_reach = NULL) {
   domain <- vector("list", length(state_names))
   names(domain) <- state_names
 
@@ -959,8 +1021,11 @@ solve_global <- function(compiled,
       ## not a guarantee.
       quad_reach <- reach_margin *
         (abs(rho_val) * erg_cover * sigma_stat +
-           .gs_quad_reach(n_quad) * sd_eff / abs(rho_val))
+           .gs_quad_reach(n_quad) * sd_eff / abs(rho_val) *
+           (if (is.null(shock_reach)) 1 else shock_reach[[exo[si]]]))
       half_width <- max(domain_cover * sigma_feed, quad_reach)
+      ## a shock with no variance: a small box, not a degenerate one
+      if (sd_eff == 0) half_width <- floor_frac * max(abs(ss_val), 1)
     } else {
       ## The old, shock-blind ±40%-of-level rule.  Since F3-B (follow-up) it
       ## is ONLY the no-order-1-solution fallback; it is no longer a CAP on

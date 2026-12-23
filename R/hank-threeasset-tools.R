@@ -58,9 +58,17 @@
 hank_het3_fingerprint <- function(block, n = 16L) {
   if (!inherits(block, "hank_het3_block"))
     stop("hank_het3_fingerprint: 'block' must be a hank_het3_block.")
-  ## Order is fixed and explicit, NOT names(block): a future field appended to
-  ## the block would otherwise silently change every existing fingerprint.
-  parts <- list(
+  parts <- c(.hank_het3_fingerprint_fields(block),
+             .hank_pi_fn_parts(block$Pi_fn, block$Pi_inputs))
+  .hank_fingerprint_hash(parts, n, "hank_het3_fingerprint")
+}
+
+
+## Every hashed field except the transition function. Order is fixed and
+## explicit, NOT names(block): a future field appended to the block would
+## otherwise silently change every existing fingerprint.
+.hank_het3_fingerprint_fields <- function(block) {
+  list(
     block$d_grid, block$f_grid, block$a_grid, block$Pi, block$e,
     block$beta, block$eis,
     block$rd, block$rf, block$ra, block$w,
@@ -73,7 +81,6 @@ hank_het3_fingerprint <- function(block, n = 16L) {
     ## arguments differ only in name are different wirings of the DAG.
     names(block$Pi_inputs), unlist(block$Pi_inputs, use.names = FALSE)
   )
-  .hank_fingerprint_hash(parts, n, "hank_het3_fingerprint")
 }
 
 
@@ -238,6 +245,11 @@ hank_het3_jacobian_checkpoint <- function(block, T_h, dir, inputs = NULL,
     dir.create(dir, recursive = TRUE)
 
   fp <- hank_het3_fingerprint(block)
+  ## What the fingerprint of this block was before it covered Pi_fn. A file
+  ## carrying it may come from a different transition function: recompute it.
+  fp_no_pi_fn <- if (!is.null(block$Pi_fn))
+    .hank_fingerprint_hash(.hank_het3_fingerprint_fields(block), 16L,
+                           "hank_het3_jacobian_checkpoint")
   J <- setNames(vector("list", length(outputs)), outputs)
   for (o in outputs) J[[o]] <- setNames(vector("list", length(inputs)), inputs)
 
@@ -249,7 +261,11 @@ hank_het3_jacobian_checkpoint <- function(block, T_h, dir, inputs = NULL,
       ok <- identical(cached$fingerprint, fp) &&
         identical(as.integer(cached$T_h), as.integer(T_h)) &&
         all(outputs %in% names(cached$columns))
-      if (ok) {
+      if (identical(cached$fingerprint, fp_no_pi_fn) &&
+          identical(as.integer(cached$T_h), as.integer(T_h))) {
+        .dynhr_inform("hank_het3_jacobian_checkpoint: '", path, "' was written ",
+                      "before the fingerprint covered Pi_fn; recomputing it.")
+      } else if (ok) {
         piece <- cached$columns
         if (verbose) .dynhr_inform("hank_het3_jacobian_checkpoint: reusing '", i, "'")
       } else if (!identical(cached$fingerprint, fp) ||

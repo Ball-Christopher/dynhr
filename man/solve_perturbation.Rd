@@ -60,20 +60,19 @@ alpha != 0), is refused with an error of class
 odd-sigma cross terms and fourth-cumulant terms such shocks
 require at those orders are not formed.}
 
-\item{loglinear}{Logical (default FALSE). When TRUE, returns the first-order
-decision rule expressed in log-deviations, matching Dynare's
-\code{loglinear} option. Each variable with a strictly positive
-steady state is log-transformed (y -> exp(yhat) where
-yhat = log(y) - log(y_ss)), so ghx and ghu give percentage
-deviations from steady state. Variables with non-positive
-steady state are kept in levels. The transform is a simple
-Jacobian scaling of the first-order rule:
-ghx_log[i,j] = ghx_lev[i,j] * ys[j] / ys[i],
-ghu_log[i,j] = ghu_lev[i,j] / ys[i],
-where the scaling only applies to rows/columns corresponding
-to log-transformed variables (positive SS). Currently scoped
-to order=1. The FALSE default path is byte-identical to the
-previous behaviour.}
+\item{loglinear}{Logical (default FALSE). When TRUE, the decision rule is that
+of the model in logs, as Dynare's \code{loglinear} option:
+every endogenous variable y is replaced by
+\code{log(y)}, at every order from 1 to 3 (all \code{gh*}
+blocks, including the risk terms). Deviations returned by
+the IRF and simulation functions are log deviations, and
+\code{ys} holds \code{log(y_ss)} (\code{ys_levels} keeps the
+levels), so data for a filter are in logs too. Every
+endogenous variable needs a positive steady state (the
+parser's auxiliary variables excepted); otherwise the call
+is refused with an error of class
+\code{dynhr_error_loglinear}, as are orders 4 and 5 and
+\code{center}.}
 
 \item{center}{Optional named numeric vector giving the point at which the
 model equations are linearised. Defaults to \code{NULL}

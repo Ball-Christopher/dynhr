@@ -71,7 +71,8 @@
 
 ## Prefixes of the auxiliary variables that carry a LEAD (R/aux-expansion-
 ## monolith.R, R/parse-mod.R): forward-looking by construction.
-.FU_LEAD_AUX_PREFIX <- c("AUX_LEAD_", "AUX_EXO_LEAD_", "AUX_EXPECT_LEAD_")
+.FU_LEAD_AUX_PREFIX <- c("AUX_LEAD_", "AUX_EXO_LEAD_", "AUX_EXPECT_LEAD_",
+                         "AUX_NL_LEAD_")
 
 ## Which endogenous variables are forward-looking (appear with a lead)?
 ## From the lead-lag incidence (its t+1 row), else the variable

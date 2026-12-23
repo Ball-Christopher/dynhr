@@ -545,7 +545,9 @@ lcp_regime_from_z <- function(z, shock_seq, dr_slack, sys, specs, obs_idx,
 #' @param regime_path_init Integer vector (length T) for warm-starting the
 #'                         Newton solver; ignored for method = "lemke"
 #' @param state_init       Numeric vector (length n_state) initial model state;
-#'                         NULL → zero initial state (standard IRF convention)
+#'                         NULL → zero initial state (standard IRF convention).
+#'                         Named entries are matched to \code{dr_slack$state_vars};
+#'                         unnamed ones are in that order, one per state.
 #' @return Named list with:
 #'   $regime_path -- integer vector (length T): final bitfield regime per period
 #'   $paths       -- T x n_endo matrix of simulated endogenous variable paths

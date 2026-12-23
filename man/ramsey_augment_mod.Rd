@@ -49,6 +49,11 @@ The FOC for each endogenous variable \eqn{y_{i,t}}, after dividing by
 \eqn{\beta^t}, is:
   \deqn{\frac{\partial f}{\partial y_{i,t}} + \sum_j \left[ \lambda_{j,t} \frac{\partial g_j}{\partial y_{i,t}}(t) + \beta^{-1}\,\lambda_{j,t-1} \frac{\partial g_j}{\partial y_{i,t}}(t-1) + \beta\,\lambda_{j,t+1} \frac{\partial g_j}{\partial y_{i,t}}(t+1) \right] = 0}
 
+The objective may contain lags and leads (e.g. interest-rate smoothing,
+\code{-(i - i(-1))^2}): the term \eqn{y_{i,t+k}} of the period-\eqn{t}
+objective enters the FOC for \eqn{y_{i,t}} as
+\eqn{\beta^{-k}} times the derivative re-timed by \eqn{-k}.
+
 where the discount factors \eqn{\beta^{-1}} (on the lag-of-the-multiplier,
 i.e. lead-of-the-variable contribution) and \eqn{\beta} (on the lead-of-the-
 multiplier, i.e. lag-of-the-variable contribution) arise from the

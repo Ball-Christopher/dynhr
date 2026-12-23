@@ -151,6 +151,18 @@
 }
 
 
+## Inverse of the soft-condition system G = A A' + diag(stderr^2), computed on
+## its unit-diagonal form: a very loose soft condition (huge stderr) must not
+## make the truncation drop the directions of the exact ones.
+.cf_soft_inv <- function(G) {
+  d <- sqrt(diag(G))
+  d[d == 0] <- 1
+  .safe_inv(G / tcrossprod(d),
+            warn_label = "conditional_forecast: soft condition system") /
+    tcrossprod(d)
+}
+
+
 ## ---------------------------------------------------------------------------
 ## Internal: the c CONDITIONED rows of the stacked response matrix
 ##
@@ -560,9 +572,7 @@
     A_w <- stk$A[cond_rows, free_cols, drop = FALSE] %*% kronecker(diag(H), L)
     G   <- tcrossprod(A_w) + diag(se^2, nrow = length(se))
     G   <- (G + t(G)) * 0.5
-    G_inv <- if (length(se)) {
-      .safe_inv(G, warn_label = "conditional_forecast: soft condition system")
-    } else G
+    G_inv <- if (length(se)) .cf_soft_inv(G) else G
     eta_mean <- as.numeric(crossprod(A_w, G_inv %*% b_cond))
     n_eta    <- length(eta_mean)
     C_sqrt <- NULL
@@ -588,7 +598,7 @@
           D_w <- D_mat[idx, free_shk_idx, drop = FALSE] %*% L
           G   <- tcrossprod(D_w) + diag(se[k]^2, nrow = length(k))
           G   <- (G + t(G)) * 0.5
-          G_inv <- .safe_inv(G, warn_label = "conditional_forecast: soft condition system")
+          G_inv <- .cf_soft_inv(G)
           eta_mean <- as.numeric(crossprod(D_w, G_inv %*% b_h))
           eta <- if (draw) {
             Sigma_c <- diag(n_f) - crossprod(D_w, G_inv %*% D_w)
@@ -606,6 +616,11 @@
   }
 
   paths_point <- path_from_shocks(eps_pt)
+  exact <- which(se == 0)
+  if (length(exact))
+    .cf_check_exact(
+      paths_point[cbind(cond_df$horizon[exact], cond_df$var_idx[exact])],
+      cond_df$value[exact], "conditional_forecast")
   shock_paths <- t(eps_pt)
   colnames(shock_paths) <- ss$shock_names
 
@@ -739,9 +754,11 @@
   lik <- if (is.null(ctx)) "gaussian" else ctx$likelihood
   ## Only the Gaussian Kalman smoother subtracts a deterministic trend; the
   ## particle / OBC terminal-state branches would filter untrended data.
-  if (!lik %in% c("gaussian", "whittle"))
-    .refuse_obs_trends(model, sprintf("conditional_forecast(ctx$likelihood = \"%s\")", lik),
-                       dr = dr)
+  if (!lik %in% c("gaussian", "whittle")) {
+    what <- sprintf("conditional_forecast(ctx$likelihood = \"%s\")", lik)
+    .refuse_obs_trends(model, what, dr = dr)
+    .refuse_obs_aggregation(model, what)
+  }
   if ((shock_means_given || !is.null(shock_means_sample) || !is.null(a0) ||
        !is.null(P0)) && !lik %in% c("gaussian", "whittle"))
     .dynhr_abort(sprintf(
@@ -895,6 +912,16 @@
         use_rcpp    = .HAS_RCPP_TPF(),
         backend     = if (.HAS_RCPP_TPF_PERIOD()) "cpp" else "R"
       )
+      ## A period whose tempering never reached phi = 1 did not
+      ## condition on y_t; its particles are not a filtering cloud.
+      if (!is.null(res$failure))
+        .dynhr_abort("conditional_forecast: the tempered particle filter ",
+                     "could not condition on period ", t, " (",
+                     res$failure$reason, "; last temperature phi = ",
+                     format(res$failure$phi_last, digits = 6), "), so the ",
+                     "initial particle cloud is invalid. Increase n_particles ",
+                     "or the measurement-error variance.",
+                     class = "dynhr_error_tpf_tempering")
       particles <- res$particles
     }
 
@@ -1017,6 +1044,11 @@
     ## Re-derive SSM-computed params for a consistent linearization point
     ## (no-op for non-SSM-parameter models).
     params <- ss_result$params %||% params
+    specs <- .obc_specs_at(specs, params)
+    if (is.null(specs))
+      .dynhr_abort("conditional_forecast: a constraint bound has no finite ",
+                   "value at the model's parameters.",
+                   class = "dynhr_error_invalid_argument")
     sys       <- extract_system_matrices_fast(sys_cache, ss_result$ss, params)
 
     ## Solve for the slack-regime decision rules.
@@ -1106,6 +1138,11 @@
 
     sys_cache <- cache_system_structure(compiled)
     params    <- ss_result$params %||% params
+    specs <- .obc_specs_at(specs, params)
+    if (is.null(specs))
+      .dynhr_abort("conditional_forecast: a constraint bound has no finite ",
+                   "value at the model's parameters.",
+                   class = "dynhr_error_invalid_argument")
     sys       <- extract_system_matrices_fast(sys_cache, ss_result$ss, params)
 
     dr_slack <- tryCatch(
@@ -1225,7 +1262,10 @@
 #'   drawn from its exact conditional law given only that period's conditions
 #'   and the realised path so far. As \code{stderr} tends to 0 each variant
 #'   reproduces the corresponding hard solution. \code{free_shocks} is honoured:
-#'   the other shocks are held at zero.
+#'   the other shocks are held at zero. Rows with \code{stderr} \code{NA} or 0
+#'   are imposed exactly (an infeasible one is an error), so hard and soft
+#'   conditions can be mixed; \code{method = "hard"} refuses a positive
+#'   \code{stderr}.
 #' @param n_draws     Integer: number of draws from the conditional shock
 #'   distribution (default 0 = point forecast only).
 #' @param free_shocks Character vector (or \code{NULL}): names of shocks allowed
@@ -1465,6 +1505,7 @@ conditional_forecast <- function(model, dr, data, conditions = NULL,
   }
 
   ## ---- Build state space ----
+  .mf_resolve(model$obs_aggregation, obs_vars, known = model$var_names)
   ss_raw <- build_dsge_state_space(model, dr, obs_vars, verbose = FALSE)
   ## Attach obs_names for internal use
   ss_raw$obs_names_fcst <- obs_vars
@@ -1472,7 +1513,9 @@ conditional_forecast <- function(model, dr, data, conditions = NULL,
   ## Default shock covariance: Sigma_e from the shocks; block (ghu holds
   ## unit-shock responses). Threaded through the terminal-state smoother run
   ## and every conditioning path (anticipated, unanticipated, soft).
-  if (is.null(Q)) Q <- ss_raw$Sigma_e
+  Q <- if (is.null(Q)) ss_raw$Sigma_e
+       else .match_cov_by_name(Q, ss_raw$shock_names, "Q",
+                               "conditional_forecast")
 
   ## ---- Deterministic shock means (IRIS `vary`) ----
   ## eps = m + u. The sample part of m (and a0 / P0) goes into the terminal
@@ -1608,6 +1651,11 @@ conditional_forecast <- function(model, dr, data, conditions = NULL,
   cond_df$var_idx <- match(cond_df$var, obs_vars)
   if (!"stderr" %in% names(cond_df)) cond_df$stderr <- NA_real_
   cond_df$stderr <- as.numeric(cond_df$stderr)
+  if (method == "hard" && any(cond_df$stderr > 0, na.rm = TRUE))
+    .dynhr_abort("conditional_forecast: `conditions` has positive stderr ",
+                 "(soft) rows but method = \"hard\" would impose them exactly. ",
+                 "Use method = \"soft\" (rows with stderr NA or 0 stay exact) ",
+                 "or drop the stderr.", class = "dynhr_error_bad_argument")
   ## Conditions are in LEVELS; the solvers work in deviations.
   if (!is.null(trend_off))
     cond_df$value <- cond_df$value -

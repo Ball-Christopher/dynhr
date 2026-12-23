@@ -9,7 +9,9 @@
 // at round-off (1e-16 .. 1e-14 of the matrix scale) wherever the structural
 // coefficient is zero, and the shock blocks RR / DD / Sigma_e carry exact
 // zeros. This kernel works on a THRESHOLDED view of TT, ZZ, RR and DD (an
-// entry is dropped when |x| <= zero_tol * max|matrix|; a matrix holding a
+// entry is dropped when its contribution is at most zero_tol of the scale of the
+// state or observable it feeds, see kf_struct_scales(), so that the pattern
+// does not depend on the units of any variable or shock; a matrix holding a
 // non-finite entry keeps every non-zero one) and uses it in three ways:
 //   * ZZ, TT, DD are compressed sparse column, so Z s, P Z', Z (P Z'),
 //     T (P Z'), K Z and K DD cost their non-zeros instead of a dense product;
@@ -50,6 +52,8 @@ using Rcpp::List;
 using Rcpp::_;
 
 // Defined in kalman_ss.cpp (Dynare's badly-conditioned-F rule).
+bool kf_lock_obs(const arma::mat& Pn, const arma::mat& P, const arma::mat& ZZ,
+                 const arma::mat& Ft, double ss_tol);
 bool kf_general_F_singular(const arma::mat& Rc, const arma::mat& Ft,
                            const arma::mat& Fi, double kalman_tol);
 
@@ -62,28 +66,80 @@ struct KfCsc {
   arma::uword nr = 0, nc = 0;
 };
 
-// Drop threshold for one matrix: zero_tol * max|x|, or 0 (exact zeros only)
-// when any entry is non-finite -- a NaN / Inf must reach the likelihood
-// checks, never be thresholded away.
-double kf_struct_thr(const arma::mat& M, double zero_tol) {
-  double mx = 0.0;
-  for (arma::uword k = 0; k < M.n_elem; ++k) {
-    const double a = std::fabs(M[k]);
-    if (!std::isfinite(a)) return 0.0;
-    if (a > mx) mx = a;
+// Unit-free drop rule. Each state, observable and shock gets a scale in its
+// own units:
+//   sg_k = sqrt(Sigma_e(k,k)) times the largest shock_scale of shock k,
+//   st_i = max( max_k |RR_ik| sg_k, max_j |TT_ij| st_j ),
+//   ob_i = max( max_j |ZZ_ij| st_j, max_k |DD_ik| sg_k, sqrt(HH_ii) ),
+// and M_ij is dropped when |M_ij| col_j <= zero_tol * row_i. A change of units
+// multiplies both sides alike. A zero (or non-finite) scale keeps the entry.
+// The row scale of a state is what the shocks give it; its column scale `sc`
+// also counts the initial condition (P0, s0), so that an initial variance can
+// only make the rule keep more.
+struct KfScales { arma::vec st, sc, ob, sg; };
+
+// s_i <- max(s_i, max_j |TT_ij| s_j), at most n passes.
+void kf_struct_carry(const arma::mat& TT, arma::vec& s) {
+  const arma::uword n = TT.n_rows;
+  for (arma::uword pass = 0; pass < n; ++pass) {
+    bool grew = false;
+    for (arma::uword i = 0; i < n; ++i) {
+      double v = s[i];
+      for (arma::uword j = 0; j < n; ++j) v = std::max(v, std::fabs(TT(i, j)) * s[j]);
+      if (v > 1.01 * s[i]) grew = true;
+      s[i] = v;
+    }
+    if (!grew) break;
   }
-  return zero_tol * mx;
 }
 
-// `!(|a| <= thr)` keeps NaN; with thr == 0 it drops exactly the zeros.
-KfCsc kf_struct_csc(const arma::mat& M, double thr) {
+KfScales kf_struct_scales(const arma::mat& TT, const arma::mat& ZZ,
+                          const arma::mat& RR, const arma::mat& DD,
+                          const arma::mat& HH, const arma::mat& Sigma_e,
+                          const arma::mat& P, const arma::vec& s0,
+                          const arma::mat& shock_scale) {
+  using arma::uword;
+  const uword n = TT.n_rows, p = ZZ.n_rows, q = RR.n_cols;
+  KfScales S;
+  S.sg.zeros(q); S.st.zeros(n); S.sc.zeros(n); S.ob.zeros(p);
+  for (uword k = 0; k < q; ++k) {
+    double mult = 1.0;
+    if (shock_scale.n_rows == q)    // n_exo x T
+      for (uword t = 0; t < shock_scale.n_cols; ++t)
+        mult = std::max(mult, std::fabs(shock_scale(k, t)));
+    S.sg[k] = std::sqrt(std::fabs(Sigma_e(k, k))) * mult;
+  }
+  for (uword i = 0; i < n; ++i) {
+    for (uword k = 0; k < q; ++k)
+      S.st[i] = std::max(S.st[i], std::fabs(RR(i, k)) * S.sg[k]);
+    S.sc[i] = std::max(S.st[i], std::max(std::sqrt(std::fabs(P(i, i))),
+                                         std::fabs(s0[i])));
+  }
+  kf_struct_carry(TT, S.st);
+  kf_struct_carry(TT, S.sc);
+  for (uword i = 0; i < p; ++i) {
+    double v = std::sqrt(std::fabs(HH(i, i)));
+    for (uword j = 0; j < n; ++j) v = std::max(v, std::fabs(ZZ(i, j)) * S.st[j]);
+    for (uword k = 0; k < q; ++k) v = std::max(v, std::fabs(DD(i, k)) * S.sg[k]);
+    S.ob[i] = v;
+  }
+  return S;
+}
+
+// `!(... <= thr)` keeps NaN; with zero_tol == 0 it drops exactly the zeros.
+KfCsc kf_struct_csc(const arma::mat& M, const arma::vec& row,
+                    const arma::vec& col, double zero_tol) {
+  if (!M.is_finite() || !row.is_finite() || !col.is_finite()) zero_tol = 0.0;
   KfCsc S;
   S.nr = M.n_rows; S.nc = M.n_cols;
   S.ptr.assign(S.nc + 1, 0);
   for (arma::uword j = 0; j < S.nc; ++j) {
     for (arma::uword i = 0; i < S.nr; ++i) {
       const double a = M(i, j);
-      if (!(std::fabs(a) <= thr)) {
+      const bool negligible = a == 0.0 ||
+        (zero_tol > 0.0 && col[j] > 0.0 && row[i] > 0.0 &&
+         std::fabs(a) * col[j] <= zero_tol * row[i]);
+      if (!negligible) {
         S.idx.push_back(i);
         S.val.push_back(a);
       }
@@ -93,7 +149,6 @@ KfCsc kf_struct_csc(const arma::mat& M, double thr) {
   return S;
 }
 
-// CSC of the transpose (= compressed sparse ROW of the original).
 KfCsc kf_struct_transpose(const KfCsc& S) {
   KfCsc R;
   R.nr = S.nc; R.nc = S.nr;
@@ -191,10 +246,12 @@ List kalman_standard_struct_loop_cpp(const arma::mat& Y_minus_d,
     Rcpp::stop("kalman_standard_struct_loop_cpp: inconsistent matrix dimensions");
 
   // ---- once per call: thresholded sparse views and the active sets --------
-  const KfCsc Tsp = kf_struct_csc(TT, kf_struct_thr(TT, zero_tol));
-  const KfCsc Zsp = kf_struct_csc(ZZ, kf_struct_thr(ZZ, zero_tol));
-  const KfCsc Dsp = kf_struct_csc(DD, kf_struct_thr(DD, zero_tol));
-  const KfCsc Rsp = kf_struct_csc(RR, kf_struct_thr(RR, zero_tol));
+  const KfScales sc_ = kf_struct_scales(TT, ZZ, RR, DD, HH_full, Sigma_e, P,
+                                       arma::zeros<arma::vec>(n), arma::mat());
+  const KfCsc Tsp = kf_struct_csc(TT, sc_.st, sc_.sc, zero_tol);
+  const KfCsc Zsp = kf_struct_csc(ZZ, sc_.ob, sc_.sc, zero_tol);
+  const KfCsc Dsp = kf_struct_csc(DD, sc_.ob, sc_.sg, zero_tol);
+  const KfCsc Rsp = kf_struct_csc(RR, sc_.st, sc_.sg, zero_tol);
   const KfCsc Zrow = kf_struct_transpose(Zsp);       // column i = row i of ZZ
   const arma::mat TTc = kf_struct_dense(Tsp);
   const arma::mat RRc = kf_struct_dense(Rsp);
@@ -443,7 +500,8 @@ List kalman_standard_struct_loop_cpp(const arma::mat& Y_minus_d,
 
       }
       s = s_n;
-      if (t > 0 && arma::abs(Cm - P).max() < ss_tol * arma::abs(Cm).max()) {
+      if (t > 0 && arma::abs(Cm - P).max() < ss_tol * arma::abs(Cm).max() &&
+          kf_lock_obs(Cm, P, ZZ, Ft, ss_tol)) {
         ss_reached  = true;
         K_ss        = K;
         F_inv_ss    = Fi;
@@ -659,10 +717,12 @@ List kalman_standard_general_struct_loop_cpp(const arma::mat& Y_minus_d,
   if (t_start < 1)
     Rcpp::stop("kalman_standard_general_struct_loop_cpp: t_start must be >= 1");
 
-  const KfCsc Tsp = kf_struct_csc(TT, kf_struct_thr(TT, zero_tol));
-  const KfCsc Zsp = kf_struct_csc(ZZ, kf_struct_thr(ZZ, zero_tol));
-  const KfCsc Dsp = kf_struct_csc(DD, kf_struct_thr(DD, zero_tol));
-  const KfCsc Rsp = kf_struct_csc(RR, kf_struct_thr(RR, zero_tol));
+  const KfScales sc_ = kf_struct_scales(TT, ZZ, RR, DD, HH, Sigma_e, P,
+                                       s, shock_scale);
+  const KfCsc Tsp = kf_struct_csc(TT, sc_.st, sc_.sc, zero_tol);
+  const KfCsc Zsp = kf_struct_csc(ZZ, sc_.ob, sc_.sc, zero_tol);
+  const KfCsc Dsp = kf_struct_csc(DD, sc_.ob, sc_.sg, zero_tol);
+  const KfCsc Rsp = kf_struct_csc(RR, sc_.st, sc_.sg, zero_tol);
   const KfCsc Trow = kf_struct_transpose(Tsp);
   const KfCsc Zrow_all = kf_struct_transpose(Zsp);
   const arma::mat RRc = kf_struct_dense(Rsp);
@@ -964,7 +1024,8 @@ List kalman_standard_general_struct_loop_cpp(const arma::mat& Y_minus_d,
     // The lock engages on a complete, time-invariant period only (never in a
     // run carrying shock_scale or me_extra), as in the dense loop.
     if (complete && !has_mx && !has_sc && t > 0 &&
-        arma::abs(Cm - P).max() < ss_tol * arma::abs(Cm).max()) {
+        arma::abs(Cm - P).max() < ss_tol * arma::abs(Cm).max() &&
+        kf_lock_obs(Cm, P, ZZ, Ft, ss_tol)) {
       ss_reached  = true;
       K_ss        = K;
       F_inv_ss    = Fi;

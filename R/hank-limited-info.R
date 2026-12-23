@@ -272,6 +272,17 @@ hank_limited_info_md <- function(ssj_fn, theta0, y = NULL, x = NULL, z = NULL,
   if (dim(B)[2L] != d_z)
     .dynhr_abort("hank_limited_info_md(): cov_xz has ", dim(B)[2L],
                  " instrument columns but cov_yz has ", d_z, ".")
+  ## Both moment matrices index the instruments: line them up by name.
+  z_xz <- dimnames(B)[[2L]]
+  if (!data_mode && !is.null(z_xz) && !is.null(colnames(A))) {
+    if (anyDuplicated(colnames(A)) || anyDuplicated(z_xz) ||
+        !setequal(z_xz, colnames(A)))
+      .dynhr_abort("hank_limited_info_md(): the instrument names of cov_xz (",
+                   paste(z_xz, collapse = ", "), ") must be those of cov_yz (",
+                   paste(colnames(A), collapse = ", "), ").",
+                   class = "dynhr_error_names")
+    B <- B[, colnames(A), , drop = FALSE]
+  }
   d_g <- d_y * d_z
   if (d_g < d_th)
     .dynhr_abort("hank_limited_info_md(): ", d_g, " moments (d_y * d_z = ",

@@ -166,6 +166,7 @@ mcp_parse_tags <- function(model, verbose = FALSE) {
           bound      = bound,
           bound_ast  = bound_ast,
           bound_expr = bexpr,
+          bound_at   = bound,
           tag_type   = "mcp",
           name       = NA_character_
         )
@@ -192,16 +193,17 @@ mcp_parse_tags <- function(model, verbose = FALSE) {
     #   Pass 1: try numeric bound  mcp = 'VAR OP NUMBER'
     #   Pass 2: try expression bound  mcp = 'VAR OP EXPR'
     # In both cases capture: (1) VAR, (2) OP, (3) RHS text (everything inside quotes after OP)
-    m <- regmatches(search_str, regexec(
-      "mcp\\s*=\\s*(['\"])\\s*(\\w+)\\s*([<>]=?)\\s*(.+?)\\s*\\1",
-      search_str, perl = TRUE
-    ))[[1]]
+    if (!grepl("mcp\\s*=", search_str, perl = TRUE)) next
+    m <- regmatches(search_str, regexec(.mcp_tag_regex, search_str,
+                                        perl = TRUE))[[1]]
+    if (length(m) < 4)
+      stop(sprintf(
+        "MCP tag on equation %d is not of the form mcp = 'var > bound' or 'var < bound': %s",
+        i, search_str))
 
-    if (length(m) < 5) next
-
-    var_name  <- m[3]
-    op_raw    <- m[4]
-    bound_str <- trimws(m[5])
+    var_name  <- m[2]
+    op_raw    <- m[3]
+    bound_str <- trimws(m[4])
 
     op <- if (startsWith(op_raw, ">")) ">" else "<"
 
@@ -230,16 +232,23 @@ mcp_parse_tags <- function(model, verbose = FALSE) {
       )
     }
 
+    ## the calibrated value of a bound in the parameters, as obc_parse_tags()
+    ## gives it (NA stays for a bound that uses a variable)
+    if (!is.null(bound_ast)) bound <- .mcp_eval_bound(bound_str,
+                                                      model$param_values)
+
     n_mcp <- n_mcp + 1L
     specs[[n_mcp]] <- list(
-      var_name  = var_name,
-      var_idx   = var_idx,
-      eq_idx    = i,
-      op        = op,
-      bound     = bound,
-      bound_ast = bound_ast,
-      tag_type  = "mcp",
-      name      = NA_character_
+      var_name   = var_name,
+      var_idx    = var_idx,
+      eq_idx     = i,
+      op         = op,
+      bound      = bound,
+      bound_ast  = bound_ast,
+      bound_expr = if (!is.null(bound_ast)) bound_str,
+      bound_at   = bound,
+      tag_type   = "mcp",
+      name       = NA_character_
     )
 
     if (verbose) {
@@ -381,6 +390,8 @@ mcp_specs_from_occbin <- function(model, verbose = FALSE) {
       eq_idx   = eq_idx_use,
       op       = op,
       bound    = bound,
+      bound_expr = if (!is.na(bound_expr)) bound_expr,
+      bound_at = bound,
       tag_type = "bind_relax",
       name     = cn
     )
@@ -613,6 +624,20 @@ mcp_constraint_map <- function(mcp_specs) {
   else as.numeric(v)
 }
 
+#' MCP specs with their bounds at `params`; an unusable bound is an error
+#' @noRd
+.mcp_specs_checked <- function(mcp_specs, model, params, caller) {
+  if (length(mcp_specs) == 0L) return(mcp_specs)
+  mcp_specs <- suppressWarnings(mcp_resolve_bounds(mcp_specs, model, params))
+  for (sp in mcp_specs)
+    if (!isTRUE(is.finite(sp$bound)))
+      .dynhr_abort(caller, "(): the bound of ", sp$var_name, " is not a number",
+                   if (!is.null(sp$bound_expr)) paste0(" (`", sp$bound_expr,
+                                                       "`)"), ".",
+                   class = "dynhr_error_input")
+  mcp_specs
+}
+
 #' Resolve MCP bound values that may be expressed as parameter names
 #'
 #' Some models express bounds as parameter references (e.g., \code{r_lb})
@@ -631,45 +656,20 @@ mcp_resolve_bounds <- function(mcp_specs, model, params) {
   for (j in seq_along(mcp_specs)) {
     sp <- mcp_specs[[j]]
 
-    # A bound that is a function of parameters only (Dynare 7 `U+27C2` bounds, or
-    # an `[mcp = 'x > r_lb']` tag naming parameters) is (re-)evaluated at
+    # A bound that is a function of parameters only (Dynare 7 `U+27C2` bounds,
+    # a tag or an occbin_constraints entry naming parameters) is evaluated at
     # THIS parameter vector, so an estimated or perturbed parameter moves the
-    # bound.  A bound expression that uses a variable is left alone here.
-    if (!is.null(sp$bound_ast)) {
-      used <- ast_collect_variables(sp$bound_ast)
-      if (is.null(used) || nrow(used) == 0L) {
-        txt <- sp$bound_expr %||% ast_to_string(sp$bound_ast)
-        v <- .mcp_eval_bound(txt, params)
-        if (is.finite(v)) {
-          sp$bound <- v
-          mcp_specs[[j]] <- sp
-          next
-        }
-      }
-    }
-
-    # If bound is already numeric and finite, skip
-    if (is.finite(sp$bound)) next
-
-    # Try to resolve from occbin_constraints block
-    if (sp$tag_type == "bind_relax" && !is.na(sp$name) &&
-        length(model$occbin_constraints) > 0L) {
-      for (oc in model$occbin_constraints) {
-        if (identical(oc$name, sp$name) && !is.na(oc$bound_expr)) {
-          bound_val <- .mcp_eval_bound(oc$bound_expr, params)
-          if (is.finite(bound_val)) {
-            sp$bound <- bound_val
-            mcp_specs[[j]] <- sp
-          }
-          break
-        }
-      }
-    }
+    # bound; one the caller has set by hand is kept.  An expression that uses
+    # a variable or steady_state(X) has no value here.
+    expr <- .obc_bound_text(sp)
+    if (is.null(expr)) next
+    v <- .mcp_eval_bound(expr, params)
+    if (is.finite(v)) mcp_specs[[j]]$bound <- mcp_specs[[j]]$bound_at <- v
   }
 
   # Check for any still-unresolved bounds
   for (j in seq_along(mcp_specs)) {
-    if (!is.finite(mcp_specs[[j]]$bound)) {
+    if (!isTRUE(is.finite(mcp_specs[[j]]$bound))) {
       .dynhr_warn(sprintf(
         "mcp_specs[[%d]] ('%s'): bound could not be resolved from model.",
         j, mcp_specs[[j]]$var_name))

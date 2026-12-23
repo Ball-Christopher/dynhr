@@ -323,6 +323,35 @@
 }
 
 
+## The transition FUNCTION is part of a block's content: a Jacobian with
+## respect to a transition input is its derivative, which the steady-state Pi
+## does not determine. A function cannot be hashed by content, so hash what it
+## returns at the steady-state inputs and with each input moved up and down at
+## two sizes. A value in (0, 1) is moved by a share of its distance to the
+## nearer of 0 and 1, so rate-valued inputs stay inside their domain. Empty for
+## a block without Pi_fn, whose fingerprint is therefore unchanged.
+.hank_pi_fn_parts <- function(Pi_fn, Pi_inputs) {
+  if (is.null(Pi_fn)) return(list())
+  at <- function(args) unname(as.matrix(do.call(Pi_fn, args)))
+  probes <- list(at(Pi_inputs))
+  for (nm in names(Pi_inputs)) {
+    x <- Pi_inputs[[nm]]
+    for (h in c(1e-3, 5e-2)) {
+      pts <- if (x > 0 && x < 1) x + c(-1, 1) * h * min(x, 1 - x)
+             else if (x == 0) c(0, h)
+             else if (x == 1) c(1 - h, 1)
+             else x + c(-1, 1) * h * abs(x)
+      for (v in pts) {
+        args <- Pi_inputs
+        args[[nm]] <- v
+        probes <- c(probes, list(at(args)))
+      }
+    }
+  }
+  probes
+}
+
+
 #' Hash an explicitly-ordered field list into a content fingerprint
 #'
 #' Shared tail of \code{\link{hank_het_fingerprint}},

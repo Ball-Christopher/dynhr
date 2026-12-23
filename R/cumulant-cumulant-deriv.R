@@ -122,6 +122,8 @@
 
   params_p <- params; params_p[[pnm]] <- params[[pnm]] + h
   params_m <- params; params_m[[pnm]] <- params[[pnm]] - h
+  params_p <- .ssm_consistent_params(model, params_p)
+  params_m <- .ssm_consistent_params(model, params_m)
 
   ## Analytic-direction directional derivative (no re-solve) when the solution
   ## derivatives are available; otherwise fall back to the re-solving FD.
@@ -163,6 +165,8 @@
 
   params_p <- params; params_p[[pnm]] <- params[[pnm]] + h
   params_m <- params; params_m[[pnm]] <- params[[pnm]] - h
+  params_p <- .ssm_consistent_params(model, params_p)
+  params_m <- .ssm_consistent_params(model, params_m)
 
   if (!is.null(o1) && !is.null(o2)) {
     dr_p <- .dr_along_direction(dr2, o1, o2,  h)

@@ -88,7 +88,10 @@
 #'       (\code{nonlinear - linear}), \code{ratio}
 #'       (\code{nonlinear / linear}, \code{NA} when the linear value is 0),
 #'       \code{rel_err} (\code{|gap| / |nonlinear|}, \code{NA} when the
-#'       nonlinear value is 0), \code{flag} (\code{rel_err > tol}), and
+#'       nonlinear value is 0; both are also \code{NA} when the linear and
+#'       the nonlinear value are no larger than \code{10 * nl_tol} (times
+#'       \code{cum_horizon} for the cumulative measure), as for an output
+#'       pinned by market clearing), \code{flag} (\code{rel_err > tol}), and
 #'       \code{t_linear}, \code{t_nonlinear} (the date of each value; the
 #'       peaks may fall on different dates; \code{NA} for cumulative).}
 #'     \item{\code{by_size}}{Data frame, one row per size: \code{converged},
@@ -227,6 +230,13 @@ hank_nonlinearity_scan <- function(model, shock, sizes, outputs = NULL,
   tab$ratio   <- ifelse(tab$linear != 0, tab$nonlinear / tab$linear, NA_real_)
   tab$rel_err <- ifelse(tab$nonlinear != 0, abs(tab$gap) / abs(tab$nonlinear),
                         NA_real_)
+  ## The nonlinear solve stops at residuals of nl_tol, so an output that moves
+  ## by no more than that in both solutions (one pinned by market clearing,
+  ## say) is solver noise: a relative error of it means nothing.
+  floor <- 10 * nl_tol * ifelse(tab$measure == "cumulative", cum_horizon, 1)
+  noise <- abs(tab$linear) <= floor & abs(tab$nonlinear) <= floor
+  tab$ratio[noise] <- NA_real_
+  tab$rel_err[noise] <- NA_real_
   tab$flag    <- !is.na(tab$rel_err) & tab$rel_err > tol
   tab$t_linear    <- as.integer(tab$t_linear)
   tab$t_nonlinear <- as.integer(tab$t_nonlinear)
@@ -295,7 +305,8 @@ print.hank_nonlinearity_scan <- function(x, ...) {
 #' @param model A \code{\link{hank_model}}.
 #' @param paths Named list of length-\code{T_h} paths containing every
 #'   \code{model$unknowns}; exogenous paths are optional (absent ones are held
-#'   at steady state) and any other entries are ignored, so the whole output
+#'   at steady state), paths of other model variables are ignored and a name
+#'   that is not in the model is an error, so the whole output
 #'   of \code{\link{hank_model_irf}} or \code{\link{hank_model_nonlinear_irf}}
 #'   can be passed as is. Alternatively a NAMED list of such lists, one per
 #'   scenario.
@@ -345,9 +356,21 @@ hank_residual_audit <- function(model, paths, type = c("deviation", "level")) {
   }
 
   T_h <- model$T_h; ss <- model$ss
+  ## Every name a model solution carries; anything else is a misspelling, which
+  ## would otherwise hold that variable at its steady state.
+  known <- unique(c(model$unknowns, model$exogenous, model$targets,
+                    names(model$G),
+                    unlist(lapply(model$blocks, `[[`, "outputs")),
+                    "converged", "iterations", "max_resid"))
   out <- list(); rows <- list()
   for (nm in names(scen)) {
     p <- scen[[nm]]
+    bad <- setdiff(names(p), known)
+    if (length(bad) || is.null(names(p)))
+      .dynhr_abort("hank_residual_audit(): scenario '", nm, "' has path(s) ",
+                   "that are not model variables: ",
+                   paste0("'", bad, "'", collapse = ", "), ". Exogenous: ",
+                   paste0("'", model$exogenous, "'", collapse = ", "), ".")
     miss <- setdiff(model$unknowns, names(p))
     if (length(miss))
       .dynhr_abort("hank_residual_audit(): scenario '", nm, "' has no path ",

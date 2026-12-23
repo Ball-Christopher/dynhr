@@ -466,7 +466,7 @@
   sr <- tryCatch(
     .state_radius(dr$ghx[dr$state_idx, , drop = FALSE], dr),
     error = function(e) Inf)
-  if (!is.finite(sr) || sr >= 1) return(NULL)
+  if (!is.finite(sr) || sr >= 1 - .UNIT_ROOT_MARGIN) return(NULL)
   list(dr = dr, params = params, ss = ss$values)
 }
 
@@ -494,15 +494,48 @@
                                 byrow = TRUE))
 }
 
+#' Full named vector of one side of the box from `lower` / `upper`.
+#' @noRd
+.mom_bound <- function(x, what, par_names, default) {
+  out <- setNames(rep(default, length(par_names)), par_names)
+  if (is.null(x)) return(out)
+  nm <- names(x)
+  if (!is.numeric(x) || anyNA(x) || is.null(nm) || anyDuplicated(nm) ||
+      !all(nm %in% par_names))
+    .dynhr_abort("method_of_moments(): `", what, "` must be a numeric vector ",
+                 "without NA, named by estimated quantities (",
+                 paste(par_names, collapse = ", "), "), each at most once.",
+                 class = "dynhr_error_invalid_argument")
+  out[nm] <- as.numeric(x)
+  out
+}
+
+#' Box-constrained polish of the mode-finder's result
+#'
+#' A line search that runs into a bound can stop with the OTHER parameters far
+#' from their optimum. L-BFGS-B from that point projects onto the active bounds
+#' and carries on; its result is kept only when it is better.
+#' @noRd
+.mom_polish_in_box <- function(res, f, lo, up) {
+  th <- pmin(pmax(res$theta_mode, lo), up)
+  o <- stats::optim(th, f, method = "L-BFGS-B", lower = lo, upper = up,
+                    control = list(factr = 1e5))
+  if (o$value < f(th)) {
+    res$theta_mode <- setNames(o$par, names(res$theta_mode))
+    res$logpost <- -o$value
+    res$convergence <- o$convergence
+  }
+  res
+}
+
 #' Simulated moment vector at one theta (common random numbers).
 #' @noRd
 .mom_simulated_moments <- function(dr, model, params, obs_vars, orders, lags,
-                                   U, n_periods, burn_in) {
+                                   U, n_periods, burn_in, me_variance = 0,
+                                   seed = NULL) {
   exo <- dr$exo_names
   Sig <- .get_shock_cov(model, exo, params)
-  L <- tryCatch(t(chol(Sig)), error = function(e) NULL)
-  if (is.null(L)) L <- .tpf_psd_sqrt(Sig)
-  shocks <- U %*% t(L)
+  shocks <- .mom_shocks(model, exo, params, Sig, U, seed)
   sim <- tryCatch(
     .simulate_dr_any_order(dr, n_periods = n_periods, model = model,
                            burn_in = burn_in, shocks = shocks),
@@ -512,7 +545,40 @@
   if (is.null(lev)) return(NULL)
   colnames(lev) <- dr$endo_names
   if (!all(is.finite(lev[, obs_vars]))) return(NULL)
-  .mom_sample_moment_vector(lev, obs_vars, orders, lags)
+  m <- .mom_sample_moment_vector(lev, obs_vars, orders, lags)
+  ## Gaussian i.i.d. measurement error adds to the lag-0 variances only: its
+  ## cumulants of order 3 and 4 and its autocovariances are zero, so it is
+  ## added in closed form (no simulation noise), as in .build_moment_vector().
+  if (2L %in% orders && any(me_variance > 0)) {
+    n <- length(obs_vars)
+    i <- (if (1L %in% orders) n else 0L) + (seq_len(n) - 1L) * n + seq_len(n)
+    m[i] <- m[i] + me_variance
+  }
+  m
+}
+
+#' SMM shocks from the common random numbers
+#'
+#' Gaussian shocks are \code{U \%*\% t(chol(Sigma_e))}. Skewed shocks that are
+#' uncorrelated with the others use the per-shock closed skew-normal
+#' construction of \code{simulate_model()} with |z| drawn once from
+#' \code{seed}, which is smooth in the parameters; correlated ones use the
+#' joint draw \code{.draw_csn_shocks()} under \code{seed}.
+#' @noRd
+.mom_shocks <- function(model, exo, params, Sig, U, seed) {
+  alpha <- .cumulant_shock_skew(model, exo, params, Sig)
+  if (is.null(alpha)) {
+    L <- tryCatch(t(chol(Sig)), error = function(e) NULL)
+    if (is.null(L)) L <- .tpf_psd_sqrt(Sig)
+    return(U %*% t(L))
+  }
+  if (any(Sig[row(Sig) != col(Sig)] != 0))
+    return(.with_local_seed(seed, .draw_csn_shocks(nrow(U), Sig, alpha)))
+  delta <- alpha / sqrt(1 + alpha^2)
+  omega <- sqrt(diag(.csn_scale_from_cov(Sig, alpha)))
+  Z <- abs(.mom_crn_draws(nrow(U), ncol(U), seed + 1L))
+  std <- sweep(Z, 2L, delta, `*`) + sweep(U, 2L, sqrt(1 - delta^2), `*`)
+  sweep(sweep(std, 2L, omega, `*`), 2L, omega * delta * sqrt(2 / pi), `-`)
 }
 
 
@@ -795,10 +861,15 @@
 #'   when absent.
 #' @param order    Perturbation order used for the moment map (1 or 2).
 #'   Defaults to 2 when \code{orders} includes 3 or 4, else 1.
-#' @param me_variance Measurement-error variance added to the diagonal of the
-#'   model-implied contemporaneous covariance (default 0).  Being i.i.d. it
-#'   does not enter \eqn{\Gamma(h)} for \eqn{h \ge 1}.
-#' @param lower,upper Optional named numeric bounds for the optimiser.
+#' @param me_variance Measurement-error variance (default 0): a scalar, or one
+#'   per observable (matched by name when named).  It is added to the diagonal
+#'   of the model-implied contemporaneous covariance, for GMM and SMM alike.
+#'   Being Gaussian and i.i.d. it enters neither \eqn{\Gamma(h)} for
+#'   \eqn{h \ge 1} nor the cumulants of order 3 and 4.
+#' @param lower,upper Optional numeric bounds, named by estimated quantities.
+#'   The criterion is infinite outside them and \code{start} must lie inside.
+#'   The \code{"nmkb"} and \code{"cmaes_nmkb"} optimisers need at least one
+#'   finite bound.
 #' @param optimizer Mode-finder passed to the package optimiser stack
 #'   (default \code{"newrat"}; see \code{\link{find_mode}}).
 #' @param n_iter   Optimiser iteration budget (default 2000).
@@ -909,7 +980,18 @@ method_of_moments <- function(model, data, obs_vars = NULL, start = NULL,
     stop("method_of_moments(): all `obs_vars` must be column names of `data`: ",
          paste(setdiff(obs_vars, colnames(data)), collapse = ", "),
          call. = FALSE)
+  ## Sample means and autocovariances need every entry: refuse, do not guess.
+  bad <- !is.finite(data[, obs_vars, drop = FALSE])
+  if (any(bad))
+    .dynhr_abort("method_of_moments(): `data` has ", sum(bad), " missing or ",
+                 "non-finite value(s) in ",
+                 paste(obs_vars[colSums(bad) > 0], collapse = ", "),
+                 " (first in row ", which(rowSums(bad) > 0)[1L], "). Sample ",
+                 "moments need complete data: trim to a complete block, ",
+                 "impute, or estimate by likelihood, which handles NA.",
+                 class = "dynhr_error_invalid_argument")
   T_obs <- nrow(data)
+  me_variance <- .kf_me_variance(me_variance, obs_vars, "method_of_moments")
 
   ## ---- Starting values ----------------------------------------------------
   if (is.null(start)) {
@@ -938,9 +1020,31 @@ method_of_moments <- function(model, data, obs_vars = NULL, start = NULL,
   solve_order <- as.integer(order %||% (if (any(orders >= 3L)) 2L else 1L))
   if (!solve_order %in% c(1L, 2L))
     stop("method_of_moments(): `order` must be 1 or 2.", call. = FALSE)
-  if (any(orders >= 3L) && solve_order < 2L)
+  ## With skewed shocks a LINEAR solution has third cumulants of its own.
+  if (any(orders >= 3L) && solve_order < 2L &&
+      !any(.get_shock_skewness(model, model$varexo_names,
+                               model$param_values) != 0))
     stop("method_of_moments(): cumulant orders 3-4 need order = 2.",
          call. = FALSE)
+
+  ## ---- Bounds (checked before any computation) ---------------------------
+  lo <- .mom_bound(lower, "lower", names(theta0), -Inf)
+  up <- .mom_bound(upper, "upper", names(theta0), Inf)
+  if (any(lo >= up))
+    .dynhr_abort("method_of_moments(): `lower` must be below `upper` for ",
+                 paste(names(theta0)[lo >= up], collapse = ", "), ".",
+                 class = "dynhr_error_invalid_argument")
+  outside <- theta0 < lo | theta0 > up
+  if (any(outside))
+    .dynhr_abort("method_of_moments(): the starting value of ",
+                 paste(names(theta0)[outside], collapse = ", "),
+                 " lies outside `lower`/`upper`. Supply `start` inside the ",
+                 "bounds.", class = "dynhr_error_invalid_argument")
+  if (optimizer %in% c("nmkb", "cmaes_nmkb") && !any(is.finite(c(lo, up))))
+    .dynhr_abort("method_of_moments(): optimizer = \"", optimizer, "\" needs at least ",
+                 "one finite bound; supply `lower`/`upper` or use another ",
+                 "optimizer (default \"newrat\").",
+                 class = "dynhr_error_invalid_argument")
 
   ## ---- Sample moments -----------------------------------------------------
   m_emp <- .mom_sample_moment_vector(data, obs_vars, orders, lags)
@@ -982,7 +1086,8 @@ method_of_moments <- function(model, data, obs_vars = NULL, start = NULL,
                                             lags = lags))
     } else {
       .mom_simulated_moments(sol$dr, model, sol$params, obs_vars, orders,
-                             lags, U, n_sim_periods, as.integer(burn_in))
+                             lags, U, n_sim_periods, as.integer(burn_in),
+                             me_variance = me_variance, seed = seed)
     }
     if (is.null(m) || length(m) != p || !all(is.finite(m))) return(NULL)
     if (store) { cache$dr <- sol$dr; cache$params <- sol$params }
@@ -1037,21 +1142,24 @@ method_of_moments <- function(model, data, obs_vars = NULL, start = NULL,
   W1 <- build_W(weighting, if (weighting == "identity") NULL else m_start)
 
   ## ---- Optimisation -------------------------------------------------------
-  lo <- setNames(rep(-Inf, k), names(theta0))
-  up <- setNames(rep(Inf,  k), names(theta0))
-  if (!is.null(lower)) lo[names(lower)] <- as.numeric(lower)
-  if (!is.null(upper)) up[names(upper)] <- as.numeric(upper)
   bounds <- data.frame(name = names(theta0), lower = as.numeric(lo),
                        upper = as.numeric(up), stringsAsFactors = FALSE)
 
   optimise_step <- function(theta_start, W) {
     target <- function(theta) {
+      ## the box is enforced here: not every optimiser uses `bounds`
+      if (any(theta < lo | theta > up)) return(list(logpost = -Inf))
       q <- criterion(theta, W)
       list(logpost = if (is.na(q)) -Inf else -0.5 * q)
     }
     res <- .run_mode_finding(target, theta_start, bounds,
                              nm_maxit = as.integer(n_iter),
                              method = optimizer, verbose = verbose)
+    if (any(is.finite(c(lo, up))))
+      res <- .mom_polish_in_box(res, function(th) {
+        v <- -target(setNames(th, names(theta0)))$logpost
+        if (is.finite(v)) v else 1e20
+      }, lo, up)
     res
   }
 

@@ -358,7 +358,8 @@ run_posterior_estimation <- function(mode_result,
                else par_ctx$obc_options %||% list()
   pf_K      <- tpf_opts$pmcmc_preflight_K    %||% 30L
   pf_skip   <- isTRUE(tpf_opts$pmcmc_preflight_skip)
-  pf_n_part <- tpf_opts$n_particles %||% tpf_opts$N %||% n_particles
+  pf_n_part <- tpf_opts$n_particles %||% tpf_opts$N %||%
+    tpf_opts$N_particles %||% n_particles
   if (pf_skip || pf_K <= 0L || is.null(log_post_fn) || is.null(theta_mode))
     return(NULL)
   .vcat(sprintf("-- TPF PMCMC preflight (K = %d) --\n", pf_K))
@@ -519,7 +520,10 @@ run_posterior_estimation <- function(mode_result,
   ## none the stage quietly falls back to numerical (the verbose output says
   ## so, below).
   grad_ok <- is.null(mode_result$obc_specs) &&
-    .ctx_allows_analytic_gradient(par_ctx)
+    .ctx_allows_analytic_gradient(par_ctx, model) &&
+    ## an extra that changes the posterior but that the gradient cannot take
+    !any(names(c(spec$likelihood$extra, spec$mode$extra)) %in%
+           .mode_grad_blocking_extras(par_ctx$likelihood))
 
   # ------------------------------------------------------------------
   # Mode-finding quality check
@@ -651,25 +655,23 @@ run_posterior_estimation <- function(mode_result,
   ## make_posterior_grad() cannot take: with it the objective is a finite
   ## penalty where the gradient's fused value is -Inf, so the companion is
   ## dropped and the sampler keeps separate calls.
+  lp_extras <- c(spec$likelihood$extra, spec$mode$extra)
   .stage_grad <- function(tag) {
     .vcat(sprintf("  [%s] building analytic gradient (%s)...\n", tag, grad_method))
-    g <- make_posterior_grad(model, par_data, prior_spec, par_obs_vars,
-                             compiled, me_variance = par_me_var,
-                             me_extra    = par_me_extra,
-                             shock_scale = par_shock_scale,
-                             grad_method = grad_method,
-                             likelihood  = par_ctx$likelihood,
-                             freq_band   = par_ctx$freq_band,
-                             lik_init    = par_ctx$lik_init %||% "auto",
-                             singular_obs = par_ctx$singular_obs %||% "reject",
-                             power         = spec$likelihood$power_posterior,
-                             system_priors = par_ctx$system_priors,
-                             ## the Whittle debias the sampled log_post_fn was
-                             ## built with (was: always make_posterior_grad's
-                             ## default, whatever the spec set)
-                             debias = .whittle_debias_resolve(
-                               log_post_fn,
-                               c(spec$likelihood$extra, spec$mode$extra)))
+    g <- do.call(make_posterior_grad, c(
+      list(model, par_data, prior_spec, par_obs_vars, compiled,
+           me_variance   = par_me_var,
+           me_extra      = par_me_extra,
+           shock_scale   = par_shock_scale,
+           grad_method   = grad_method,
+           likelihood    = par_ctx$likelihood,
+           freq_band     = par_ctx$freq_band,
+           lik_init      = par_ctx$lik_init %||% "auto",
+           singular_obs  = par_ctx$singular_obs %||% "reject",
+           power         = spec$likelihood$power_posterior,
+           system_priors = par_ctx$system_priors),
+      ## the settings the sampled log_post_fn itself was built with
+      .grad_args_of(log_post_fn, lp_extras)))
     .vcat(sprintf("  [%s] gradient method: %s\n", tag,
                   .grad_method_label(attr(g, "grad_method"), grad_method)))
     if (!is.null(par_ctx$infeasible_penalty) ||
@@ -1022,7 +1024,10 @@ run_posterior_estimation <- function(mode_result,
           nuts_M_inv_try <- nuts_db$B
           nuts_M_try     <- tryCatch(solve(nuts_M_inv_try), error = function(e) NULL)
           if (!is.null(nuts_M_try)) {
-            nuts_chol_M_try <- tryCatch(chol(nuts_M_try), error = function(e) NULL)
+            ## solve() leaves an ill-conditioned M unsymmetric by round-off,
+            ## and chol() reads only its upper triangle
+            nuts_chol_M_try <- tryCatch(chol((nuts_M_try + t(nuts_M_try)) / 2),
+                                        error = function(e) NULL)
             if (!is.null(nuts_chol_M_try)) {
               nuts_M_inv  <- nuts_M_inv_try / tcrossprod(nuts_db$dv)       # D^-1 B D^-1
               nuts_chol_M <- nuts_chol_M_try *
@@ -1814,6 +1819,13 @@ print.dynhr_posterior_result <- function(x, ...) {
 
   chain_list <- chain_list[valid]
   combined <- do.call(rbind, chain_list)
+
+  ## DIME rows alternate between walkers: each walker is one chain, as in
+  ## sampler_diagnostics() and D5. With fewer than 4 draws per walker there is
+  ## nothing to estimate from; the run's result must not be lost over that.
+  long_enough <- vapply(chain_list, function(m)
+    all(lengths(.dime_walker_rows(rownames(m))) >= 4L), logical(1))
+  if (all(long_enough)) chain_list <- .split_dime_chains(chain_list)
 
   ## Chains of different lengths (a sampler sequence whose methods keep
   ## different numbers of draws, e.g. methods = c("RWMH", "NUTS") with

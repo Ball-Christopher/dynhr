@@ -216,8 +216,20 @@ build_param_transform <- function(prior_spec, par_names) {
 
   ## ---- vectorized public API ----
 
+  ## An unnamed vector is read in par_names order, so its length must match.
+  .name_input <- function(x) {
+    if (!is.null(names(x))) return(x)
+    if (length(x) != n)
+      .dynhr_abort("parameter transform: got ", length(x), " unnamed value(s) ",
+                   "for ", n, " parameter(s) (",
+                   paste(par_names, collapse = ", "), ").",
+                   class = "dynhr_error_param_transform")
+    names(x) <- par_names
+    x
+  }
+
   to_unconstrained <- function(theta) {
-    if (is.null(names(theta))) names(theta) <- par_names
+    theta <- .name_input(theta)
     eta <- setNames(numeric(n), par_names)
     for (j in seq_len(n)) {
       nm <- par_names[j]
@@ -227,7 +239,7 @@ build_param_transform <- function(prior_spec, par_names) {
   }
 
   to_constrained <- function(eta) {
-    if (is.null(names(eta))) names(eta) <- par_names
+    eta <- .name_input(eta)
     theta <- setNames(numeric(n), par_names)
     for (j in seq_len(n)) {
       nm <- par_names[j]
@@ -237,7 +249,7 @@ build_param_transform <- function(prior_spec, par_names) {
   }
 
   log_jacobian <- function(eta) {
-    if (is.null(names(eta))) names(eta) <- par_names
+    eta <- .name_input(eta)
     total <- 0
     for (j in seq_len(n)) {
       nm <- par_names[j]
@@ -247,7 +259,7 @@ build_param_transform <- function(prior_spec, par_names) {
   }
 
   dlog_jacobian <- function(eta) {
-    if (is.null(names(eta))) names(eta) <- par_names
+    eta <- .name_input(eta)
     out <- setNames(numeric(n), par_names)
     for (j in seq_len(n)) {
       nm <- par_names[j]
@@ -257,7 +269,7 @@ build_param_transform <- function(prior_spec, par_names) {
   }
 
   dtheta_deta <- function(eta) {
-    if (is.null(names(eta))) names(eta) <- par_names
+    eta <- .name_input(eta)
     out <- setNames(numeric(n), par_names)
     for (j in seq_len(n)) {
       nm <- par_names[j]

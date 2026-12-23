@@ -103,6 +103,10 @@ hank_forward_push2_scatter_cpp <- function(b_pol, a_pol, b_grid, a_grid, Dv, n_e
     .Call(`_dynhr_hank_forward_push2_scatter_cpp`, b_pol, a_pol, b_grid, a_grid, Dv, n_e, n_b, n_a)
 }
 
+ica_dcov_contrast_cpp <- function(S) {
+    .Call(`_dynhr_ica_dcov_contrast_cpp`, S)
+}
+
 eval_jac_tape_cpp <- function(dy, params, ss, op, ia, da, expr_len, out_row, out_col, n_eq, total_cols) {
     .Call(`_dynhr_eval_jac_tape_cpp`, dy, params, ss, op, ia, da, expr_len, out_row, out_col, n_eq, total_cols)
 }
@@ -169,10 +173,6 @@ kf_tangent_cpp <- function(Y, TT, RR, ZZ, DD, d, Sigma_e, dTT_cube, dRR_cube, dZ
 
 lyapunov_doubling_cpp <- function(A, B, max_iter, tol) {
     .Call(`_dynhr_lyapunov_doubling_cpp`, A, B, max_iter, tol)
-}
-
-mcp_sparse_solve_cpp <- function(i_idx, j_idx, x_vals, rhs, n_dim) {
-    .Call(`_dynhr_mcp_sparse_solve_cpp`, i_idx, j_idx, x_vals, rhs, n_dim)
 }
 
 mvn_logcdf_cpp <- function(b_in, C_in, abs_tol = 1e-5, rel_tol = 1e-7, start_level = -1L) {

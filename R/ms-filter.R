@@ -268,6 +268,8 @@ ms_kim_filter <- function(data, dr, model, params, obs_vars, ms_spec,
                            return_collapse_diag = FALSE,
                            lik_init = c("auto", "stationary", "kappa"),
                            collapse = c("gpb2", "gpb3", "imm")) {
+  .refuse_obs_trends(model, "ms_kim_filter()", dr = dr)
+  .refuse_obs_aggregation(model, "ms_kim_filter()")
 
   lik_init <- match.arg(lik_init)
   collapse <- match.arg(collapse)
@@ -1171,9 +1173,10 @@ ms_kim_filter <- function(data, dr, model, params, obs_vars, ms_spec,
 #' extracted from an \code{MsDecisionRules} object (output of
 #' \code{\link{solve_ms_perturbation}}).
 #'
-#' The shock covariance \eqn{\Sigma_e} is per-regime from the decision rules;
-#' for shared-\eqn{\Sigma_e} with only structural params switching, supply the
-#' same \code{Sigma_e} for all regimes (the common case).
+#' Each regime has its own shock covariance \eqn{\Sigma_e}: a shock standard
+#' deviation that depends on a switching parameter, or that is listed per
+#' regime in \code{params_by_regime} under the shock's name, is that regime's
+#' own.
 #'
 #' @param data          Observation matrix, \code{T x n_obs} (rows = periods;
 #'                   columns named by \code{obs_vars}; see
@@ -1185,8 +1188,10 @@ ms_kim_filter <- function(data, dr, model, params, obs_vars, ms_spec,
 #'                   \eqn{\Sigma_e} if \code{Sigma_e_by_regime} is \code{NULL}).
 #' @param obs_vars   Character vector of observed variable names.
 #' @param Sigma_e_by_regime  Optional list of length h giving per-regime
-#'                   shock covariance matrices. If \code{NULL}, a common
-#'                   \eqn{\Sigma_e} from \code{params} is used for all regimes.
+#'                   shock covariance matrices. If \code{NULL}, each regime's
+#'                   covariance is built from \code{params}, with the entries of
+#'                   \code{params_by_regime} that differ across regimes taking
+#'                   the regime's value.
 #' @param me_variance  Scalar variance of TRUE i.i.d. measurement error
 #'                   \eqn{u_t \sim N(0, \code{me\_variance} \cdot I)} added
 #'                   to the measurement equation (default 0).  It enters both
@@ -1346,6 +1351,8 @@ ms_kim_filter_struct <- function(data, ms_dr, model, params, obs_vars,
                                   return_collapse_diag = FALSE,
                                   lik_init = c("auto", "stationary", "kappa"),
                                   collapse = c("gpb2", "gpb3", "imm")) {
+  .refuse_obs_trends(model, "ms_kim_filter_struct()")
+  .refuse_obs_aggregation(model, "ms_kim_filter_struct()")
 
   lik_init <- match.arg(lik_init)
   collapse <- match.arg(collapse)
@@ -1402,10 +1409,8 @@ ms_kim_filter_struct <- function(data, ms_dr, model, params, obs_vars,
   c_list <- law$c_list
 
   ## ---- per-regime shock covariance ----------------------------------------
-  if (is.null(Sigma_e_by_regime)) {
-    Sigma_e_common <- .get_shock_cov(model, exo, params)
-    Sigma_e_by_regime <- replicate(h, Sigma_e_common, simplify = FALSE)
-  }
+  if (is.null(Sigma_e_by_regime))
+    Sigma_e_by_regime <- .ms_regime_shock_cov(ms_dr, model, exo, params)
 
   ## Build (QQ_s, HH_s, SS_s) per regime
   regime_covs <- vector("list", h)

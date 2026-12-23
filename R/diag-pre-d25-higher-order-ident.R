@@ -60,6 +60,8 @@
 #' @param ramsey_result Optional \code{dynhr_ramsey_result2}. A Ramsey
 #'   solution cannot be re-solved at perturbed theta here, so without an
 #'   explicit \code{dr_solve_fn} the diagnostic returns INFO.
+#' @param base_params Full parameter vector the internally built closure
+#'   starts from (\code{params} goes on top of it); default the calibration.
 #' @param eps        Central finite-difference step (the rank tolerance also
 #'   uses the Jacobian at \code{2 * eps}).
 #' @param verbose    Print progress messages.
@@ -95,7 +97,8 @@ d25_higher_order_identification <- function(dr_solve_fn = NULL,
                                             ramsey_result = NULL,
                                             eps = 1e-5,
                                             verbose = FALSE,
-                                            meta = NULL) {
+                                            meta = NULL,
+                                            base_params = NULL) {
   skip <- function(reason, text) {
     .make_result(
       pass = NA,
@@ -116,7 +119,7 @@ d25_higher_order_identification <- function(dr_solve_fn = NULL,
       return(skip("no_resolve_closure", paste0(
         "needs a re-solve closure (dr_solve_fn, or model + compiled); with a ",
         "fixed decision rule the moment Jacobian is identically zero.")))
-    dr_solve_fn <- .d25_dr2_solve_fn(model, compiled)
+    dr_solve_fn <- .d25_dr2_solve_fn(model, compiled, base_params)
   }
   if (!is.function(dr_solve_fn))
     .dynhr_abort("`dr_solve_fn` must be a function theta -> DecisionRules2.")
@@ -291,7 +294,7 @@ d25_higher_order_identification <- function(dr_solve_fn = NULL,
 ## steady state, the first-order solution (BK + stationarity guard) and the
 ## second-order solution, and attaches Sigma_e evaluated at theta (estimated
 ## stderr entries are therefore differentiated). NULL where it does not solve.
-.d25_dr2_solve_fn <- function(model, compiled) {
+.d25_dr2_solve_fn <- function(model, compiled, base_params = NULL) {
   if ((compiled$dynamic$max_order %||% 1L) < 2L)
     compiled <- compile_model(model, verbose = FALSE, max_order = 2L)
   if (is.null(compiled$lead_lag_incidence) &&
@@ -301,6 +304,8 @@ d25_higher_order_identification <- function(dr_solve_fn = NULL,
   state <- new.env(parent = emptyenv())
   state$ss_warm <- NULL
   function(theta) {
+    if (!is.null(base_params))
+      theta <- apply_theta_to_params(model, theta, base_params)
     sol <- .solve_dr_for_theta(model, compiled, sys_cache, theta, state,
                                lik_init = "stationary")
     if (is.null(sol)) return(NULL)

@@ -798,9 +798,11 @@ dynhr_benchmark_posterior <- function(log_post_fn, theta, ...,
   for (i in seq_len(n_warmup)) f(theta)
   ms <- numeric(n_eval)
   for (i in seq_len(n_eval)) {
-    t0 <- proc.time()[["elapsed"]]
+    ## Sys.time(): proc.time() ticks in whole milliseconds, which timed any
+    ## closure faster than that as 0 or 1 ms
+    t0 <- Sys.time()
     f(theta)
-    ms[i] <- 1000 * (proc.time()[["elapsed"]] - t0)
+    ms[i] <- 1000 * (as.numeric(Sys.time()) - as.numeric(t0))
   }
 
   ## the seeded chain: restore the caller's RNG state afterwards

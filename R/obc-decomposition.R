@@ -65,8 +65,9 @@
 #'                         of perfect foresight of regime_path
 #' @param dr_slack         Slack-regime DecisionRules
 #' @param s0               Numeric length-n_state smoothed initial state, or
-#'                         NULL (zero). State ordering is
-#'                         \code{dr_slack$state_idx}.
+#'                         NULL (zero). Named entries are matched to
+#'                         \code{dr_slack$state_vars}; unnamed ones are in that
+#'                         order.
 #' @param shock_groups     Optional named list grouping shocks (see
 #'                         \code{\link{historical_decomposition}}). The
 #'                         \code{constraint} and \code{initial} components are
@@ -167,8 +168,9 @@ historical_decomposition_obc <- function(smoothed_shocks, regime_path,
   # ---- Initial-condition contribution (regime-specific propagation) --------
   # Shock-free AND intercept-free: only the initial state is propagated, with
   # the same TT_t / ghx_t the accepted regime_path selects at each period.
-  if (is.null(s0)) s0 <- numeric(n_state)
-  s0 <- as.numeric(s0)
+  s0 <- if (is.null(s0)) numeric(n_state) else
+    .obc_match_state_init(s0, dr_slack$state_vars, "s0",
+                          "historical_decomposition_obc")
   if (length(s0) != n_state)
     stop(sprintf(
       "historical_decomposition_obc: s0 has length %d, expected %d.",

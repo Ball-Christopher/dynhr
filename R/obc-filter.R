@@ -710,6 +710,8 @@ kalman_filter_obc_pkf <- function(data, dr_slack, regime_cache, sys,
                                    return_shocks    = FALSE,
                                    return_store     = FALSE,
                                    return_P_last    = FALSE) {
+  .refuse_obs_trends(model, "kalman_filter_obc_pkf()", dr = dr_slack)
+  .refuse_obs_aggregation(model, "kalman_filter_obc_pkf()")
   endo  <- dr_slack$endo_names
   exo   <- dr_slack$exo_names
   n_obs <- length(obs_vars)
@@ -718,6 +720,7 @@ kalman_filter_obc_pkf <- function(data, dr_slack, regime_cache, sys,
     .dynhr_abort("kalman_filter_obc_pkf: observed variables not in model: ",
                  paste(obs_vars[is.na(obs_idx)], collapse = ", "),
                  class = "dynhr_error_obc_filter")
+  specs <- .obc_specs_at(specs, params, "kalman_filter_obc_pkf")
   if (!exists(".pwl_src", envir = regime_cache, inherits = FALSE))
     obc_ensure_policy(0L, regime_cache, sys, dr_slack, specs, obs_idx)
 

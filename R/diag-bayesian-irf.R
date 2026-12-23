@@ -58,14 +58,21 @@ diag_bayesian_irf <- function(model,
     par_names   <- colnames(draws)
     if (is.null(par_names))
       .dynhr_abort("diag_bayesian_irf: `draws` needs column names (the estimated parameter names).")
+    .check_theta_names(model, par_names, "draws", "diag_bayesian_irf")
     endo_names  <- model$var_names
     exo_names   <- model$varexo_names
 
     if (is.null(shock_sel)) shock_sel <- exo_names
     if (is.null(var_sel))   var_sel   <- head(endo_names, 12L)
 
-    shock_sel <- intersect(shock_sel, exo_names)
-    var_sel   <- intersect(var_sel,   endo_names)
+    for (sel in list(list(shock_sel, exo_names, "shock_sel"),
+                     list(var_sel, endo_names, "var_sel"))) {
+      unknown <- setdiff(sel[[1L]], sel[[2L]])
+      if (length(unknown))
+        .dynhr_abort("diag_bayesian_irf: unknown name(s) in `", sel[[3L]],
+                     "`: ", paste(unknown, collapse = ", "), ".",
+                     class = "dynhr_error_names")
+    }
 
     n_shk  <- length(shock_sel)
     n_vars <- length(var_sel)
@@ -228,4 +235,25 @@ diag_bayesian_irf <- function(model,
         ifelse(pass, "PASS.", sprintf("FAIL: %d draws failed.", n_fail))
       )
     )
+}
+
+
+## Every entry of a theta / draws vector must be one that
+## apply_theta_to_params() applies; it passes over the rest silently, so a
+## misspelt column left that parameter at its calibrated value.
+.check_theta_names <- function(model, nm, arg, caller) {
+  exo <- model$varexo_names
+  used <- vapply(nm, function(x) {
+    if (x %in% names(model$param_values) || x %in% exo) return(TRUE)
+    pr <- .corr_pair(x)
+    sk <- .skew_shock(x)
+    (!is.null(pr) && all(pr %in% exo)) || (!is.null(sk) && sk %in% exo)
+  }, logical(1))
+  bad <- c(nm[!used], nm[duplicated(nm)])
+  if (length(bad))
+    .dynhr_abort(caller, ": unknown or duplicated name(s) in `", arg, "`: ",
+                 paste(unique(bad), collapse = ", "),
+                 ". Names must be model parameters, shocks, 'corr a,b' or ",
+                 "'skew a'.", class = "dynhr_error_names")
+  invisible(TRUE)
 }

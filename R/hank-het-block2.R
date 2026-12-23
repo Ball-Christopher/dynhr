@@ -401,6 +401,7 @@ hank_td2_nonlinear <- function(block, rb_path = NULL, ra_path = NULL,
   if (is.null(theta_path))
     theta_path <- rep(if (is.null(block$theta_coll)) 0
                       else block$theta_coll, T_h)
+  .hank_check_wage_path(w_path, "hank_td2_nonlinear")
   stopifnot(length(rb_path) == T_h, length(ra_path) == T_h,
             length(w_path) == T_h, length(Tr_path) == T_h,
             length(theta_path) == T_h)

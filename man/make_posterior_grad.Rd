@@ -26,7 +26,8 @@ make_posterior_grad(
   power = NULL,
   system_priors = NULL,
   lik_init = c("auto", "stationary", "diffuse", "kappa", "fixed_unknown"),
-  singular_obs = c("reject", "skip")
+  singular_obs = c("reject", "skip"),
+  order = NULL
 )
 }
 \arguments{
@@ -88,9 +89,8 @@ equivalence classification (default: prior means).}
   Per-parameter, this falls back to the \code{"hybrid"} relative-step FD
   whenever \code{solution_derivatives()} reports \code{ok = FALSE} for that
   parameter, or the tangent-filter gradient for it is non-finite. On models
-  with a unit root in the state-transition matrix (the same
-  \code{|eig(TT)| > 1 - 1e-6} test used by \code{kalman_filter(...,
-  lik_init = "auto")}), the tangent filter's stationary-Lyapunov
+  with a unit root in the state-transition matrix (the rule of
+  \code{kalman_filter(..., lik_init = "auto")}), the tangent filter's stationary-Lyapunov
   initialization does not apply; \code{"implicit"} then warns ONCE (at the
   first gradient evaluation) and falls back to \code{"hybrid"} entirely for
   the lifetime of the returned closure.
@@ -215,6 +215,12 @@ informative-singular-observation policy of the Gaussian objective being
 differentiated, as in \code{\link{make_log_posterior}}. It must match the
 posterior being sampled. Under \code{"reject"} the fused value is
 \code{-Inf} wherever the objective's is.}
+
+\item{order}{Perturbation order (1 or 2) of the cumulant likelihood, as the
+\code{order} argument of \code{make_log_posterior_cumulant()};
+\code{NULL} (default) is its default (2 when an order-3/4 cumulant is
+requested, else 1). With skewed shocks (order 1, cumulants 1 to 3) the
+gradient is finite differences of the log-posterior.}
 }
 \value{
 \code{function(theta)} returning the gradient vector, suitable for the

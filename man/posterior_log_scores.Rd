@@ -25,7 +25,8 @@ per-period log contributions \eqn{\log p(y_t \mid y_{1:t-1}, \theta)}
 \item{...}{Named overrides of the \code{\link{make_loglik_contrib}}
 arguments (\code{model}, \code{data}, \code{obs_vars}, \code{compiled},
 \code{me_variance}, \code{lik_init}, \code{me_extra}, \code{shock_scale},
-\code{likelihood}); ignored when \code{loglik_contrib_fn} is given.}
+\code{likelihood}, \code{filter_method}, \code{singular_obs}); ignored
+when \code{loglik_contrib_fn} is given.}
 }
 \value{
 A list with \code{lpd} (total), \code{mc_se}, \code{p_waic},

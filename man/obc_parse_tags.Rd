@@ -27,6 +27,8 @@ variable name, direction, and numeric bound from each tag.
 Tag format (from Dynare): mcp = 'VAR OP BOUND'
   e.g. "mcp = 'r > -0.00401606'"  (ZLB lower bound on r)
        "mcp = 'y < 0.01'"         (capacity upper bound on y)
+       "mcp = 'r > -rbar'"        (an expression in the parameters,
+                                  evaluated at model$param_values)
 
 Note: the constrained variable (VAR) is the one that gets the box constraint
 in PATH. It is NOT necessarily the LHS variable of the tagged equation.

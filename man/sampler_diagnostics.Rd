@@ -63,6 +63,17 @@ Accepts the list returned by \code{dynhr_nuts()}, \code{dynhr_hmc()},
 \code{run_posterior_estimation()}.  Fields that the sampler does not
 record are returned as \code{NA} rather than raising an error.
 }
+\section{DIME}{
+
+Each DIME walker is treated as a chain, for ESS and R-hat (also for draws
+thinned by rows, which keep their walker labels). The walkers interact, so
+they are not independent runs: R-hat says whether the walkers agree with
+one another, not whether independent runs would, and the ESS approximates
+the number of independent draws that would give the same Monte Carlo error
+(on Gaussian targets, within a factor of 2 of the value implied by 25
+independent runs).
+}
+
 \examples{
 \dontrun{
   log_post <- function(theta) -0.5 * sum(theta^2)

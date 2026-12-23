@@ -8,7 +8,7 @@ occbin_solve_path(
   compiled,
   y0,
   y_ss,
-  shock_path,
+  shock_path = NULL,
   params,
   constraints = NULL,
   regime_path_init = NULL,
@@ -17,7 +17,8 @@ occbin_solve_path(
   tol = 1e-08,
   max_regime_iter = 30L,
   step_size = 1,
-  line_search = TRUE
+  line_search = TRUE,
+  n_periods = 100L
 )
 }
 \arguments{
@@ -31,7 +32,11 @@ occbin_solve_path(
 periods). Named columns must be shocks of the model
 (varexo_names; missing shocks are zero); an unnamed
 matrix must have exactly n_exo columns (an unnamed
-n_exo x T or square matrix is an error).}
+n_exo x T or square matrix is an error).
+NULL (default): \code{n_periods} of the path the .mod
+file describes, as in
+\code{\link{perfect_foresight_solve}}; an explicit
+path wins.}
 
 \item{params}{Named numeric parameter vector}
 
@@ -62,6 +67,9 @@ of the model (an absolute max|R| < tol previously)}
 \item{step_size}{Newton step-length (default 1.0; ignored for pwlinear)}
 
 \item{line_search}{Logical: perform backtracking line search (default TRUE; ignored for pwlinear)}
+
+\item{n_periods}{Number of periods when \code{shock_path} is NULL (default
+100).}
 }
 \value{
 List with:
@@ -93,6 +101,12 @@ O(T) linear forward pass using the first-order decision rules for the slack
 and binding regimes (Dynare OccBin piecewise-linear method).  This gives
 exact parity with Dynare's OccBin output.  When
 \code{method = "nonlinear"} (default), the original Newton solver is used.
+
+\strong{Timing of the shocks.} With \code{method = "nonlinear"} the path
+is a perfect-foresight path: every shock of \code{shock_path} is known in
+period 1. With \code{method = "pwlinear"} every shock is a surprise, as in
+Dynare's OccBin: the path is solved again from each period with a non-zero
+shock. The two agree for a single shock in period 1 of a linear model.
 
 Unlike pf_newton_solve(), this solver handles models where n_eq > n_endo
 (i.e., models with bind/relax equation pairs).  The regime selects which

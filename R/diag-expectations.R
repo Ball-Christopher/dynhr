@@ -116,6 +116,20 @@ diag_expectations <- function(model, data = NULL, params = NULL,
     list(name = name, pass = FALSE, detail = detail)
 
   type <- spec$type %||% "unknown"
+  refuse <- function(...)
+    .dynhr_abort("diag_expectations: check '", name, "': ", ...,
+                 class = "dynhr_error_expectations")
+  if (length(spec$unknown_keys))
+    refuse("unknown field(s) ", paste(spec$unknown_keys, collapse = ", "), ".")
+  if (type %in% c("data_ratio", "data_mean", "data_sd", "param_range")) {
+    if (is.null(spec$min) && is.null(spec$max))
+      refuse("needs min= and/or max=.")
+    for (side in c("min", "max")) {
+      b <- spec[[side]]
+      if (!is.null(b) && !(is.numeric(b) && length(b) == 1L && !is.na(b)))
+        refuse(side, "=", paste(b, collapse = " "), " is not a number.")
+    }
+  }
 
   switch(type,
 
@@ -186,6 +200,10 @@ diag_expectations <- function(model, data = NULL, params = NULL,
           return(result_skip(sprintf("variable '%s' not in irf[['%s']]", variable, shock)))
         h <- min(horizon, nrow(irf_mat))
         val <- irf_mat[h, variable]
+        if (!tolower(sign_exp) %in% c("positive", "+", "pos",
+                                      "negative", "-", "neg"))
+          refuse("sign=", sign_exp, " is neither positive nor negative.")
+        if (is.na(horizon)) refuse("horizon= is not an integer.")
         expected_positive <- tolower(sign_exp) %in% c("positive", "+", "pos")
         actual_positive   <- val > 0
         detail <- sprintf("irf[%s][%s][h=%d] = %.4f, expected %s",
@@ -202,7 +220,7 @@ diag_expectations <- function(model, data = NULL, params = NULL,
 .check_range <- function(val, spec, result_pass, result_fail, label) {
   lo   <- spec$min %||% -Inf
   hi   <- spec$max %||%  Inf
-  ok   <- (is.na(lo) || val >= lo) && (is.na(hi) || val <= hi)
+  ok   <- val >= lo && val <= hi
   detail <- sprintf("%s  [expected: %.3g to %.3g]", label, lo, hi)
   if (ok) result_pass(detail) else result_fail(detail)
 }

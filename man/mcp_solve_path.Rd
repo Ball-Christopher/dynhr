@@ -8,7 +8,7 @@ mcp_solve_path(
   compiled,
   y0,
   y_ss,
-  shock_path,
+  shock_path = NULL,
   params,
   mcp_specs = list(),
   max_iter = 50L,
@@ -20,7 +20,8 @@ mcp_solve_path(
   homotopy = "auto",
   method = c("sparse", "dense", "auto"),
   backend = c("Matrix", "Rcpp"),
-  Y_init = NULL
+  Y_init = NULL,
+  n_periods = 100L
 )
 }
 \arguments{
@@ -34,7 +35,9 @@ mcp_solve_path(
 periods).  Named columns must be shocks of the model
 (\code{varexo_names}); missing shocks are zero.  An unnamed matrix must
 have exactly n_exo columns (an unnamed n_exo x T or square matrix is an
-error; a matrix named by shock on its ROWS is transposed with a message).}
+error; a matrix named by shock on its ROWS is transposed with a message).
+NULL (default): \code{n_periods} of the path the .mod file describes, as
+in \code{\link{perfect_foresight_solve}}; an explicit path wins.}
 
 \item{params}{Named numeric parameter vector.}
 
@@ -66,18 +69,21 @@ error; a matrix named by shock on its ROWS is transposed with a message).}
 \code{Matrix::sparseQR}), \code{"dense"} (uses \code{solve}), or
 \code{"auto"} (chooses dense for \code{T * n_endo < 100}, sparse otherwise).}
 
-\item{backend}{Sparse solve backend: \code{"Matrix"} (default, uses
-\code{Matrix::solve} on dgCMatrix) or \code{"Rcpp"} (uses Armadillo
-\code{spsolve} via SuperLU, typically 2-5x faster for systems > 1000×1000).}
+\item{backend}{Sparse solve backend: \code{"Matrix"} (the only one).
+\code{"Rcpp"} is deprecated: it warns and uses \code{Matrix::solve} too.}
 
 \item{Y_init}{Optional initial path (T × n_endo matrix) for
 warm-starting.  NULL → initialize at steady state (default).}
+
+\item{n_periods}{Number of periods when \code{shock_path} is NULL
+(default 100).}
 }
 \value{
 List with:
   \item{Y}{T × n_endo solution matrix (rows = periods, cols = variables).}
   \item{irf}{T × n_endo deviation from steady state.}
-  \item{converged}{Logical: TRUE if Newton converged.}
+  \item{converged}{Logical: TRUE if Newton converged; FALSE also warns
+  (class \code{dynhr_warning_pf_noconv}).}
   \item{n_iter}{Integer: Newton iterations used.}
   \item{max_res}{Numeric: final max|R_stack|.}
   \item{fb_final}{T × n_spec matrix (rows = periods) of final FB residuals.}

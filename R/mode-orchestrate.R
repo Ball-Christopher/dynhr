@@ -33,7 +33,13 @@
 #'   (already computed internally by csminwel), just not normally propagated
 #'   upward. Off by default to keep the return shape unchanged for existing
 #'   callers.
-#' @return list(par, value, convergence, iterations, message), plus
+#' @param newrat_box  Optional description of the parameter space for the
+#'   newrat stage's optimality check (see \code{.newrat_with_restarts}), for
+#'   when `fn` is defined on a transformed space. NULL: `fn`, `gr`, `lower`
+#'   and `upper` are that space.
+#' @return list(par, value, convergence, iterations, message), where
+#'   \code{convergence} is the final stage's own code (newrat: 0 optimality
+#'   check passed, 1 iteration limit, 2 check failed), plus
 #'   \code{$H_bfgs} when \code{record_curvature = TRUE}.
 #' @noRd
 combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
@@ -43,7 +49,8 @@ combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
                               verbose = TRUE, progress = TRUE,
                               gr = NULL,
                               newrat_H0_inv = NULL,
-                              record_curvature = FALSE) {
+                              record_curvature = FALSE,
+                              newrat_box = NULL) {
   n <- length(par)
   par_names <- names(par)
   if (length(lower) == 1) lower <- rep(lower, n)
@@ -135,14 +142,18 @@ combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
             as.numeric(g)
           }
         } else NULL
-        optres <- csminwel(fn_cs, best_par, H0 = newrat_H0_inv,
-                           grad = gr_cs, nit = iters, verbose = verbose)
+        box <- newrat_box %||%
+          list(fn = fn_cs, gr = gr_cs, lower = lower, upper = upper)
+        optres <- .newrat_bound_restart(fn_cs, best_par, box,
+                                        H0 = newrat_H0_inv, gr = gr_cs,
+                                        nit = iters, verbose = verbose)
         if (isTRUE(record_curvature)) H_bfgs_out <- optres$H
         list(par = setNames(optres$xh, par_names),
              value = optres$fh,
              convergence = optres$convergence,
              iterations = optres$itct,
-             message = sprintf("csminwel retcode=%d", optres$retcode))
+             message = sprintf("csminwel retcode=%d, restarts=%d",
+                               optres$retcode, optres$restarts))
       }
     )
 
@@ -155,10 +166,276 @@ combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
   }
 
   out <- list(par = best_par, value = best_val,
-             convergence = 0, iterations = sum(iter_alloc),
+             convergence = as.numeric(res$convergence),
+             iterations = sum(iter_alloc),
              message = sprintf("combined(%s)", paste(stages, collapse = "->")))
   if (isTRUE(record_curvature)) out$H_bfgs <- H_bfgs_out
   out
+}
+
+
+## --------------------------------------------------------------------------
+## First-order optimality (KKT) check for the newrat stage.
+##
+## csminwel stops when an iteration improves the objective by less than its
+## tolerance. That also happens when a step leaves the support and the line
+## search shrinks to nothing, so "stopped" does not mean "at a minimum": a
+## parameter could sit on a prior bound with the slope pointing back inside.
+##
+## The test is in OBJECTIVE units, so it does not depend on the scale of the
+## parameters: for each coordinate, how much can the objective still fall by
+## moving that coordinate alone, on a local quadratic model, without leaving
+## the box (or the region where the objective is finite)? On a bound with the
+## slope pointing outward there is no room, so the gain is zero and a genuine
+## constrained mode passes.
+## --------------------------------------------------------------------------
+
+## fn returns 1e20 where infeasible. Returns list(gain, dir, step, room,
+## curv, active), all per coordinate, and ok. `active`: on a bound (or the
+## edge of the feasible region) with the slope pointing outward.
+.mode_kkt_check <- function(fn, x, f, lower, upper, gr = NULL,
+                            gain_tol = 1e-3) {
+  n <- length(x)
+  gain <- dir <- step <- room <- curv <- numeric(n)
+  active <- logical(n)
+
+  ## A PSKF objective is differenced on the pruning selection made at x
+  ## (.pskf_freeze_open, R/pskf-likelihood.R).
+  fr <- .pskf_freeze_open()
+  on.exit(.pskf_freeze_close(fr), add = TRUE)
+  fz <- .pskf_freeze_wrap(fn)
+  if (is.null(gr)) f <- fz(x)
+
+  g_an <- if (!is.null(gr)) gr(x) else rep(NA_real_, n)
+
+  for (i in seq_len(n)) {
+    size <- max(abs(x[[i]]), 1)
+    h    <- 1e-4 * max(abs(x[[i]]), 1e-2)
+    up   <- max(upper[[i]] - x[[i]], 0)
+    down <- max(x[[i]] - lower[[i]], 0)
+    g    <- g_an[[i]]
+
+    ## Analytic slope that cannot be worth gain_tol even over a long step:
+    ## no objective evaluations needed.
+    if (is.finite(g)) {
+      far <- if (g > 0) down else up
+      if (abs(g) * min(far, size) <= gain_tol) {
+        active[i] <- g != 0 && far <= 1e-3 * size
+        next
+      }
+    }
+
+    at <- function(d) {
+      z <- x
+      z[[i]] <- z[[i]] + d
+      fz(z)
+    }
+    fp <- if (up   >= h) at(h)  else 1e20
+    fm <- if (down >= h) at(-h) else 1e20
+    ok_p <- fp < 1e20
+    ok_m <- fm < 1e20
+    cc <- 0
+    if (ok_p && ok_m) {
+      if (!is.finite(g)) g <- (fp - fm) / (2 * h)
+      cc <- (fp - 2 * f + fm) / h^2
+    } else if (ok_p || ok_m) {
+      ## one side is outside the box or infeasible: difference inward
+      sgn <- if (ok_p) 1 else -1
+      f1  <- if (ok_p) fp else fm
+      f2  <- if ((if (ok_p) up else down) >= 2 * h) at(2 * sgn * h) else 1e20
+      if (f2 < 1e20) {
+        if (!is.finite(g)) g <- sgn * (4 * f1 - 3 * f - f2) / (2 * h)
+        cc <- (f - 2 * f1 + f2) / h^2
+      } else if (!is.finite(g)) {
+        g <- sgn * (f1 - f) / h
+      }
+      if (!ok_p) up <- 0 else down <- 0
+    } else {
+      next
+    }
+
+    dir[i]  <- -sign(g)
+    room[i] <- if (g > 0) down else up
+    t_max   <- min(room[i], size)
+    step[i] <- if (cc > 0) min(abs(g) / cc, t_max) else t_max
+    gain[i] <- abs(g) * step[i] - 0.5 * max(cc, 0) * step[i]^2
+    curv[i] <- cc
+    active[i] <- g != 0 && room[i] <= 1e-3 * size && gain[i] <= gain_tol
+  }
+
+  list(gain = gain, dir = dir, step = step, room = room, curv = curv,
+       active = active, ok = all(gain <= gain_tol))
+}
+
+
+## csminwel, then the check above; while it fails, move the failing
+## coordinates downhill (into the interior), reset the inverse Hessian to the
+## inverse of the diagonal curvature and run csminwel again. Coordinates on a
+## bound with an outward slope are held fixed during that run: its line search
+## would otherwise hit the bound and stall there again.
+##
+## `box` says where the check is made: the parameter space, in which the
+## bounds are. csminwel may work elsewhere (eta-space under a transform),
+## where a parameter pushed onto its bound has a vanishing slope and would
+## look converged. box = list(fn, gr, lower, upper) in parameter space, plus
+## to(x) (working point -> parameters), from(theta) (parameters -> working
+## point) and jac(x) (diagonal d theta / d x); the last three are identities
+## when NULL.
+##
+## Returns csminwel's list with `convergence` 0 (check passed), 1 (iteration
+## limit reached) or 2 (check still failing), and `restarts`.
+.newrat_with_restarts <- function(fn, par, box, H0, gr, nit, verbose,
+                                  max_restarts = 5L, gain_tol = 1e-3,
+                                  warn = TRUE, control = list()) {
+  ## `control`: further csminwel arguments (crit, stall_*) for every run.
+  run <- function(f, p, h0, g, n)
+    do.call(csminwel, c(list(f, p, H0 = h0, grad = g, nit = n,
+                             verbose = verbose), control))
+  to   <- box$to   %||% identity
+  from <- box$from %||% identity
+
+  opt  <- run(fn, par, H0, gr, nit)
+  used <- opt$itct
+  restarts <- 0L
+  repeat {
+    x     <- opt$xh
+    theta <- to(x)
+    chk <- if (opt$fh < 1e20)
+      .mode_kkt_check(box$fn, theta, opt$fh, box$lower, box$upper,
+                      gr = box$gr, gain_tol = gain_tol)
+    if (is.null(chk) || chk$ok || restarts >= max_restarts || used >= nit) break
+
+    f     <- opt$fh
+    moved <- logical(length(x))
+    for (i in order(chk$gain, decreasing = TRUE)) {
+      if (chk$gain[i] <= gain_tol) break
+      sizes <- c(chk$step[i] * c(1, 1 / 4, 1 / 16, 1 / 256),
+                 if (is.finite(chk$room[i])) chk$room[i] * c(0.5, 0.25, 0.1))
+      trial <- lapply(unique(sizes), function(t) {
+        z <- theta
+        z[[i]] <- z[[i]] + chk$dir[i] * t
+        z
+      })
+      val <- vapply(trial, function(z) as.numeric(box$fn(z)), numeric(1))
+      if (min(val) < f) {
+        f        <- min(val)
+        theta    <- trial[[which.min(val)]]
+        moved[i] <- TRUE
+      }
+    }
+    free <- !chk$active
+    if (!any(free) || (!any(moved) && all(free))) break  # nothing to try
+
+    restarts <- restarts + 1L
+    if (verbose)
+      .dynhr_cat(sprintf(
+        "  newrat stopped short of an optimum; restart %d from a better point\n",
+        restarts))
+    ## A coordinate on (or past) its bound keeps its working value unless it
+    ## was moved: the inverse transform is not finite there.
+    z   <- from(theta)
+    use <- moved | (theta > box$lower & theta < box$upper & is.finite(z))
+    x[use] <- z[use]
+    J <- if (is.null(box$jac)) 1 else box$jac(x)
+    curv <- chk$curv * J^2
+    inv_curv <- ifelse(curv > 0, 1 / curv, 1e-4)
+    if (!is.null(box$jac)) inv_curv <- pmin(inv_curv, 1)
+
+    full <- function(y) {
+      w <- x
+      w[free] <- y
+      w
+    }
+    prev <- opt$fh
+    opt <- run(function(y) fn(full(y)), x[free],
+               diag(inv_curv[free], sum(free)),
+               if (!is.null(gr)) function(y) gr(full(y))[free],
+               nit - used)
+    used <- used + opt$itct
+    H <- diag(inv_curv, length(x))
+    H[free, free] <- opt$H
+    opt$H  <- H
+    opt$xh <- full(opt$xh)
+    if (!(opt$fh < prev)) {
+      chk <- .mode_kkt_check(box$fn, to(opt$xh), opt$fh, box$lower, box$upper,
+                             gr = box$gr, gain_tol = gain_tol)
+      break
+    }
+  }
+
+  opt$itct <- used
+  opt$restarts <- restarts
+  opt$convergence <- if (isTRUE(chk$ok)) 0L else if (used >= nit) 1L else 2L
+  opt$finite <- !is.null(chk)
+  opt$improvable <- names(par)[which(chk$gain > gain_tol)]
+  if (warn) .newrat_warn_not_converged(opt)
+  opt
+}
+
+
+.newrat_warn_not_converged <- function(opt) {
+  if (opt$convergence == 0L) return(invisible(NULL))
+  .dynhr_warn("mode finding (newrat) did NOT converge: ",
+              if (!opt$finite) "the objective is not finite at the final point"
+              else paste0("the objective can still be improved by moving ",
+                          paste(opt$improvable, collapse = ", ")),
+              if (opt$convergence == 1L) " (iteration limit reached)" else "",
+              ". The returned point is not a posterior mode; restart from a ",
+              "different `theta_init` or use method = \"cmaes_newrat\".",
+              call. = FALSE)
+}
+
+
+## A posterior can have a genuine local maximum on a prior bound (an AR root
+## pushed to its upper bound to mimic an omitted level): the optimality check
+## passes there. When newrat ends on a bound, run it once more from a point
+## with those parameters in the interior and keep the better of the two.
+## Deliberately one restart, not a multi-start.
+.newrat_bound_restart <- function(fn, par, box, H0, gr, nit, verbose) {
+  opt <- .newrat_with_restarts(fn, par, box, H0 = H0, gr = gr, nit = nit,
+                               verbose = verbose, warn = FALSE)
+  to   <- box$to   %||% identity
+  from <- box$from %||% identity
+  lo <- as.numeric(box$lower)
+  hi <- as.numeric(box$upper)
+  width <- hi - lo
+  near <- function(x, b) is.finite(b) &
+    abs(x - b) <= 1e-4 * pmin(pmax(abs(b), 1), width)
+  theta <- as.numeric(to(opt$xh))
+  on_lo <- near(theta, lo)
+  on_hi <- near(theta, hi)
+  on <- on_lo | on_hi
+  if (any(on)) {
+    ## the middle of a finite range; else the start, if it is inside; else
+    ## a step in from the bound
+    start <- as.numeric(to(par))
+    inner <- ifelse(is.finite(width), (lo + hi) / 2,
+                    ifelse(!near(start, lo) & !near(start, hi), start,
+                           ifelse(on_lo, lo + 0.5 * pmax(abs(lo), 1),
+                                  hi - 0.5 * pmax(abs(hi), 1))))
+    z <- theta
+    z[on] <- inner[on]
+    x2 <- opt$xh
+    x2[on] <- as.numeric(from(setNames(z, names(par))))[on]
+    if (fn(x2) < 1e20) {
+      alt <- .newrat_with_restarts(fn, x2, box, H0 = NULL, gr = gr, nit = nit,
+                                   verbose = verbose, warn = FALSE)
+      itct <- opt$itct + alt$itct
+      restarts <- opt$restarts + alt$restarts + 1L
+      if (alt$fh < opt$fh - 1e-4) {
+        .dynhr_inform(sprintf(
+          paste0("mode finding (newrat): the search first stopped on a prior ",
+                 "bound (%s) at log posterior %.4f; a restart from inside the ",
+                 "bounds found a better mode, %.4f, which is returned."),
+          paste(names(par)[on], collapse = ", "), -opt$fh, -alt$fh))
+        opt <- alt
+      }
+      opt$itct <- itct
+      opt$restarts <- restarts
+    }
+  }
+  .newrat_warn_not_converged(opt)
+  opt
 }
 
 
@@ -363,6 +640,44 @@ combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
     }
   }
 
+  ## The newrat stage checks optimality in parameter space, where the bounds
+  ## are (see .newrat_with_restarts). Without a transform that is the working
+  ## space itself.
+  newrat_box <- NULL
+  if (!is.null(transform)) {
+    box_lower <- setNames(vapply(par_names, function(nm)
+      as.numeric(transform$a[[nm]]), numeric(1)), par_names)
+    box_upper <- setNames(vapply(par_names, function(nm)
+      as.numeric(transform$b[[nm]]), numeric(1)), par_names)
+    for (i in which(prior_spec$name %in% par_names)) {
+      nm <- prior_spec$name[i]
+      box_lower[nm] <- max(box_lower[[nm]], prior_spec$lower[i], na.rm = TRUE)
+      box_upper[nm] <- min(box_upper[[nm]], prior_spec$upper[i], na.rm = TRUE)
+    }
+    newrat_box <- list(
+      fn = function(theta) {
+        names(theta) <- par_names
+        res <- log_post_fn(theta)
+        val <- if (is.list(res)) -res$logpost else -res
+        if (!is.finite(val)) 1e20 else val
+      },
+      gr = if (!is.null(grad_fn)) function(theta) {
+        names(theta) <- par_names
+        -as.numeric(grad_fn(theta))
+      },
+      lower = box_lower + 1e-8,
+      upper = box_upper - 1e-8,
+      to = function(x) {
+        names(x) <- par_names
+        setNames(as.numeric(transform$to_constrained(x)), par_names)
+      },
+      from = function(theta) as.numeric(transform$to_unconstrained(theta)),
+      jac = function(x) {
+        names(x) <- par_names
+        as.numeric(transform$dtheta_deta(x))
+      })
+  }
+
   total_iter <- nm_maxit
 
   ## -------------------------------------------------------------------------
@@ -436,7 +751,8 @@ combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
                                      split = c(1.0),
                                      verbose = verbose, gr = neg_gr,
                                      newrat_H0_inv = newrat_H0_inv,
-                                     record_curvature = record_curvature),
+                                     record_curvature = record_curvature,
+                                     newrat_box = newrat_box),
     ## cmaes_newrat: CMA-ES global search to escape poor starts, then newrat
     ## quasi-Newton polish. Best of both worlds for near-unit-root models.
     "cmaes_newrat" = combined_optimize(neg_lp, par_init, lower, upper,
@@ -445,7 +761,8 @@ combined_optimize <- function(fn, par, lower = -Inf, upper = Inf,
                                        split = c(0.7, 0.3),
                                        verbose = verbose, gr = neg_gr,
                                        newrat_H0_inv = newrat_H0_inv,
-                                       record_curvature = record_curvature),
+                                       record_curvature = record_curvature,
+                                       newrat_box = newrat_box),
     ## Unknown method: fail loud rather than silently running a different
     ## optimizer (cmaes+nmkb) than the one requested (e.g. a typo'd method).
     stop(".run_mode_finding: unknown mode-finding method \"", method, "\". ",

@@ -34,6 +34,42 @@
 }
 
 
+## Base parameters: the model's values, then the overrides in `params_init`
+## (names that are not free). A name the model does not have is a misspelling.
+.match_irfs_base_params <- function(model, params_init, free_params, caller) {
+  over <- setdiff(names(params_init), free_params)
+  bad  <- setdiff(over, names(model$param_values))
+  if (length(bad))
+    .dynhr_abort(caller, ": `params_init` names no parameter of the model: ",
+                 paste(bad, collapse = ", "), ".",
+                 class = "dynhr_error_names")
+  p <- model$param_values
+  for (nm in over) p[[nm]] <- params_init[[nm]]
+  p
+}
+
+## Bounds in the order of the free parameters. A single unnamed value holds for
+## all; a named vector may leave parameters out (they are then unbounded).
+.match_irfs_bounds <- function(lower, upper, free_params, method, caller) {
+  one <- function(b, arg, fill)
+    if (length(b) == 1L && is.null(names(b))) b
+    else unname(.match_by_name(b, free_params, arg, caller, fill = fill))
+  out <- list(lower = one(lower, "lower", -Inf), upper = one(upper, "upper", Inf))
+  if (!method %in% c("L-BFGS-B", "Brent") && any(is.finite(unlist(out))))
+    .dynhr_warn(caller, ": `lower`/`upper` are ignored by method = \"", method,
+                "\"; use \"L-BFGS-B\" (or \"Brent\" for one parameter).",
+                class = "dynhr_warning_bounds_ignored")
+  out
+}
+
+## The optimiser never left the penalty: there is no estimate to return.
+.match_irfs_require_solved <- function(value, penalty, caller)
+  if (!is.finite(value) || value >= penalty)
+    .dynhr_abort(caller, ": the model could not be solved at any candidate, ",
+                 "starting from `params_init`; there is no estimate.",
+                 class = "dynhr_error_irf_match_unsolved")
+
+
 #' Estimate structural parameters by impulse-response matching
 #'
 #' Minimum-distance estimation of a subset of a model's structural parameters
@@ -53,26 +89,27 @@
 #' Candidate \eqn{\theta} values that fail to solve (steady state does not
 #' converge, Blanchard--Kahn violated, non-finite IRFs) are penalised with a
 #' large finite objective so the optimiser steers away from them rather than
-#' crashing.
+#' crashing.  If no candidate can be solved the call stops with an error.
 #'
 #' @param model A \code{dynhr_mod} (e.g. from \code{\link{parse_mod}}), or a
 #'   path to a \code{.mod} file.
 #' @param params_init Named numeric vector of starting values.  Must supply a
 #'   value for every name in \code{free_params}.  Names not in
-#'   \code{free_params} are treated as fixed calibration overrides for the
+#'   \code{free_params} are treated as fixed calibration overrides (they must
+#'   be parameters of the model) for the
 #'   duration of the fit (the model's own \code{param_values} provide any
 #'   remaining defaults).
 #' @param target_irfs The IRFs to match.  Either (a) a single
 #'   \code{horizon x variable} numeric matrix (column names = model variable
 #'   names) for the chosen \code{shock}, or (b) an \code{IRFCollection} /
 #'   named list keyed by shock name (the \code{shock} entry is extracted).
-#'   Only the variables present as columns are matched; extra model variables
-#'   are ignored.
+#'   Only the variables present as columns are matched; every column must be a
+#'   variable of the model.
 #' @param free_params Character vector of parameter names to estimate (a
 #'   subset of \code{model$param_names}).
 #' @param shock Name of the exogenous shock whose IRF is matched.  Required
-#'   when \code{target_irfs} is keyed by shock; for a bare matrix it selects
-#'   which model shock generated the target.
+#'   unless the model has a single shock; for a bare matrix it selects which
+#'   model shock generated the target.
 #' @param horizons Integer vector of horizons (1-based periods) to match.
 #'   \code{NULL} (default) uses all horizons (rows) present in
 #'   \code{target_irfs}.
@@ -96,10 +133,16 @@
 #'   \code{"csminwel"}, if you want a quasi-Newton method.  With
 #'   \code{"csminwel"}, \code{control$reltol} and \code{control$maxit} map to
 #'   csminwel's \code{crit}/\code{nit} and \code{lower}/\code{upper} are
-#'   ignored (csminwel is unconstrained).
-#' @param lower,upper Optional parameter bounds (named or positional, length
-#'   \code{free_params}) forwarded to \code{optim} for box-constrained methods
-#'   such as \code{"L-BFGS-B"}.
+#'   ignored (csminwel is unconstrained).  csminwel runs on the objective
+#'   divided by its value at a zero response (\code{sum(weight *
+#'   target^2)}), so \code{reltol} is relative to the size of the target; a
+#'   first-order check follows, with restarts, and \code{convergence} is
+#'   non-zero (with a warning) when it fails.
+#' @param lower,upper Optional parameter bounds for the box-constrained methods
+#'   (\code{"L-BFGS-B"}, \code{"Brent"}): one value for all, one per entry of
+#'   \code{free_params} in that order, or a vector named by parameter, in any
+#'   order (a parameter left out is unbounded).  Other methods ignore them,
+#'   with a warning.
 #' @param penalty Finite objective value returned for non-solvable candidate
 #'   parameters.  Default \code{1e10}.
 #' @param control List passed to \code{optim}'s \code{control} argument.
@@ -198,19 +241,31 @@ match_irfs <- function(model,
 
   ## Base parameter vector: model defaults, then any fixed overrides from
   ## params_init (names that are NOT free are treated as calibration).
-  base_params <- model$param_values
-  fixed_over  <- setdiff(names(params_init), free_params)
-  for (nm in fixed_over)
-    if (nm %in% names(base_params)) base_params[[nm]] <- params_init[[nm]]
+  base_params <- .match_irfs_base_params(model, params_init, free_params,
+                                         "match_irfs")
+  bounds <- .match_irfs_bounds(lower, upper, free_params, method, "match_irfs")
 
   ## ---- Target IRF -----------------------------------------------------
   if (missing(shock)) shock <- NULL
+  if (is.null(shock) && length(model$varexo_names) == 1L)
+    shock <- model$varexo_names
+  if (!is.character(shock) || length(shock) != 1L ||
+      !shock %in% model$varexo_names)
+    .dynhr_abort("match_irfs: `shock` must name one shock of the model (",
+                 paste(model$varexo_names, collapse = ", "), ")",
+                 if (!is.null(shock)) paste0("; got ", paste(shock, collapse = ", ")),
+                 ".", class = "dynhr_error_names")
   tgt_full <- .match_irfs_extract_target(target_irfs, shock)
 
   ## Match only model variables that are present as target columns.
   match_vars <- intersect(colnames(tgt_full), model$var_names)
   if (length(match_vars) == 0L)
     stop("No target_irfs column names match model variables.")
+  extra <- setdiff(colnames(tgt_full), match_vars)
+  if (length(extra))
+    .dynhr_abort("match_irfs: `target_irfs` has column(s) that are not ",
+                 "variables of the model: ", paste(extra, collapse = ", "), ".",
+                 class = "dynhr_error_names")
 
   ## Horizons.
   n_h_target <- nrow(tgt_full)
@@ -261,6 +316,10 @@ match_irfs <- function(model,
       if (!is.finite(sr) || sr >= 1 - 1e-8) return(NULL)
     }
 
+    ## parameters assigned in steady_state_model (a shock size among them)
+    ## take their solved values, not the calibration
+    params <- .params_at_ss(model, params, ss$params)
+
     irfs <- tryCatch({
       if (order == 1L) {
         compute_irfs(dr, model, n_periods = n_periods, params = params)
@@ -295,10 +354,40 @@ match_irfs <- function(model,
   ## `method = "csminwel"` routes to Sims's csminwel (see csminwel()); any
   ## other value is passed straight through to stats::optim() as before.
   if (identical(method, "csminwel")) {
-    cs <- csminwel(obj, theta0,
-                   crit    = control$reltol %||% 1e-7,
-                   nit     = control$maxit  %||% 1000L,
-                   verbose = verbose, ...)
+    ## Search on the objective relative to its value at a zero response, so
+    ## that csminwel's tolerance and the check below do not depend on the
+    ## units of the IRFs or of `weight`.
+    ref <- sum(W * tgt^2)
+    if (!(ref > 0)) ref <- 1
+    rel <- function(theta) {
+      val <- obj(theta)
+      if (val == penalty) 1e20 else val / ref
+    }
+    extra <- list(...)
+    H0 <- extra$H0
+    gr <- extra$grad
+    extra$H0 <- extra$grad <- NULL
+    extra$crit <- control$reltol %||% 1e-7
+    cs <- .newrat_with_restarts(
+      rel, theta0,
+      box = list(fn = rel, gr = NULL, lower = rep(-Inf, length(theta0)),
+                 upper = rep(Inf, length(theta0))),
+      H0 = H0,
+      gr = if (!is.null(gr)) function(theta) gr(theta) / ref,
+      nit = control$maxit %||% 1000L, verbose = verbose,
+      gain_tol = 1e-5, warn = FALSE, control = extra)
+    if (cs$convergence != 0L)
+      .dynhr_warn("match_irfs: csminwel did not converge",
+                  if (cs$convergence == 1L) " (iteration limit reached)"
+                  else paste0("; the fit can still be improved by moving ",
+                              paste(cs$improvable, collapse = ", ")),
+                  ". Try another `theta_init` or `method`.",
+                  class = "dynhr_warning_irf_match_unconverged")
+    ## back to the objective's own units
+    cs$fh <- cs$value <- cs$fh * ref
+    cs$gh <- cs$gh * ref
+    cs$H  <- cs$H / ref
+    cs$par <- cs$xh
     ## Adapt csminwel's return shape to the optim-style fields used below.
     opt <- list(par = cs$xh, value = cs$fh, convergence = cs$convergence,
                 counts = c("function" = cs$fcount, gradient = NA_integer_),
@@ -309,8 +398,8 @@ match_irfs <- function(model,
     optim_args <- list(par = theta0, fn = obj, method = method,
                        control = control, ...)
     if (bounded) {
-      optim_args$lower <- lower
-      optim_args$upper <- upper
+      optim_args$lower <- bounds$lower
+      optim_args$upper <- bounds$upper
     }
     ## A single free parameter with a derivative-free method needs Brent or a
     ## 1-D-aware setup; BFGS/Nelder-Mead handle it, but optim() warns for
@@ -319,10 +408,13 @@ match_irfs <- function(model,
   }
 
   ## ---- Assemble result ------------------------------------------------
+  .match_irfs_require_solved(opt$value, penalty, "match_irfs")
   par_hat <- opt$par
   names(par_hat) <- free_params
   params_hat <- base_params
   params_hat[free_params] <- par_hat
+  ss_hat <- solve_steady_state(model, compiled, params_hat, verbose = FALSE)
+  params_hat <- .params_at_ss(model, params_hat, ss_hat$params)
   fitted <- .model_irf(par_hat)
 
   result <- list(

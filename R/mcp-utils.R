@@ -122,7 +122,7 @@ mcp_natural_residual <- function(a, b) {
 #'
 #' @param Y         T × n_endo solution matrix
 #' @param mcp_specs List of MCP specs (from mcp_parse_tags)
-#' @param tol       Numeric tolerance for bound proximity (default 1e-8)
+#' @param tol       Relative tolerance for bound proximity (default 1e-8)
 #' @return Integer vector (length T): bitfield per period
 #' @noRd
 mcp_assemble_active_set <- function(Y, mcp_specs, tol = 1e-8) {
@@ -132,6 +132,10 @@ mcp_assemble_active_set <- function(Y, mcp_specs, tol = 1e-8) {
   if (n_spec == 0L) return(integer(T))
 
   regime_path <- integer(T)
+  ## closeness is relative to the bound and to how far the variable gets from
+  ## it, so it does not depend on the units of the model
+  scale <- vapply(mcp_specs, function(sp)
+    max(abs(sp$bound), abs(Y[, sp$var_idx] - sp$bound)), numeric(1))
 
   for (t in seq_len(T)) {
     bits <- 0L
@@ -139,13 +143,8 @@ mcp_assemble_active_set <- function(Y, mcp_specs, tol = 1e-8) {
       sp  <- mcp_specs[[j]]
       val <- Y[t, sp$var_idx]
 
-      if (sp$op == ">") {
-        # Lower bound: binding if x is close to bound
-        if (abs(val - sp$bound) < tol) bits <- bits + 2L^(j - 1L)
-      } else {
-        # Upper bound: binding if x is close to bound
-        if (abs(val - sp$bound) < tol) bits <- bits + 2L^(j - 1L)
-      }
+      # Binding if x is close to the bound, on the scale of this path
+      if (abs(val - sp$bound) <= tol * scale[j]) bits <- bits + 2L^(j - 1L)
     }
     regime_path[t] <- bits
   }
@@ -199,35 +198,4 @@ mcp_col_meta <- function(dyn, mcp_specs) {
     cur_var_to_spec = cur_var_to_spec,
     spec_cur_dc     = spec_cur_dc
   ))
-}
-
-
-# =============================================================================
-# Convergence check
-# =============================================================================
-
-#' Check MCP solver convergence
-#'
-#' Evaluates whether the MCP solver has converged by checking both the
-#' stacked Newton residual and the FB complementarity residual.
-#'
-#' @param R_stack  Numeric vector: stacked Newton residual (T × n_endo)
-#' @param fb_mat   n_spec × T matrix of FB residuals
-#' @param tol      Numeric tolerance (default 1e-8)
-#' @return List with:
-#'   $converged    — Logical
-#'   $max_res      — max|R_stack|
-#'   $max_fb       — max|fb_mat|
-#'   $fb_zero      — Logical: TRUE if FB residuals are all near zero
-#' @noRd
-mcp_check_convergence <- function(R_stack, fb_mat, tol = 1e-8) {
-  max_res <- max(abs(R_stack))
-  max_fb  <- if (length(fb_mat) > 0L) max(abs(fb_mat), na.rm = TRUE) else 0
-
-  list(
-    converged = max_res < tol && max_fb < tol,
-    max_res   = max_res,
-    max_fb    = max_fb,
-    fb_zero   = max_fb < tol
-  )
 }

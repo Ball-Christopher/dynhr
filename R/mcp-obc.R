@@ -37,7 +37,6 @@
 #' @return List with:
 #'   \item{compiled}{dynhr_compiled}
 #'   \item{mcp_specs}{MCP spec list (may be converted from OBC specs)}
-#'   \item{y_ss}{Named numeric: steady state (zero for linear models)}
 #' @noRd
 .mcp_build_from_obc <- function(model, specs, params, verbose = FALSE) {
   # Compile the model (needed for mcp_solve_path)
@@ -52,11 +51,19 @@
     }
   }
 
-  # Steady state (zero for linear(deviation) models)
-  y_ss <- rep(0, length(model$var_names))
-  names(y_ss) <- model$var_names
+  list(compiled = compiled, mcp_specs = specs)
+}
 
-  list(compiled = compiled, mcp_specs = specs, y_ss = y_ss)
+
+## Steady state (levels, named) the slack rule `dr` is solved at; zero where it
+## carries none, as .obc_bound_dev().
+## @noRd
+.obc_ss_levels <- function(dr, endo) {
+  ys <- if (inherits(dr$ys, "dynhr_steady")) dr$ys$values else dr$ys
+  lvl <- if (length(ys) >= length(endo)) as.numeric(ys[seq_along(endo)])
+         else numeric(length(endo))
+  lvl[!is.finite(lvl)] <- 0
+  stats::setNames(lvl, endo)
 }
 
 
@@ -129,8 +136,7 @@ mcp_solve_dr <- function(dr_slack, model, sys, specs,
     shock_seq[shock_idx, 1L] <- -0.10  # moderate demand shock
   }
 
-  y0_num <- rep(0, n_endo)
-  names(y0_num) <- endo
+  y0_num <- .obc_ss_levels(dr_slack, endo)
 
   res <- mcp_solve_path(
     compiled   = compiled,

@@ -57,8 +57,8 @@ still close enough to the boundary that curvature is not yet stable.}
 \value{
 A list:
 \describe{
-  \item{ok}{Logical. \code{TRUE} if a full Hessian was constructed (all
-    coordinates had at least a one-sided feasible stencil).}
+  \item{ok}{Logical. \code{TRUE} if a full Hessian was constructed: every
+    entry, cross terms included, was computed from feasible evaluations.}
   \item{H}{The \code{n x n} Hessian matrix (named rows/cols) if
     \code{ok = TRUE}; \code{NULL} if \code{ok = FALSE}.}
   \item{step_used}{Named numeric vector, the step size finally used for

@@ -663,6 +663,10 @@ dynhr_nuts <- function(
          lowrank_control = lowrank_control),
     n_par = length(theta_init)))
   metric <- match.arg(metric)
+  ## One of M_inv / chol_M determines the other (checked consistent above).
+  pair   <- .dense_metric_pair(M_inv, chol_M)
+  M_inv  <- pair$M_inv
+  chol_M <- pair$chol_M
   lr_ctrl <- list(cutoff = 2, max_rank = NULL, gamma = 1e-5)
   if (!is.null(lowrank_control))
     lr_ctrl[names(lowrank_control)] <- lowrank_control
@@ -875,6 +879,7 @@ dynhr_nuts <- function(
     lp_curr
   }
   n_divergent_total <- 0L   # running count (supplement divergences[] for resume)
+  stored_only <- FALSE      # resume that asks for no new iterations
   i_start <- 1L             # loop starts at i_start + 1 (i.e., i=2 on a fresh run)
 
   if (ckpt_resume) {
@@ -918,24 +923,25 @@ dynhr_nuts <- function(
              call. = FALSE)
       eps_bar <- st$eps_bar; H_bar <- st$H_bar; mu <- st$mu
       da_m <- st$da_m; eps0 <- st$eps0
-      use_dense <- st$use_dense
       slow_win_idx <- st$slow_win_idx
       cur_slow_start <- st$cur_slow_start; cur_slow_end <- st$cur_slow_end
       state_chain[seq_len(nrow(st$state_chain)), ] <- st$state_chain
       if (!is.null(grad_chain) && !is.null(st$grad_chain))
         grad_chain[seq_len(nrow(st$grad_chain)), ] <- st$grad_chain
-      lr_history <- st$lr_history %||% list()
-      lr_last <- st$lr_last
     }
     n_grad_evals  <- st$n_grad_evals %||% 0L
     n_warmup      <- st$n_warmup        # original warmup fixes the retained set
     n_divergent_total <- st$n_divergent_total
     i_start       <- st$n_done
-    .ckpt_truncate(ckpt_paths, st$n_done, d)  # drop any post-state partial flush
+    lr_history <- st$lr_history %||% list()
+    lr_last <- st$lr_last
+    use_dense <- st$use_dense %||% use_dense
     assign(".Random.seed", st$rng, envir = .GlobalEnv)
     # Recompute n_total from the ORIGINAL n_draws for this run.
     # On resume the caller passes the EXTENDED n_draws (original + extra).
     n_total <- n_draws + n_warmup
+    # drop any post-state partial flush (nothing to run: files left untouched)
+    stored_only <- .ckpt_resume_history(ckpt_paths, st$n_done, n_total, d)
     # Extend the small bookkeeping vectors if the new n_total is larger.
     if (length(treedepths) < n_total) {
       treedepths    <- c(treedepths,   integer(n_total - length(treedepths)))
@@ -944,6 +950,14 @@ dynhr_nuts <- function(
       accept_stats  <- c(accept_stats, rep(NA_real_, n_total - length(accept_stats)))
       moved         <- c(moved, rep(NA, n_total - length(moved)))
     }
+    ## the per-iteration history up to n_done (NA where the checkpoint was
+    ## written without it), so the diagnostics cover the whole run
+    done <- seq_len(min(st$n_done, n_total))
+    treedepths[done]   <- .ckpt_saved_trace(st$treedepths, done)
+    divergences[done]  <- .ckpt_saved_trace(st$divergences, done)
+    energy_trace[done] <- .ckpt_saved_trace(st$energy_trace, done)
+    accept_stats[done] <- .ckpt_saved_trace(st$accept_stats, done)
+    moved[done]        <- .ckpt_saved_trace(st$moved, done)
   } else {
     # ---- Fresh run: record draw 1 (to the streaming buffer or in-RAM chain).
     stored1 <- if (!is.null(transform)) transform$to_constrained(theta) else theta
@@ -1138,8 +1152,8 @@ dynhr_nuts <- function(
                 cur_slow_start, cur_slow_end, dense_res$lambda, eps0))
             } else {
               ## Fallback to diagonal for the final window
-              vars <- apply(state_chain[win_rows, , drop = FALSE], 2, var)
-              vars[!is.finite(vars) | vars < 1e-12] <- 1
+              vars <- .window_variances(state_chain[win_rows, , drop = FALSE],
+                                        M_inv_diag)
               ## Stan's rule: the INVERSE mass is the posterior variance. This used
               ## to set the MASS to the variance (inverted), squaring the problem's
               ## conditioning instead of removing it.
@@ -1158,8 +1172,8 @@ dynhr_nuts <- function(
             }
           } else {
             ## Intermediate slow window: update diagonal to improve step-size DA
-            vars <- apply(state_chain[win_rows, , drop = FALSE], 2, var)
-            vars[!is.finite(vars) | vars < 1e-12] <- 1
+            vars <- .window_variances(state_chain[win_rows, , drop = FALSE],
+                                      M_inv_diag)
             ## Stan's rule: the INVERSE mass is the posterior variance. This used
             ## to set the MASS to the variance (inverted), squaring the problem's
             ## conditioning instead of removing it.
@@ -1193,7 +1207,7 @@ dynhr_nuts <- function(
           } else {
             vars <- apply(state_chain[win_rows, , drop = FALSE], 2, var)
           }
-          vars[!is.finite(vars) | vars < 1e-12] <- 1
+          vars <- .window_variances(NULL, M_inv_diag, v = vars)
           ## Stan's rule: the INVERSE mass is the posterior variance. This used
           ## to set the MASS to the variance (inverted), squaring the problem's
           ## conditioning instead of removing it.
@@ -1252,6 +1266,11 @@ dynhr_nuts <- function(
         n_draws_target = n_draws,
         n_divergent_total = n_divergent_total,
         n_grad_evals  = n_grad_evals,
+        treedepths    = treedepths[seq_len(m)],
+        divergences   = divergences[seq_len(m)],
+        energy_trace  = energy_trace[seq_len(m)],
+        accept_stats  = accept_stats[seq_len(m)],
+        moved         = moved[seq_len(m)],
         eps_bar = eps_bar, H_bar = H_bar, mu = mu, da_m = da_m, eps0 = eps0,
         use_dense = use_dense, slow_win_idx = slow_win_idx,
         cur_slow_start = cur_slow_start, cur_slow_end = cur_slow_end,
@@ -1286,9 +1305,10 @@ dynhr_nuts <- function(
     # Materialize the full chain from the streamed files for the return value.
     # checkpoint$return_chain = FALSE skips this for very long runs (the draws
     # remain on disk; read them with .ckpt_read_draws() or resume to extend).
-    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp)
+    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp, n_total, head = stored_only)
     chain <- if (isFALSE(checkpoint$return_chain)) NULL else
-      .ckpt_read_draws(ckpt_paths$draws, d, par_names)
+      .ckpt_read_draws(ckpt_paths$draws, d, par_names, n_total,
+                       head = stored_only)
   }
 
   elapsed        <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
@@ -1300,6 +1320,7 @@ dynhr_nuts <- function(
   post_energy    <- energy_trace[(n_warmup + 1):n_total]
   post_accept    <- accept_stats[(n_warmup + 1):n_total]
   post_moved     <- moved[(n_warmup + 1):n_total]
+  .ckpt_warn_partial_history("NUTS", post_divs)
   accept_stat    <- if (any(!is.na(post_accept))) mean(post_accept, na.rm = TRUE)
                     else NA_real_
   move_rate      <- if (any(!is.na(post_moved))) mean(post_moved, na.rm = TRUE)
@@ -1322,8 +1343,8 @@ dynhr_nuts <- function(
                       else if (use_dense && !is.null(M_inv)) M_inv else M_diag,
     treedepths      = post_depths,
     divergences     = post_divs,
-    n_divergent     = sum(post_divs),
-    mean_treedepth  = mean(post_depths),
+    n_divergent     = .ckpt_known(post_divs, sum),
+    mean_treedepth  = .ckpt_known(post_depths, mean),
     energy_trace    = post_energy,
     n_draws         = as.integer(n_draws),
     n_burn          = as.integer(n_warmup),
@@ -1345,6 +1366,31 @@ dynhr_nuts <- function(
     )
   }
   out
+}
+
+
+## Per-iteration history of a resumed run. A checkpoint written by an earlier
+## build does not carry it: those iterations are NA, and a summary uses the
+## ones it has (NA when it has none) under a warning that says so.
+.ckpt_saved_trace <- function(saved, rows) {
+  if (is.null(saved)) NA else saved[rows]
+}
+
+.ckpt_known <- function(x, fun) {
+  known <- x[!is.na(x)]
+  if (!length(known)) return(if (is.logical(x)) NA_integer_ else NA_real_)
+  fun(known)
+}
+
+.ckpt_warn_partial_history <- function(sampler, post_divs) {
+  n_na <- sum(is.na(post_divs))
+  if (n_na)
+    .dynhr_warn(sampler, ": the checkpoint was written without per-iteration ",
+                "diagnostics, so ", n_na, " of the ", length(post_divs),
+                " post-warmup iterations have none (NA). acceptance_rate, ",
+                "n_divergent and the other summaries cover the remaining ",
+                length(post_divs) - n_na, " only.",
+                class = "dynhr_warning_checkpoint_diagnostics")
 }
 
 

@@ -89,7 +89,9 @@ ast_to_string <- function(node) {
   if (is.null(node)) return("0")
   switch(node$type,
          "number" = {
-           format(node$value, scientific = FALSE)
+           ## 15 digits, not format()'s default 7: this text is re-parsed
+           ## (write_mod(), ramsey_augment_mod()).
+           format(node$value, digits = 15, scientific = FALSE)
          },
          "variable" = {
            if (node$lead_lag == 0L) {
@@ -162,7 +164,8 @@ ast_to_r_expr <- function(node, var_names = character(0),
   if (is.null(node)) return("0")
   switch(node$type,
          "number" = {
-           format(node$value, scientific = TRUE)
+           s <- format(node$value, digits = 15, scientific = TRUE)
+           if (isTRUE(node$value < 0)) paste0("(", s, ")") else s
          },
          "variable" = {
            suffix <- if (node$lead_lag == 0L) "__0"
@@ -190,7 +193,9 @@ ast_to_r_expr <- function(node, var_names = character(0),
                            "ln"           = "log",
                            "normcdf"      = "pnorm",
                            "normpdf"      = "dnorm",
-                           "cbrt"         = "function(x) x^(1/3)",
+                           "cbrt"         = .ast_r_fname("cbrt"),
+                           "erf"          = .ast_r_fname("erf"),
+                           "erfc"         = .ast_r_fname("erfc"),
                            "STEADY_STATE" = "STEADY_STATE",
                            node$name
            )

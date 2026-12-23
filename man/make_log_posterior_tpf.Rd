@@ -43,21 +43,43 @@ This is the TPF tempering instrument; me_variance = 0 is not allowed.}
 
 \item{n_particles}{Number of particles (default 1000).}
 
-\item{ess_target}{ESS resampling threshold as fraction of N (default 0.5).}
+\item{ess_target}{ESS resampling threshold as fraction of N (default 0.5),
+strictly between 0 and 1.}
 
 \item{n_mh}{Herbst & Schorfheide (2019) mutation steps per phi
-stage (default 1); each step is an independence proposal on the
-period-t shock only (ancestor state fixed) -- see the internal
-\code{tpf_run_period()} mutation step.}
+stage (default 1); each step is a Metropolis-Hastings move of the period-t
+shock only (ancestor state fixed). In whitened units the proposal is
+\code{z_new = M + sqrt(1 - s^2) (z - M) + s L xi}: \code{M} is the regression
+of the particles' shocks on their predicted observations and \code{L t(L)}
+1.5 times the residual covariance, both refitted at every tempering stage.
+The step \code{s} starts at 1 each period and shrinks while acceptance is
+below 0.4. With too few particles for the fit the proposal is centred on
+the shock prior with \code{s <= 0.5}. When \code{n_mh > 0} every stage
+resamples and mutates. The adaptive tempering and the fitted proposal make
+the likelihood estimate consistent but not exactly unbiased: the bias in
+the likelihood shrinks roughly as \code{1 / n_particles}. Data far from
+the model's forecast (outliers) still raise the variance: raise
+\code{n_mh} or \code{n_particles}.}
 
 \item{seed}{Integer RNG seed for reproducibility (NULL = no fixed seed).}
 
 \item{system_priors}{Optional system priors list (see \code{\link{sp_irf}}).}
 
-\item{max_stages_u}{Maximum number of tempering stages per observation
-(default 16).  The filter raises phi from 0 to 1 in at most this many
-steps; a smaller value speeds up the filter at the cost of coarser
-tempering.}
+\item{max_stages_u}{Capacity, in tempering stages, of the per-period
+mutation-noise buffer (default 16).  It does NOT cap tempering: the
+filter raises phi from 0 to 1 in as many adaptive stages as the ESS
+target needs, up to a fixed internal limit of 200.  The buffer holds
+\code{max_stages_u * n_mh * n_particles} standard-normal draws per
+period; it is drawn and returned in the auxiliary state only for the
+correlated pseudo-marginal (CPM) sampler (\code{rwmh_cpm()} calls the
+closure with \code{capture_U = TRUE}), so CPM can replay the mutation
+noise.  Ordinary evaluation draws mutation noise on demand.  A period
+that needs more than \code{max_stages_u} stages draws the extra mutation
+noise fresh from the RNG (once-per-session warning
+\code{u_mut_exhausted}); those draws are not in the returned buffer, so
+that period's mutations cannot be replayed from it alone.  Raise it when
+the warning fires under CPM; lowering it saves memory but does not
+coarsen tempering.  Outside CPM the warning is harmless.}
 
 \item{order}{Integer, \code{2L} (default) or \code{3L}: perturbation order
 of the pruned state space the particles live on.  \code{2L} is the

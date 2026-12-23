@@ -328,6 +328,38 @@
 }
 
 
+## The slow windows of dynhr_nuts()'s warmup schedule, as used by dynhr_hmc()
+## and dynhr_chees() for the mass matrix. A last window cut short by the end of
+## the slow phase is merged into the one before (Stan's rule); windows of fewer
+## than 20 draws are dropped.
+## @noRd
+.slow_mass_windows <- function(n_warmup) {
+  w <- .nuts_warmup_windows(n_warmup)
+  w <- w[w$type == "slow", c("start", "end")]
+  k <- nrow(w)
+  if (k > 1L && w$end[k] - w$start[k] < 2L * (w$end[k - 1L] - w$start[k - 1L] + 1L) - 1L) {
+    w$end[k - 1L] <- w$end[k]
+    w <- w[-k, ]
+  }
+  k <- nrow(w)
+  if (k > 0L)
+    w$end[k] <- min(w$end[k], max(
+      w$start[k] + 19L, n_warmup - min(20L, as.integer(0.4 * n_warmup))))
+  w[w$end - w$start >= 19L, ]
+}
+
+## Column variances `v` of a window of draws as an inverse mass; a coordinate
+## that did not move keeps its current value. (A floor of 1e-12, with 1 put in
+## its place, broke posteriors with a parameter of spread below 1e-6.)
+## @noRd
+.window_variances <- function(draws, current,
+                              v = apply(draws, 2L, stats::var)) {
+  still <- !is.finite(v) | v <= 0
+  v[still] <- current[still]
+  v
+}
+
+
 # ============================================================================
 # dynhr_hmc() -- Basic HMC with fixed trajectory length
 # ============================================================================
@@ -384,12 +416,12 @@
 #'   \code{0} disables it and reproduces the unjittered chain bit-for-bit.
 #' @param grad_fn Optional analytical gradient function(theta) -> numeric
 #' @param grad_method "simple" (forward diff) or "Richardson"
-#' @param adapt_mass Whether to adapt diagonal mass matrix during warmup
-#'   (once, at 70\% of warmup, from the draws after the first 20\%). Stan's
-#'   convention: the INVERSE mass is set to the warmup posterior variance
-#'   (before 0.9.3.50 the mass itself was, which squared the conditioning).
-#'   \code{metric = "warmup_dense"} instead sets a Ledoit-Wolf dense inverse
-#'   mass from the same window.
+#' @param adapt_mass Whether to adapt diagonal mass matrix during warmup, at
+#'   the end of each of the expanding warmup windows \code{\link{dynhr_nuts}}
+#'   uses. Stan's convention: the INVERSE mass is set to the variance of the
+#'   window's draws (before 0.9.3.50 the mass itself was, which squared the
+#'   conditioning). \code{metric = "warmup_dense"} sets a Ledoit-Wolf dense
+#'   inverse mass from the last window.
 #' @param verbose Print progress messages
 #' @param progressor progressr callback or NULL
 #' @param chain_id Label for progress messages
@@ -439,6 +471,10 @@ dynhr_hmc <- function(
          M_inv = M_inv, chol_M = chol_M, step_jitter = step_jitter),
     n_par = length(theta_init)))
   metric <- match.arg(metric)
+  ## One of M_inv / chol_M determines the other (checked consistent above).
+  pair   <- .dense_metric_pair(M_inv, chol_M)
+  M_inv  <- pair$M_inv
+  chol_M <- pair$chol_M
   d <- length(theta_init)
   par_names <- names(theta_init)
   n_total <- n_draws + n_warmup
@@ -525,6 +561,7 @@ dynhr_hmc <- function(
   gamma_da <- 0.05
   t0_da    <- 10
   kappa_da <- 0.75
+  slow_win <- .slow_mass_windows(n_warmup)
   da_m     <- 0L                    # DA iteration count (reset at mass update)
 
   # --- Storage ---
@@ -561,7 +598,7 @@ dynhr_hmc <- function(
   n_accept <- 0L
   t_start  <- Sys.time()
 
-  for (i in 2:n_total) {
+  for (i in seq_len(n_total)[-1L]) {
     r0 <- .hmc_sample_momentum(d, M_diag, chol_M = chol_M)
     H0 <- -lp_curr + .hmc_kinetic(r0, M_inv_diag, M_inv = M_inv)
 
@@ -635,88 +672,56 @@ dynhr_hmc <- function(
       eps_bar   <- exp(m_kappa * log_eps_m + (1 - m_kappa) * log(eps_bar))
     }
 
-    # --- Mass matrix adaptation at 70% of warmup (in sampler-state space) ---
+    # --- Mass matrix adaptation (in sampler-state space) ---
+    # At the end of each of dynhr_nuts()'s expanding slow warmup windows, from
+    # that window's draws only. (One update at 70% of warmup before 0.9.4.89:
+    # from the unit mass, a parameter 1e4 times wider than another hardly moves
+    # and its variance came out far too small.)
     # Disabled when a dense metric is pre-supplied (use_dense): the caller's
     # metric is fixed and must not be overwritten by any adaptation.
     # On update we re-find an initial step size for the NEW metric and RESET the
     # dual averager (mu/eps_bar/H_bar/da_m) so it does not mix acceptance stats
     # across two mass geometries; it then re-converges over the rest of warmup.
     #
-    # metric = "warmup_dense": at this same 70% checkpoint, compute the full
-    # sample covariance of the window draws, apply Ledoit-Wolf analytic
-    # shrinkage for stability (handles n_window < d), set M_inv/chol_M, and
-    # re-find step size under the new dense metric.  The dense path is then
-    # FROZEN for the remainder of warmup and the sampling phase (same ergodicity
-    # guarantee as the diagonal adaptation: freeze-at-warmup-end is valid).
+    # metric = "warmup_dense": diagonal updates, as dynhr_nuts(), until the last
+    # slow window, whose draws give the full sample covariance with Ledoit-Wolf
+    # shrinkage for stability (handles n_window < d) as M_inv/chol_M. The dense
+    # path is then FROZEN for the remainder of warmup and the sampling phase.
     # Falls back to the diagonal path when the window is too small.
-    if (!use_dense && adapt_mass && i == floor(n_warmup * 0.7) && i > 50) {
-      idx <- max(1, floor(n_warmup * 0.2)):i
-      if (identical(metric, "warmup_dense")) {
-        ## Dense path: Ledoit-Wolf shrunken covariance -> M_inv
-        win_draws <- state_chain[idx, , drop = FALSE]
-        dense_res <- .warmup_dense_metric(win_draws, verbose = verbose)
-        if (!is.null(dense_res)) {
-          M_inv      <- dense_res$M_inv
-          chol_M     <- dense_res$chol_M
-          M_diag     <- rep(1, d)     ## sentinel (hot path uses M_inv, not M_diag)
-          M_inv_diag <- NULL          ## signals: ignore diagonal path
-          use_dense  <- TRUE          ## freeze: skip further diagonal adaptation
-          eps0_new   <- .hmc_find_stepsize(state, lp_scalar, grad,
-                                           M_inv_diag, M_diag,
-                                           M_inv = M_inv, chol_M = chol_M,
-                                           vg_fn = vg_fn, lp0 = lp_curr,
-                                           g0 = g_curr)
-          mu_da     <- log(10 * eps0_new)
-          eps_bar   <- 1
-          H_bar     <- 0
-          da_m      <- 0L
-          step_size <- eps0_new
-          if (verbose) .dynhr_inform(sprintf(
-            "HMC: warmup_dense mass set (lambda=%.3f), reset step_size = %.4e",
-            dense_res$lambda, eps0_new))
-        } else {
-          ## Fallback to diagonal when window is too small
-          vars <- apply(state_chain[idx, , drop = FALSE], 2, var)
-          vars[vars < 1e-12 | !is.finite(vars)] <- 1
-          ## Stan's rule: the INVERSE mass is the posterior variance. This used
-          ## to set the MASS to the variance (inverted), squaring the problem's
-          ## conditioning instead of removing it.
-          M_inv_diag <- vars
-          M_diag     <- 1 / vars
-          eps0_new   <- .hmc_find_stepsize(state, lp_scalar, grad,
-                                           M_inv_diag, M_diag,
-                                           M_inv = NULL, chol_M = NULL,
-                                           vg_fn = vg_fn, lp0 = lp_curr,
-                                           g0 = g_curr)
-          mu_da     <- log(10 * eps0_new)
-          eps_bar   <- 1
-          H_bar     <- 0
-          da_m      <- 0L
-          step_size <- eps0_new
-          if (verbose) .dynhr_inform(sprintf(
-            "HMC: warmup_dense fallback to diagonal, reset step_size = %.4e", eps0_new))
-        }
+    win <- if (!use_dense && adapt_mass) which(slow_win$end == i)
+    if (length(win) == 1L) {
+      win_draws <- state_chain[slow_win$start[win]:i, , drop = FALSE]
+      dense_res <- if (identical(metric, "warmup_dense") &&
+                       win == nrow(slow_win))
+        .warmup_dense_metric(win_draws, verbose = verbose)
+      if (!is.null(dense_res)) {
+        M_inv      <- dense_res$M_inv
+        chol_M     <- dense_res$chol_M
+        M_diag     <- rep(1, d)     ## sentinel (hot path uses M_inv, not M_diag)
+        M_inv_diag <- NULL          ## signals: ignore diagonal path
+        use_dense  <- TRUE          ## freeze: skip further diagonal adaptation
       } else {
-        ## Default diagonal adaptation
-        vars <- apply(state_chain[idx, , drop = FALSE], 2, var)
-        vars[vars < 1e-12 | !is.finite(vars)] <- 1
         ## Stan's rule: the INVERSE mass is the posterior variance. This used
         ## to set the MASS to the variance (inverted), squaring the problem's
         ## conditioning instead of removing it.
-        M_inv_diag <- vars
-        M_diag     <- 1 / vars
-        eps0_new   <- .hmc_find_stepsize(state, lp_scalar, grad,
-                                          M_inv_diag, M_diag,
-                                          M_inv = NULL, chol_M = NULL,
-                                          vg_fn = vg_fn, lp0 = lp_curr,
-                                          g0 = g_curr)
-        mu_da     <- log(10 * eps0_new)
-        eps_bar   <- 1
-        H_bar     <- 0
-        da_m      <- 0L
-        step_size <- eps0_new
-        if (verbose) .dynhr_inform(sprintf("HMC: adapted mass matrix, reset step_size = %.4e", eps0_new))
+        M_inv_diag <- .window_variances(win_draws, M_inv_diag)
+        M_diag     <- 1 / M_inv_diag
       }
+      eps0_new  <- .hmc_find_stepsize(state, lp_scalar, grad,
+                                      M_inv_diag, M_diag,
+                                      M_inv = if (use_dense) M_inv,
+                                      chol_M = if (use_dense) chol_M,
+                                      vg_fn = vg_fn, lp0 = lp_curr,
+                                      g0 = g_curr)
+      mu_da     <- log(10 * eps0_new)
+      eps_bar   <- 1
+      H_bar     <- 0
+      da_m      <- 0L
+      step_size <- eps0_new
+      if (verbose) .dynhr_inform(sprintf(
+        "HMC: %s mass matrix from draws %d to %d, reset step_size = %.4e",
+        if (use_dense) sprintf("dense (lambda=%.3f)", dense_res$lambda)
+        else "diagonal", slow_win$start[win], i, eps0_new))
     }
 
     # --- Freeze step size at end of warmup (use the dual-averaged value) ---
@@ -782,7 +787,7 @@ hmc_summary <- function(result, probs = c(0.025, 0.25, 0.5, 0.75, 0.975)) {
     cat(sprintf("  Divergent transitions: %d (%.1f%%)\n",
                 result$n_divergent,
                 result$n_divergent / result$n_draws * 100))
-    if (result$n_divergent > 0) {
+    if (isTRUE(result$n_divergent > 0)) {
       cat("  WARNING: Divergences detected. Consider reparameterisation or smaller step_size.\n")
     }
   }

@@ -88,8 +88,12 @@
   Vhat   <- crossprod(S_sub)          # k_ok x k_ok OPG meat
 
   # Robust pseudo-inverse of Vhat.
+  ## Inverted in correlation form, so the rank cut-off (and hence the
+  ## statistic) does not depend on the parameters' units.
+  d_V <- sqrt(diag(Vhat))
+  d_V[!(d_V > 0)] <- 1
   piv <- tryCatch(
-    .robust_pinv(Vhat),
+    .robust_pinv(Vhat / outer(d_V, d_V)),
     error = function(e) {
       .dynhr_warn(sprintf("LM2: pseudo-inverse failed (%s); returning NA.", e$message))
       NULL
@@ -100,7 +104,8 @@
                 Vhat = Vhat, rank_Vhat = NA_integer_, S_T_used = S_T))
   }
 
-  stat <- as.numeric(S_T_sub %*% piv$inv %*% S_T_sub)
+  z_T  <- S_T_sub / d_V
+  stat <- as.numeric(z_T %*% piv$inv %*% z_T)
   if (!is.finite(stat)) stat <- NA_real_
 
   list(stat = stat, df = piv$rank, Vhat = Vhat,
@@ -146,15 +151,16 @@
 #'   Defaults to \code{names(theta_mode)}.
 #' @param level Confidence level (default 0.95).
 #' @param n_grid Number of grid points per parameter (default 50).
-#' @param grid_width_sd Multiplier: grid spans mode +/- \code{grid_width_sd}
-#'   nominal Hessian SEs.  Default 5.  Ignored when \code{grid_bounds} is
-#'   supplied.
+#' @param grid_width_sd Multiplier: the initial grid spans mode +/-
+#'   \code{grid_width_sd} nominal SEs.  Default 5.  While a grid end is still
+#'   inside the set the grid is widened (by a factor of 4, up to 8 times); a
+#'   side that never leaves the set is reported as unbounded.  Ignored when
+#'   \code{grid_bounds} is supplied.
 #' @param grid_bounds Named list of \code{c(lo, hi)} per parameter.  If
 #'   supplied, overrides \code{grid_width_sd} for the named parameters.
 #' @param hess_se Named numeric vector of nominal (Hessian-based) SEs.
-#'   Used only to set grid bounds when \code{grid_bounds} is NULL.  If
-#'   NULL and \code{grid_bounds} is also NULL, a default grid width of 0.2
-#'   (absolute) is used.
+#'   Used to set the initial grid and for the Wald interval.  If NULL, the
+#'   SEs come from the outer product of the per-period scores at the mode.
 #' @param eps Step scale for the per-period score matrix FD (default 1e-4).
 #' @param score_tol Tolerance for the score-consistency check (default 1e-4).
 #' @param profile Logical (default \code{TRUE}). When \code{TRUE}, profile the
@@ -169,7 +175,15 @@
 #' @return A list with:
 #' \describe{
 #'   \item{\code{$ci}}{data.frame(param, lo, hi, bounded, wald_lo, wald_hi,
-#'     wald_width, robust_width) -- the robust marginal interval.}
+#'     wald_width, robust_width, status) -- the robust marginal interval (the
+#'     hull of the accepted values; its ends are located by bisection).
+#'     \code{status} is \code{"bounded"}; \code{"unbounded"} (the set reaches
+#'     the end of the widest automatic grid; that end is +/-Inf);
+#'     \code{"grid_edge"} (the set reaches a user-supplied
+#'     \code{grid_bounds} end); \code{"domain_edge"} (the likelihood cannot be
+#'     evaluated beyond that end); or \code{"not_resolved"} (no accepted value
+#'     was found, \code{lo} and \code{hi} are NA -- this does NOT mean the set
+#'     is unbounded).}
 #'   \item{\code{$grid}}{list, one element per param: data.frame(value, lm2,
 #'     in_ci) for plotting the LM2 profile.}
 #'   \item{\code{$critical_value}}{The chi^2 critical value used.}
@@ -262,6 +276,18 @@ robust_confidence_set <- function(theta_mode,
   lm2_at_mode_res <- .lm2_statistic(theta_mode, S_T_mode, loglik_contrib_fn, eps = eps)
   lm2_at_mode     <- lm2_at_mode_res$stat
 
+  ## Nominal SE of every parameter: the search's unit of length. hess_se when
+  ## given, else from the OPG at the mode; 0.06 where the data carry no
+  ## information (the 0.3 default half-width at grid_width_sd = 5).
+  d_O <- sqrt(colSums(S_mat_mode^2))
+  d_O[!(is.finite(d_O) & d_O > 0)] <- Inf
+  C_O <- crossprod(S_mat_mode) / outer(d_O, d_O)
+  C_O[!is.finite(C_O)] <- 0
+  scale_all <- sqrt(pmax(diag(.robust_pinv(C_O)$inv), 0)) / d_O
+  for (nm in intersect(names(hess_se), names(theta_mode)))
+    scale_all[names(theta_mode) == nm] <- hess_se[[nm]]
+  scale_all[!(is.finite(scale_all) & scale_all > 0)] <- 0.3 / grid_width_sd
+
   # ------------------------------------------------------------------
   # Step 3: scan 1-D grid for each requested parameter.
   # ------------------------------------------------------------------
@@ -279,20 +305,8 @@ robust_confidence_set <- function(theta_mode,
     idx <- which(names(theta_mode) == nm)
     mode_j <- theta_mode[idx]
 
-    # Determine grid bounds for this parameter.
-    if (!is.null(grid_bounds) && nm %in% names(grid_bounds)) {
-      lo_j <- grid_bounds[[nm]][1]
-      hi_j <- grid_bounds[[nm]][2]
-    } else if (!is.null(hess_se) && nm %in% names(hess_se)) {
-      se_j <- hess_se[[nm]]
-      lo_j <- mode_j - grid_width_sd * se_j
-      hi_j <- mode_j + grid_width_sd * se_j
-    } else {
-      # Fallback: +/- 0.3 around the mode (absolute).
-      lo_j <- mode_j - 0.3
-      hi_j <- mode_j + 0.3
-    }
-    grid_j <- seq(lo_j, hi_j, length.out = n_grid)
+    user_grid <- !is.null(grid_bounds) && nm %in% names(grid_bounds)
+    half_j <- grid_width_sd * scale_all[idx]
 
     # LM2 at an arbitrary point (full-sample score + OPG meat).
     lm2_at <- function(theta0) {
@@ -325,12 +339,16 @@ robust_confidence_set <- function(theta_mode,
     #    `params` to the weakly-identified subset, e.g. those flagged by D38).
     free_idx <- setdiff(seq_len(k), idx)
     do_profile <- isTRUE(profile) && length(free_idx) >= 1L
-    stats_j <- vapply(grid_j, function(v0) {
+    stat_at <- function(v0) {
       theta0      <- theta_mode
       theta0[idx] <- v0
       if (!do_profile) return(lm2_at(theta0))
-      obj <- function(fv) {
-        th <- theta0; th[free_idx] <- fv
+      ## The inner search runs in units of the nuisance parameters' SEs, so it
+      ## resolves a sharply identified one and does not depend on units.
+      sc    <- scale_all[free_idx]
+      start <- theta_mode[free_idx]
+      obj <- function(z) {
+        th <- theta0; th[free_idx] <- start + sc * z
         # suppressWarnings: the inner search may probe invalid regions (e.g. a
         # negative variance), which produce NaN likelihoods/scores. Those are
         # penalised to 1e10 below, so the optimiser steers away -- the warnings
@@ -338,30 +356,86 @@ robust_confidence_set <- function(theta_mode,
         v  <- suppressWarnings(lm2_at(th))
         if (!is.finite(v)) 1e10 else v
       }
-      start <- theta_mode[free_idx]
-      mn <- if (length(free_idx) == 1L) {
-        rng <- 10 * (hi_j - lo_j)
-        op <- tryCatch(stats::optimize(obj, lower = start - rng, upper = start + rng),
+      z0 <- rep(0, length(free_idx))
+      at_start <- obj(z0)
+      best <- if (length(free_idx) == 1L) {
+        rng <- max(50, 20 * max(half_j, abs(v0 - mode_j)) / sc)
+        op <- tryCatch(stats::optimize(obj, lower = -rng, upper = rng, tol = 1e-4),
                        error = function(e) .dynhr_reraise_bug(e, NULL))
-        if (is.null(op)) lm2_at(theta0) else op$objective
+        if (is.null(op)) at_start else min(op$objective, at_start)
       } else {
-        op <- tryCatch(stats::optim(start, obj, method = "Nelder-Mead",
-                                    control = list(maxit = 200L)),
+        op <- tryCatch(stats::optim(z0, obj, method = "Nelder-Mead",
+                                    control = list(maxit = 200L * length(free_idx))),
                        error = function(e) .dynhr_reraise_bug(e, NULL))
-        if (is.null(op)) lm2_at(theta0) else op$value
+        if (is.null(op)) at_start else min(op$value, at_start)
       }
-      mn
-    }, numeric(1))
+      if (best >= 1e10) NA_real_ else best
+    }
+    accept <- function(s) !is.na(s) & s <= crit
 
-    in_ci_j <- !is.na(stats_j) & stats_j <= crit
-    vals_in  <- grid_j[in_ci_j]
+    ## ---- the grid: always through the mode, widened while an end accepts ----
+    if (user_grid) {
+      lo_j <- grid_bounds[[nm]][1]
+      hi_j <- grid_bounds[[nm]][2]
+    } else {
+      lo_j <- mode_j - half_j
+      hi_j <- mode_j + half_j
+      for (side in c(-1, 1)) {
+        w <- half_j
+        for (expand in seq_len(8L)) {
+          if (!accept(stat_at(mode_j + side * w))) break
+          w <- 4 * w
+        }
+        if (side < 0) lo_j <- mode_j - w else hi_j <- mode_j + w
+      }
+    }
+    lo_j <- unname(lo_j); hi_j <- unname(hi_j)
+    grid_j <- seq(lo_j, hi_j, length.out = n_grid)
+    ## a widened automatic grid keeps the fine points around the mode
+    if (!user_grid && hi_j - lo_j > 2.01 * unname(half_j))
+      grid_j <- c(grid_j, seq(mode_j - half_j, mode_j + half_j, length.out = n_grid))
+    if (mode_j >= lo_j && mode_j <= hi_j) grid_j <- c(grid_j, unname(mode_j))
+    grid_j <- sort(unique(unname(grid_j)))
+    stats_j <- vapply(grid_j, stat_at, numeric(1))
 
-    lo_ci <- if (length(vals_in) == 0) NA_real_ else min(vals_in)
-    hi_ci <- if (length(vals_in) == 0) NA_real_ else max(vals_in)
+    in_ci_j <- accept(stats_j)
 
-    # Flag whether the CI appears bounded (not hitting the grid edges).
-    bounded <- !is.na(lo_ci) && lo_ci > (lo_j + 0.05 * (hi_j - lo_j)) &&
-               !is.na(hi_ci) && hi_ci < (hi_j - 0.05 * (hi_j - lo_j))
+    ## ---- ends of the set: bisect between the last accepted grid value and
+    ## the first rejected one ----
+    end_of_set <- function(side) {
+      hit <- which(in_ci_j)
+      i_in  <- if (side < 0) min(hit) else max(hit)
+      i_out <- i_in + side
+      if (i_out < 1L || i_out > length(grid_j))
+        return(list(value = if (user_grid) grid_j[i_in] else side * Inf,
+                    status = if (user_grid) "grid_edge" else "unbounded"))
+      v_in <- grid_j[i_in]; v_out <- grid_j[i_out]
+      s_out <- stats_j[i_out]
+      for (it in seq_len(40L)) {
+        if (abs(v_out - v_in) <= 1e-3 * scale_all[idx]) break
+        v_mid <- (v_in + v_out) / 2
+        s_mid <- stat_at(v_mid)
+        if (accept(s_mid)) v_in <- v_mid else { v_out <- v_mid; s_out <- s_mid }
+      }
+      list(value = v_in, status = if (is.na(s_out)) "domain_edge" else "bounded")
+    }
+
+    if (any(in_ci_j)) {
+      end_lo <- end_of_set(-1); end_hi <- end_of_set(1)
+      lo_ci <- end_lo$value; hi_ci <- end_hi$value
+      st <- c(end_lo$status, end_hi$status)
+      status <- c(st[st == "unbounded"], st[st == "grid_edge"],
+                  st[st == "domain_edge"], "bounded")[1L]
+    } else {
+      lo_ci <- NA_real_; hi_ci <- NA_real_
+      status <- "not_resolved"
+      .dynhr_warn(sprintf(paste0(
+        "robust_confidence_set: no accepted value found for '%s' on the grid ",
+        "[%.6g, %.6g]; the interval is NOT RESOLVED (lo/hi = NA). Check that ",
+        "theta_mode is the likelihood mode, or supply grid_bounds."),
+        nm, lo_j, hi_j))
+    }
+    bounded <- status %in% c("bounded", "domain_edge")
 
     # Wald CI for comparison.
     if (!is.null(hess_se) && nm %in% names(hess_se)) {
@@ -373,17 +447,18 @@ robust_confidence_set <- function(theta_mode,
       wald_lo <- NA_real_; wald_hi <- NA_real_
     }
     wald_width   <- if (!is.na(wald_lo)) wald_hi - wald_lo else NA_real_
-    robust_width <- if (!is.na(lo_ci) && !is.na(hi_ci)) hi_ci - lo_ci else Inf
+    robust_width <- hi_ci - lo_ci
 
     ci_rows[[j]] <- data.frame(
       param        = nm,
-      lo           = if (is.na(lo_ci)) -Inf else lo_ci,
-      hi           = if (is.na(hi_ci))  Inf else hi_ci,
+      lo           = lo_ci,
+      hi           = hi_ci,
       bounded      = bounded,
       wald_lo      = wald_lo,
       wald_hi      = wald_hi,
       wald_width   = wald_width,
       robust_width = robust_width,
+      status       = status,
       stringsAsFactors = FALSE
     )
 
@@ -428,9 +503,14 @@ print.dynhr_robust_ci <- function(x, ...) {
   ci <- x$ci
   for (i in seq_len(nrow(ci))) {
     lo <- ci$lo[i]; hi <- ci$hi[i]
-    lo_s <- if (!is.finite(lo)) "-Inf" else sprintf("%.4f", lo)
-    hi_s <- if (!is.finite(hi))  "Inf" else sprintf("%.4f", hi)
-    bnd  <- if (!is.na(ci$bounded[i]) && ci$bounded[i]) "bounded" else "UNBOUNDED (or at grid edge)"
+    lo_s <- sprintf("%.6g", lo)
+    hi_s <- sprintf("%.6g", hi)
+    bnd  <- switch(ci$status[i],
+                   bounded      = "bounded",
+                   unbounded    = "UNBOUNDED",
+                   grid_edge    = "reaches the supplied grid edge",
+                   domain_edge  = "bounded by the likelihood's domain",
+                   not_resolved = "NOT RESOLVED")
     wald <- if (!is.na(ci$wald_lo[i]))
       sprintf("  Wald [%.4f, %.4f]", ci$wald_lo[i], ci$wald_hi[i]) else ""
     cat(sprintf("  %-15s [%s, %s]  %s%s\n",

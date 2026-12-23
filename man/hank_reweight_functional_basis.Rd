@@ -10,8 +10,8 @@ hank_reweight_functional_basis(a_cell, D0, degree = 11L, tail_trim = 0)
 \item{a_cell}{Length-\code{n_cell} numeric: the wealth (ordinating)
 coordinate of each distribution cell, in the SAME cell order as \code{D0}
 and the distribution Jacobian (asset-fast; see
-\code{\link{hank_mixture_dist}}). Income enters only through the tie
-ordering of equal-wealth cells -- the basis is a deliberate low-
+\code{\link{hank_mixture_dist}}). Income does not enter (cells with equal
+wealth get equal basis values) -- the basis is a deliberate low-
 dimensional projection onto smooth functions of WEALTH, where the
 discount-factor-spread signal lives.}
 
@@ -43,7 +43,8 @@ standardised-wealth power basis both fail).
 }
 \details{
 The bounded coordinate is the \code{D0}-weighted (midpoint) empirical CDF of
-wealth mapped to \code{[-1, 1]}: with cells sorted by \code{a_cell},
+wealth mapped to \code{[-1, 1]}: with \code{D0} summed over the cells of each
+distinct wealth level and the levels sorted,
 \code{Fc = cumsum(D0) - 0.5 D0} and \code{u = 2 Fc - 1}. Monomials
 \code{u^1, ..., u^degree} are then orthonormalised under the \code{D0} inner
 product \code{<f, g> = Sum_c D0_c f_c g_c} (via a QR of

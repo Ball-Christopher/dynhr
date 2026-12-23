@@ -14,7 +14,8 @@ thames_mdd(
   lower = NULL,
   upper = NULL,
   in_support = NULL,
-  n_support = 20000L
+  n_support = 20000L,
+  seed = 1L
 )
 }
 \arguments{
@@ -72,6 +73,10 @@ expensive check should come with a smaller \code{n_support}.}
 \item{n_support}{Number of uniform Monte Carlo points in the ellipsoid used
 to estimate the in-support fraction (default 20000). Only used when a
 finite bound or \code{in_support} is given.}
+
+\item{seed}{Seed for those uniform points (default 1), so repeated calls
+give the same number; the caller's RNG stream is restored on exit.
+\code{NULL} draws from the current stream instead.}
 }
 \value{
 A named list with elements:

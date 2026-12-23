@@ -363,10 +363,8 @@ d19_irf_comparison <- function(dr2, model, shock_name = NULL,
   Sigma_e <- .d19_sigma_e(dr2, model, params)
   n_u <- length(exo)
   k   <- match(shock_name, exo)
-  ev  <- eigen((Sigma_e + t(Sigma_e)) / 2, symmetric = TRUE, only.values = TRUE)$values
-  L   <- if (min(ev) > 1e-14 * max(1, max(ev))) t(chol(Sigma_e)) else
-    diag(sqrt(pmax(diag(Sigma_e), 0)), nrow = n_u)
-  eps <- L[, k] * shock_size
+  ## keeps the correlations of a singular covariance, as compute_irfs() does
+  eps <- .sigma_e_chol_lower(Sigma_e)[, k] * shock_size
   if (all(eps == 0) && shock_size != 0) {
     eps <- numeric(n_u)
     eps[k] <- shock_size
@@ -391,9 +389,8 @@ d19_irf_comparison <- function(dr2, model, shock_name = NULL,
                  "(shock-vector convention drifted from compute_irfs()).")
 
   # Second order (pruned): impulse path minus no-impulse path, same eps.
-  E1 <- matrix(0, n_periods, n_u)
+  E1 <- E0 <- matrix(0, n_periods, n_u, dimnames = list(NULL, dr2$exo_names))
   E1[1, ] <- eps
-  E0 <- matrix(0, n_periods, n_u)
   old <- options(dynhr.warn_near_unit_root = FALSE)
   on.exit(options(old), add = TRUE)
   irf2 <- simulate_model_order2(dr2, n_periods = n_periods, shocks = E1,

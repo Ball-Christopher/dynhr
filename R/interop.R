@@ -93,12 +93,14 @@
 #'     normalised weights are returned. Resampled SMC results (and a final
 #'     stage that resampled, i.e. uniform weights) are plain equal-weight
 #'     draws.}
-#'   \item{dynhr_chains, otherwise}{One chain (\code{$chain}). A DIME
-#'     ensemble is one chain: its walkers are coupled, not independent.}
+#'   \item{dynhr_chains, otherwise}{One chain (\code{$chain}).}
 #'   \item{dynhr_posterior_result}{Every stored chain of every method, in
 #'     \code{names($chains)} order, each once. Estimation drivers resample
 #'     SMC to equal weights, so these are never weighted.}
 #' }
+#' In every case a DIME draw matrix becomes one chain per walker, as in
+#' \code{sampler_diagnostics()}: its rows alternate walkers, so read as one
+#' chain it looks almost independent and R-hat / ESS come out far too good.
 #'
 #' @param x A \code{dynhr_chains} or \code{dynhr_posterior_result}.
 #' @return \code{list(chains, logpost, weights)}: a list of draw matrices
@@ -158,6 +160,18 @@
 
   lp_ok <- all(vapply(seq_along(mats), function(k)
     is.numeric(lps[[k]]) && length(lps[[k]]) == nrow(mats[[k]]), logical(1)))
+
+  rows <- lapply(mats, function(m)
+    .dime_walker_rows(rownames(m)) %||% list(seq_len(nrow(m))))
+  if (any(lengths(rows) > 1L)) {
+    if (lp_ok) lps <- do.call(c, Map(function(l, r) lapply(r, function(i) l[i]),
+                                     lps, rows))
+    mats <- do.call(c, Map(function(m, r) lapply(r, function(i) {
+      out <- m[i, , drop = FALSE]
+      rownames(out) <- NULL
+      out
+    }), mats, rows))
+  }
   list(chains  = mats,
        logpost = if (lp_ok) lapply(lps, as.numeric) else NULL,
        weights = weights)
@@ -201,7 +215,9 @@
 #' \code{run_full_estimation()} / \code{run_posterior_estimation()} build
 #' for \code{n_chains > 1}) keeps its chains: iterations x chains x
 #' variables, in chain order. A single sampler run is one chain; a DIME
-#' ensemble is one chain (its walkers are coupled, not independent chains).
+#' ensemble gives one chain per walker, as in
+#' \code{\link{sampler_diagnostics}} (the walkers are coupled, so R-hat compares
+#' walkers, not independent runs, and the ESS is an approximation).
 #' An SMC particle set is exported as one "chain" too, but its particles are
 #' not a Markov chain: R-hat / ESS computed on it are meaningless.
 #' A \code{dynhr_posterior_result} exports every stored chain of every method

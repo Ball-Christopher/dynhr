@@ -106,8 +106,21 @@
 #' extracted by a regex over EVERY character column of the shocks tables -- a
 #' superset of the true symbols (function names, shock names), which is safe:
 #' extra names only cost an FD that returns zero.
+#'
+#' A shocks block that reads a parameter the steady_state_model computes makes
+#' every parameter a candidate (.ssm_feeds_sigma_e()).
 #' @noRd
 .sigma_e_param_deps <- function(model, exo_names, par_names) {
+  if (.ssm_feeds_sigma_e(model)) return(par_names)
+  toks <- .shock_block_symbols(model)
+  par_names[par_names %in% exo_names |
+            grepl(",", par_names, fixed = TRUE) |
+            par_names %in% toks]
+}
+
+#' Identifiers occurring in the shocks block's character columns.
+#' @noRd
+.shock_block_symbols <- function(model) {
   strs <- character(0)
   for (tab in list(model$shocks$variances, model$shocks$correlations)) {
     if (!is.data.frame(tab) || nrow(tab) == 0L) next
@@ -117,11 +130,22 @@
     }
   }
   strs <- strs[!is.na(strs) & nzchar(strs)]
-  toks <- unlist(regmatches(strs, gregexpr("[A-Za-z_.][A-Za-z0-9_.]*", strs)),
-                 use.names = FALSE)
-  par_names[par_names %in% exo_names |
-            grepl(",", par_names, fixed = TRUE) |
-            par_names %in% toks]
+  unlist(regmatches(strs, gregexpr("[A-Za-z_.][A-Za-z0-9_.]*", strs)),
+         use.names = FALSE)
+}
+
+#' Does Sigma_e depend on a parameter the steady_state_model block computes?
+#'
+#' Then d(Sigma_e)/d(theta) runs through the steady_state_model: there is no
+#' plan for it (.shock_cov_deriv_plan()), and every finite difference of
+#' .get_shock_cov() must re-derive the computed parameters
+#' (.ssm_consistent_params()).
+#' @noRd
+.ssm_feeds_sigma_e <- function(model) {
+  .ssm_assigns_param(model) &&
+    any(intersect(vapply(model$steady_state_model,
+                         function(a) a$name %||% NA_character_, character(1)),
+                  model$param_names) %in% .shock_block_symbols(model))
 }
 
 #' Validate every prior_spec distribution name at BUILD time .
@@ -389,9 +413,8 @@
 #'   Per-parameter, this falls back to the \code{"hybrid"} relative-step FD
 #'   whenever \code{solution_derivatives()} reports \code{ok = FALSE} for that
 #'   parameter, or the tangent-filter gradient for it is non-finite. On models
-#'   with a unit root in the state-transition matrix (the same
-#'   \code{|eig(TT)| > 1 - 1e-6} test used by \code{kalman_filter(...,
-#'   lik_init = "auto")}), the tangent filter's stationary-Lyapunov
+#'   with a unit root in the state-transition matrix (the rule of
+#'   \code{kalman_filter(..., lik_init = "auto")}), the tangent filter's stationary-Lyapunov
 #'   initialization does not apply; \code{"implicit"} then warns ONCE (at the
 #'   first gradient evaluation) and falls back to \code{"hybrid"} entirely for
 #'   the lifetime of the returned closure.
@@ -464,6 +487,11 @@
 #'   \code{\link{make_log_posterior}}). Must match the \code{debias} setting
 #'   of the posterior being sampled; the estimation paths pass it. Ignored
 #'   for the other likelihoods.
+#' @param order Perturbation order (1 or 2) of the cumulant likelihood, as the
+#'   \code{order} argument of \code{make_log_posterior_cumulant()};
+#'   \code{NULL} (default) is its default (2 when an order-3/4 cumulant is
+#'   requested, else 1). With skewed shocks (order 1, cumulants 1 to 3) the
+#'   gradient is finite differences of the log-posterior.
 #' @param pruned_order Integer perturbation order for the pruned state-space
 #'   likelihood path (default \code{2L}); currently \code{2L} or \code{3L}.
 #' @param power Power-posterior (generalised-Bayes) exponent zeta in (0, 1].
@@ -590,12 +618,18 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
                                 lik_init = c("auto", "stationary",
                                              "diffuse", "kappa",
                                              "fixed_unknown"),
-                                singular_obs = c("reject", "skip")) {
+                                singular_obs = c("reject", "skip"),
+                                order = NULL) {
   singular_obs <- match.arg(singular_obs)
   ## The analytic / adjoint gradients build the measurement intercept from
   ## dr$ys and ignore observation_trends; callers catch this and fall back to
   ## finite differences of the (trend-aware) Gaussian posterior.
   .refuse_obs_trends(model, "make_posterior_grad()")
+  if (.has_no_states(model))
+    .dynhr_abort("make_posterior_grad(): the gradient kernels need at least ",
+                 "one state, and no variable of this model appears with a ",
+                 "lag. Use finite differences of the log-posterior.",
+                 class = "dynhr_error_no_states")
   grad_method <- match.arg(grad_method)
   lik_init    <- match.arg(lik_init)
   grad_method_requested <- grad_method   # "auto" is resolved after the base solve
@@ -626,17 +660,21 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
   ## returning a Gaussian gradient for them (pskf/student_t/tpf/ppf/copf have
   ## no analytic/FD gradient here; the sampler gate .ctx_allows_analytic_gradient
   ## already excludes them, so this only guards direct/user calls and typos).
-  ## The analytic/adjoint score recursions implement H = me_variance * I
-  ## only: a per-observable vector is refused (classed) at build time rather
-  ## than differentiated as if it were a scalar. Samplers never get here with
-  ## one -- .ctx_allows_analytic_gradient() routes them to FD of the posterior,
-  ## which takes H = diag(me).
+  ## A per-observable me_variance vector: exact under the Gaussian likelihood
+  ## (see below); the other likelihoods refuse it at build time, and
+  ## .ctx_allows_analytic_gradient() keeps samplers off this path.
   me_variance <- .kf_me_variance(me_variance, obs_vars, "make_posterior_grad",
-                                 allow_vector = FALSE)
+                                 allow_vector = identical(likelihood,
+                                                          "gaussian"))
   if (!likelihood %in% c("gaussian", "whittle", "cumulant", "pruned"))
     stop("make_posterior_grad(): no gradient path for likelihood '", likelihood,
          "'. Supported: gaussian, whittle, cumulant, pruned. ",
          "(pskf/student_t/tpf/ppf/copf have no gradient path.)")
+  if (!is.null(order) && !use_cumulant)
+    .dynhr_abort("make_posterior_grad(): `order` is the perturbation order of ",
+                 "the cumulant likelihood; likelihood = \"", likelihood,
+                 "\" does not take it (likelihood = \"pruned\": pruned_order).",
+                 class = "dynhr_error_argument")
   lp_fn <- if (use_whittle) {
     make_log_posterior_whittle(model, data, prior_spec, obs_vars, compiled,
                                me_variance = me_variance,
@@ -648,7 +686,7 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
                                 cumulant_orders = cumulant_orders,
                                 cumulant_weight = cumulant_weight,
                                 weight_matrix = weight_matrix,
-                                power = power)
+                                power = power, order = order)
   } else if (use_pruned) {
     ## Pruned-SS Gaussian KF on the AFVRR augmented state. Order 2: analytic
     ## adjoint-chain gradient (R/pruned-grad-chain.R), FD fallback per
@@ -670,6 +708,15 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
                        me_extra = me_extra, shock_scale = shock_scale,
                        power = power, lik_init = lik_init,
                        singular_obs = singular_obs)
+  }
+  ## Per-observable measurement-error variances (Gaussian only): lp_fn above
+  ## has H = diag(me_variance). The analytic kernels take a common scalar, so
+  ## they get the same H as constant rows of me_extra (their per-period
+  ## measurement-error input), with exact gradients.
+  if (length(me_variance) > 1L) {
+    me_extra    <- .me_vector_as_rows(me_variance, me_extra, nrow(data))
+    me_extra_k  <- t(me_extra)
+    me_variance <- 0
   }
   ## lik_init only changes the Gaussian likelihood (the other posteriors
   ## ignore it); keep it only there so the kappa gate below cannot fire for
@@ -747,7 +794,8 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
                                     cumulant_orders = cumulant_orders,
                                     cumulant_weight = cumulant_weight,
                                     weight_matrix = weight_matrix,
-                                    system_priors = system_priors, power = 1)
+                                    system_priors = system_priors, power = 1,
+                                    order = order)
       } else if (identical(pruned_order, 3L) || identical(pruned_order, 3)) {
         make_log_posterior_pruned3(model, data, prior_spec, obs_vars, compiled,
                                    me_variance = me_variance,
@@ -1005,6 +1053,8 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
     tp <- theta; tm <- theta; tp[nm] <- tp[nm] + h; tm[nm] <- tm[nm] - h
     pp <- params; pm <- params
     pp[nm] <- tp[[nm]]; pm[nm] <- tm[[nm]]
+    pp <- .ssm_consistent_params(model, pp)
+    pm <- .ssm_consistent_params(model, pm)
     (.get_shock_cov(model, exo, pp) - .get_shock_cov(model, exo, pm)) / (2 * h)
   }
   sigma_plan <- if (length(sigma_e_deps)) {
@@ -1030,16 +1080,33 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
     if (is.null(d)) .dSigma_e_fd1(theta, params, nm) else d
   }
 
-  ## Per-parameter relative-step central/forward FD of the loglik, holding the
-  ## decision rule fixed at `theta` except for parameter `nm` (the "hybrid"
-  ## fallback used both by grad_method = "hybrid" for num_names, and by
-  ## grad_method = "implicit" for any parameter whose solution-derivative or
-  ## tangent-filter result is unusable).
+  ## Per-parameter central FD of the loglik, holding the decision rule fixed at
+  ## `theta` except for parameter `nm` (the "hybrid" fallback used both by
+  ## grad_method = "hybrid" for num_names, and by grad_method = "implicit" for
+  ## any parameter whose solution-derivative or tangent-filter result is
+  ## unusable). The step is eps^(1/3) times the parameter's scale: |theta|,
+  ## floored by 1% of its prior sd (capped at 1) for a value at or near zero.
+  ## One-sided (three-point, second order) only when one side has no
+  ## likelihood: a prior bound or an indeterminacy wall.
+  fd_scale_floor <- local({
+    s <- abs(suppressWarnings(as.numeric(prior_spec$p2)))
+    s[!is.finite(s) | s == 0] <- 1
+    setNames(1e-2 * pmin(s, 1), prior_spec$name)
+  })
   .fd_loglik_grad1 <- function(theta, nm, base_ll) {
-    h <- 1e-5 * max(abs(theta[[nm]]), 1e-3)
-    tp <- theta; tp[nm] <- tp[nm] + h
-    llp <- lp_fn(tp)$loglik
-    if (is.finite(llp) && is.finite(base_ll)) (llp - base_ll) / h else NA_real_
+    h <- 6e-6 * max(abs(theta[[nm]]), fd_scale_floor[[nm]])
+    at <- function(k) {
+      tk <- theta; tk[nm] <- tk[nm] + k * h
+      lp_fn(tk)$loglik
+    }
+    llp <- at(1); llm <- at(-1)
+    if (is.finite(llp) && is.finite(llm)) return((llp - llm) / (2 * h))
+    side <- if (is.finite(llp)) 1 else -1
+    ll1 <- if (side > 0) llp else llm
+    if (!is.finite(ll1) || !is.finite(base_ll)) return(NA_real_)
+    ll2 <- at(2 * side)
+    if (!is.finite(ll2)) return(side * (ll1 - base_ll) / h)
+    side * (4 * ll1 - 3 * base_ll - ll2) / (2 * h)
   }
 
   ## --- "cumulant" gradient closure ------------------------------------------
@@ -1069,14 +1136,26 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
       ## Radius stored by the solve for exactly this block (.state_radius;
       ## an eigen() otherwise). A QZ-derived radius is at least
       ## .STATE_RADIUS_BAND away from 1, so the test below decides alike.
-      if (.state_radius(ghx_state, d1) >= 1) return(g)
+      if (.tt_has_unit_root(ghx_state, d1)) return(g)
+      ## Skewed shocks (a model the forward accepts: order 1, cumulants 1:3):
+      ## the third cumulant has no analytic derivative, so every parameter is
+      ## differentiated by finite differences of the forward.
+      if (any(.get_shock_skewness(model, exo, params) != 0)) {
+        base_ll <- lp_fn(theta)$loglik
+        for (nm in par_names) {
+          d1fd <- .fd_loglik_grad1(theta, nm, base_ll)
+          if (is.finite(d1fd)) g[nm] <- g[nm] + d1fd
+        }
+        return(g)
+      }
       ## Mirror make_log_posterior_cumulant's solve-order choice EXACTLY: it
       ## solves order 2 only when an order-3/4 cumulant is requested (ghxx/ghss
       ## feed the skewness/kurtosis terms), else the bare first-order rule. The
       ## gradient must differentiate the SAME function the forward evaluates;
       ## unconditionally solving order 2 here made the order-1:2 gradient the
       ## derivative of the order-2 posterior (wrong sign on some params).
-      solve_order <- if (any(cumulant_orders >= 3L)) 2L else 1L
+      solve_order <- if (!is.null(order)) as.integer(order) else
+        if (any(cumulant_orders >= 3L)) 2L else 1L
       if (solve_order >= 2L) {
         Sigma_e <- .get_shock_cov(model, exo, params)
         dr_use <- tryCatch(
@@ -1101,7 +1180,9 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
         names(dS_list) <- par_names
         .cumulant_loglik_grad_order1(model, compiled, dr_use, params,
                                      par_names, obs_vars, data,
-                                     orders = cumulant_orders,
+                                     ## a first-order rule with Gaussian
+                                     ## shocks has no order-3/4 moments
+                                     orders = intersect(cumulant_orders, 1:2),
                                      me_variance = me_variance,
                                      dSigma_e_list = dS_list,
                                      weight_matrix = weight_matrix)
@@ -1409,6 +1490,10 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
       )
       TT <- ss_wg$T_mat; RR <- ss_wg$R_mat
       ZZ <- ss_wg$Z_mat; DD <- ss_wg$D_mat
+      ## the likelihood rejects these draws (-Inf): prior score only, as for
+      ## any other rejected draw
+      if (!.whittle_defined(TT, RR, ZZ, DD, Sigma_e, me_variance, dr))
+        return(g)
 
       ## Build d_ss_list
       d_ss_list <- vector("list", np)
@@ -1902,24 +1987,16 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
 }
 
 
-## TRUE when the stationary Lyapunov P0 of (TT, RR Sigma_e RR') does not exist
-## or is not PSD -- a true unit/explosive root. Mirrors kalman_filter(lik_init =
-## "auto") exactly: a root in [1 - 1e-6, 1) with a valid stationary P0 keeps
-## the stationary init, so the gradient kernels must too. (Moved verbatim from
-## the tangent/adjoint closure of make_posterior_grad(); the "auto" resolution
-## applies the same test at theta_ref.)
-## `dr` (optional): the decision rule TT was taken from. Its stored spectral
+## TRUE when kalman_filter(lik_init = "auto") runs the exact diffuse init at
+## this draw: the shared rule .kf_stationary_P0() (R/backend-monolith.R), so the
+## gradient kernels take the likelihood's branch.
+## `dr` (optional): the decision rule TT was taken from; its stored spectral
 ## radius (.state_radius) replaces the eigen() call when TT is the identical
-## block; "any |eig| > 1 - 1e-6" is "radius > 1 - 1e-6", and a radius taken
-## from the QZ eigenvalues is at least .STATE_RADIUS_BAND away from 1, so the
-## decision is the same either way.
+## block.
 .grad_needs_diffuse_init <- function(TT, RR, Sigma_e, dr = NULL) {
-  if (nrow(TT) == 0 || !(.grad_tt_radius(TT, dr) > 1 - 1e-6))
+  if (nrow(TT) == 0 || .grad_tt_radius(TT, dr) <= 1 - 1e-6)
     return(FALSE)
-  QQ_g <- RR %*% Sigma_e %*% t(RR)
-  P0_g <- tryCatch(solve_lyapunov(TT, QQ_g), error = function(e) NULL)
-  ## the forward filter's (relative) validity rule, shared
-  !.kf_stationary_P0_ok(P0_g)
+  is.null(.kf_stationary_P0(TT, RR %*% Sigma_e %*% t(RR), dr))
 }
 
 
@@ -1931,15 +2008,13 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
 ##   "fixed_unknown" -- the GLS unit-root level (no analytic kernel; FD only);
 ##   "reject"     -- lik_init = "stationary" on a unit root: the posterior is
 ##                   -Inf there (make_log_posterior's stationarity guard).
-## "auto" is kalman_filter()'s rule (diffuse only where the Lyapunov P0 is not
-## a valid covariance, .grad_needs_diffuse_init); an explicit "diffuse" is
+## "auto" is kalman_filter()'s rule (diffuse only on a unit root,
+## .grad_needs_diffuse_init); an explicit "diffuse" is
 ## .kf_diffuse_P0()'s unit-root block, every root with ||lambda| - 1| < 1e-6,
 ## which includes the still-stationary roots in (1 - 1e-6, 1) that "auto"
 ## keeps stationary.
-## `dr` (optional) as in .grad_needs_diffuse_init(): the stored radius decides
-## "max |eig| >= 1" and, when it is below 1 - 1e-6, "any ||eig| - 1| < 1e-6"
-## (no eigenvalue can then be that close to 1); only a radius within 1e-6 of
-## the unit circle or beyond it needs the full spectrum.
+## `dr` (optional) as in .grad_needs_diffuse_init(). Below a radius of 0.95 no
+## eigenvalue, defective cluster or not, can belong to a unit-root block.
 .grad_init_in_force <- function(TT, RR, Sigma_e, lik_init = "auto",
                                 dr = NULL) {
   if (identical(lik_init, "kappa")) return("kappa")
@@ -1950,10 +2025,10 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
   if (nrow(TT) == 0) return("stationary")
   rad <- .grad_tt_radius(TT, dr)
   if (identical(lik_init, "stationary"))
-    return(if (rad >= 1) "reject" else "stationary")
-  if (rad < 1 - 1e-6) return("stationary")
-  mods <- Mod(eigen(TT, symmetric = FALSE, only.values = TRUE)$values)
-  if (any(abs(mods - 1) < 1e-6)) "diffuse" else "stationary"
+    return(if (.tt_has_unit_root(TT, dr)) "reject" else "stationary")
+  if (rad < 0.95) return("stationary")
+  ev <- eigen(TT, symmetric = FALSE, only.values = TRUE)$values
+  if (any(.unit_root_flags(ev))) "diffuse" else "stationary"
 }
 
 
@@ -2132,6 +2207,14 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
 }
 
 
+## A per-observable measurement-error variance vector as constant rows of the
+## T x n_obs me_extra matrix, added to a supplied one.
+.me_vector_as_rows <- function(me_variance, me_extra, n_periods) {
+  rows <- matrix(me_variance, n_periods, length(me_variance), byrow = TRUE)
+  if (is.null(me_extra)) rows else me_extra + rows
+}
+
+
 ## The method make_posterior_grad() would build for these inputs, without
 ## building it: `grad_method` itself unless it is "auto", else the
 ## resolution at theta_ref (default: the prior means, as make_posterior_grad
@@ -2148,6 +2231,11 @@ make_posterior_grad <- function(model, data, prior_spec, obs_vars, compiled,
                               "make_posterior_grad")
   data <- oi_in$data; me_extra <- oi_in$me_extra
   shock_scale <- oi_in$shock_scale
+  ## as make_posterior_grad() converts it
+  if (length(me_variance) > 1L) {
+    me_extra    <- .me_vector_as_rows(me_variance, me_extra, nrow(data))
+    me_variance <- 0
+  }
   if (is.null(theta_ref))
     theta_ref <- setNames(prior_spec$mean, prior_spec$name)
   base <- .grad_solve_dr(model, compiled, cache_system_structure(compiled),

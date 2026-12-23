@@ -11,7 +11,8 @@ hank_residual_audit(model, paths, type = c("deviation", "level"))
 
 \item{paths}{Named list of length-\code{T_h} paths containing every
 \code{model$unknowns}; exogenous paths are optional (absent ones are held
-at steady state) and any other entries are ignored, so the whole output
+at steady state), paths of other model variables are ignored and a name
+that is not in the model is an error, so the whole output
 of \code{\link{hank_model_irf}} or \code{\link{hank_model_nonlinear_irf}}
 can be passed as is. Alternatively a NAMED list of such lists, one per
 scenario.}

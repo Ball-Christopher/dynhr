@@ -43,6 +43,11 @@
 #' There is no ESS FAIL tier: a low ESS means the Monte Carlo error is larger
 #' than you want, not that the draws are from the wrong distribution.
 #'
+#' @section DIME:
+#' DIME draws are read one walker per chain. The walkers interact, so R-hat
+#' compares walkers (not independent runs) and the ESS is an approximation;
+#' the default ESS targets are then 400, whatever the number of walkers.
+#'
 #' @param ess_target     Minimum Bulk-ESS threshold. \code{NULL} (default) uses
 #'   Vehtari et al. (2021)'s own scaling rule, \code{100 * n_chains} (400 for
 #'   the standard four chains). The pre-0.9.4 flat default of 1000 silently
@@ -72,6 +77,14 @@ d5_mcmc_convergence <- function(draws,
     # --- Unpack dynhr_chains -----------------------------------------------
     if (inherits(draws, "dynhr_chains")) {
       ch_obj <- draws
+      ## R-hat / ESS / autocorrelation describe the ordering of a Markov chain.
+      ## A weighted particle cloud has none, so no verdict is given.
+      w <- .posterior_weights(ch_obj)
+      if (!is.null(w))
+        return(.make_result(pass = NA, summary = sprintf(paste0(
+          "D5: not applicable to a weighted SMC particle cloud (no Markov ",
+          "chain ordering, so no R-hat or autocorrelation ESS). Importance-",
+          "weight ESS = %.0f of %d particles."), 1 / sum(w^2), length(w))))
       draws  <- ch_obj$chain
       if (is.null(nuts_meta) && !is.null(ch_obj$treedepths)) {
         nuts_meta <- list(
@@ -90,18 +103,19 @@ d5_mcmc_convergence <- function(draws,
 
     if (is.null(param_names))
       param_names <- colnames(draws) %||% paste0("theta_", seq_len(n_par))
-    colnames(draws) <- param_names
+    draws <- .label_draw_cols(draws, param_names, "D5")
 
     # --- Chains list -------------------------------------------------------
     if (is.null(chains_list)) {
       chains_list_full <- list(draws)
     } else {
-      chains_list_full <- lapply(chains_list, function(m) {
-        m2 <- as.matrix(m)
-        colnames(m2) <- param_names
-        m2
-      })
+      chains_list_full <- lapply(chains_list, .label_draw_cols,
+                                 param_names = param_names, caller = "D5",
+                                 arg = "chains_list")
     }
+    ## DIME draws: one chain per walker (pooled rows alternate walkers)
+    chains_list_full <- .split_dime_chains(chains_list_full)
+    is_dime <- attr(chains_list_full, "dime")
     n_chains <- length(chains_list_full)
     is_multi <- n_chains >= 2L
 
@@ -110,8 +124,11 @@ d5_mcmc_convergence <- function(draws,
     ## effective chain count for the rule is max(n_chains, 2) -- which also
     ## keeps the one-chain default at the paper's familiar 200-per-split floor
     ## rather than a degenerate 100.
-    if (is.null(ess_target))      ess_target      <- 100 * max(n_chains, 2L)
-    if (is.null(ess_tail_target)) ess_tail_target <- 100 * max(n_chains, 2L)
+    ## DIME walkers are not independent runs, so the per-chain rule does not
+    ## apply to their number: keep the four-chain target of 400.
+    n_rule <- if (is_dime) 4L else max(n_chains, 2L)
+    if (is.null(ess_target))      ess_target      <- 100 * n_rule
+    if (is.null(ess_tail_target)) ess_tail_target <- 100 * n_rule
 
     dims <- vapply(chains_list_full, function(m) c(nrow(m), ncol(m)),
                    numeric(2))
@@ -286,8 +303,9 @@ d5_mcmc_convergence <- function(draws,
 
       # (c) Trace plots -------------------------------------------------------
       n_show   <- min(n_par, 20L)
-      thin_idx <- unique(round(seq(1L, n_draws,
-                                    length.out = min(n_draws, 2000L))))
+      n_iter   <- nrow(chains_list_full[[1]])
+      thin_idx <- unique(round(seq(1L, n_iter,
+                                    length.out = min(n_iter, 2000L))))
       chain_pal <- .chain_palette(n_chains)
 
       trace_df <- do.call(rbind, lapply(seq_len(n_chains), function(ci) {
@@ -517,6 +535,15 @@ d5_mcmc_convergence <- function(draws,
                                   diag_meta = meta))
     }
 
+    ## A legend of dozens of chains (DIME walkers) would crowd out the panels
+    if (n_chains > 10L)
+      for (nm in intersect(c("trace", "rank_overlay", "density_overlay"),
+                           names(plots))) {
+        fig_h <- attr(plots[[nm]], "dynhr_fig_height")
+        plots[[nm]] <- plots[[nm]] + ggplot2::theme(legend.position = "none")
+        attr(plots[[nm]], "dynhr_fig_height") <- fig_h
+      }
+
     # --- LLM summary -------------------------------------------------------
     llm_summary <- .d5_llm(conv, acf1, n_draws, n_chains, n_par,
                              ess_bulk_fail, ess_tail_fail, rhat_fail,
@@ -532,8 +559,10 @@ d5_mcmc_convergence <- function(draws,
       pass        = pass,
       warn        = warn,
       plots       = plots,
-      summary     = .d5_console(conv, acf1, n_draws, n_chains,
-                                 n_par, status, nuts_meta),
+      summary     = paste0(
+        .d5_console(conv, acf1, n_draws, n_chains, n_par, status, nuts_meta),
+        if (is_dime) paste0(" Chains are DIME walkers, which interact: R-hat ",
+                            "compares walkers and ESS is approximate.")),
       llm_summary = llm_summary
     )
 }

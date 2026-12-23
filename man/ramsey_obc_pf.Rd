@@ -34,11 +34,11 @@ period. Column names must match \code{model$varexo_names}.}
 have \code{$eq_idx}, \code{$var_idx}, \code{$var_name}, \code{$op}, \code{$bound}.
 If NULL, the specs come from the model: its MCP tags / complementarity
 conditions (\code{\link{obc_parse_tags}}) and its
-\code{ramsey_constraints} block.  A \code{ramsey_constraints} bound on
-\code{x} (in levels) is complementary to the Ramsey first-order
-condition with respect to \code{x}, as in Dynare 7's
-\code{perfect_foresight_solver(lmmcp)}: in a binding period the FOC is
-replaced by \code{x = bound}.}
+\code{ramsey_constraints} block.  A bound on \code{x} (in levels) is
+complementary to the Ramsey first-order condition with respect to
+\code{x}, as in Dynare 7's \code{perfect_foresight_solver(lmmcp)}: in a
+binding period the FOC is replaced by \code{x = bound}.  The
+\code{eq_idx} of a spec is not used.}
 
 \item{params}{Named numeric parameter vector. Defaults to
 \code{model$param_values}.}
@@ -84,11 +84,13 @@ Ramsey model (via \code{\link{ramsey_model}}) and the perfect-foresight
 Newton path solver (\code{\link{pf_newton_solve}}) on the augmented system.
 }
 \details{
-The OBC constraint is applied to the specific equation in the AUGMENTED
-system.  Since the augmented system preserves the original equations in
-their original positions (1..n) and appends the FOCs as equations (n+1..2n),
-OBC specs that target an original equation (e.g. the Taylor rule for ZLB)
-operate on the same equation index in the augmented model.
+A bound restricts the planner: every equation of the model holds in every
+period, and the bound is complementary to the Ramsey first-order condition
+with respect to the bounded variable, which then carries the multiplier of
+the bound.  This holds for an \code{mcp} tag (on whichever equation it is
+written), for \code{obc_specs} and for \code{ramsey_constraints}.  The
+planner objective is maximised; an objective with a positive semidefinite
+Hessian is read as a loss and minimised.
 }
 \references{
 Bodenstein, M., & Guerrieri, L. (2011). The welfare-optimal degree of

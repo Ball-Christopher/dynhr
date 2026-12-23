@@ -24,15 +24,19 @@ an intercept column, stratum indicator columns, or continuous
 covariates).}
 
 \item{X}{Numeric length-p vector of known population control totals: the
-calibration constraint solved for is \code{Sum_i w_i* z_i = X}.}
+calibration constraint solved for is \code{Sum_i w_i* z_i = X}. A named
+\code{X} is matched to \code{colnames(Z)}; an unnamed one is taken in
+column order.}
 
 \item{method}{Calibration distance: \code{"greg"} (chi-square / linear,
 closed-form) or \code{"entropy"} (Kullback-Leibler / raking, Newton
 iteration). Partial matching via \code{\link{match.arg}}.}
 
-\item{tol}{Convergence tolerance on \code{max(abs(Sum_i w_i* z_i - X))} for
-\code{method = "entropy"}. Ignored (constraint is exact to machine
-precision) for \code{method = "greg"}.}
+\item{tol}{Convergence tolerance for \code{method = "entropy"}: each
+constraint's residual relative to
+\code{Sum_i w_i |z_ij| + |X_j|}. Ignored for \code{method = "greg"}
+(exact to machine precision). Targets that no positive weights can
+reproduce are an error.}
 
 \item{maxit}{Maximum Newton iterations for \code{method = "entropy"}.
 Ignored for \code{method = "greg"}.}

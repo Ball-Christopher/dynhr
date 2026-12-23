@@ -57,8 +57,7 @@ diag_posterior_predictive <- function(chains,
                                        ppp_warn_hi   = 0.95,
                                        meta          = NULL) {
 
-    draws <- if (inherits(chains, "dynhr_chains")) chains$chain
-             else as.matrix(chains)
+    draws <- .posterior_draws(chains)   # weighted SMC clouds are resampled
 
     if (is.null(moment_names))
       moment_names <- names(data_moments) %||%

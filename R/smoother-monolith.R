@@ -169,16 +169,26 @@ build_dsge_state_space <- function(m, dr, obs_vars, verbose = TRUE,
   
   ## Z_mat: observation equation (obs rows of ghx)
   ## D_mat: direct shock -> obs
-  obs_idx <- match(obs_vars, endo_names)
+  ## Mixed frequency (model$obs_aggregation): the rows of the UNDERLYING
+  ## variables, augmented below with the aggregator's lag states, as
+  ## kalman_filter() does. A spec naming none of `obs_vars` is left alone:
+  ## that is the mf_augment_state_space() route, which starts from the
+  ## high-frequency names.
+  mf <- if (any(names(m$obs_aggregation) %in% obs_vars))
+    .mf_resolve(m$obs_aggregation, obs_vars, known = endo_names)
+  obs_base <- if (is.null(mf)) obs_vars else mf$base
+  obs_idx <- match(obs_base, endo_names)
   if (any(is.na(obs_idx))) {
     stop("Observables not found: ",
-         paste(obs_vars[is.na(obs_idx)], collapse = ", "))
+         paste(obs_base[is.na(obs_idx)], collapse = ", "))
   }
   Z_mat <- dr$ghx[obs_idx, , drop = FALSE]             # n_obs x n_state
   D_mat <- dr$ghu[obs_idx, , drop = FALSE]              # n_obs x n_shock
   
   ## ---- Step 3: Verify eigenvalue stability ----
-  eig_mod <- abs(eigen(T_mat, only.values = TRUE)$values)
+  ## (no lags -> no states -> no eigenvalues)
+  eig_mod <- if (nrow(T_mat)) abs(eigen(T_mat, only.values = TRUE)$values)
+             else numeric(0)
   state_names_ordered <- endo_names[ghx_col_to_endo]
   
   if (verbose) {
@@ -186,7 +196,7 @@ build_dsge_state_space <- function(m, dr, obs_vars, verbose = TRUE,
                 n_state, length(obs_vars), n_shock))
     .dynhr_cat(sprintf("  State vars: %s\n", paste(state_names_ordered, collapse = ", ")))
     .dynhr_cat(sprintf("  T eigenvalues: [%.4f, %.4f]",
-                min(eig_mod), max(eig_mod)))
+                min(eig_mod, 0), max(eig_mod, 0)))
     if (all(eig_mod < 1.0)) .dynhr_cat(" -- all stable [OK]\n")
     else .dynhr_cat(sprintf(" -- UNSTABLE (max=%.4f) [X]\n", max(eig_mod)))
   }
@@ -208,7 +218,8 @@ build_dsge_state_space <- function(m, dr, obs_vars, verbose = TRUE,
     Sigma_e <- .get_shock_cov(m, m$varexo_names, params)
     .kf_report_sigma_e_conflict(m, dr, m$varexo_names, params, Sigma_e)
   } else {
-    Sigma_e <- as.matrix(Sigma_e)
+    Sigma_e <- .match_cov_by_name(Sigma_e, m$varexo_names, "Sigma_e",
+                                  "build_dsge_state_space")
   }
 
   ## Observation intercept. Every filtering and smoothing entry point takes
@@ -220,8 +231,29 @@ build_dsge_state_space <- function(m, dr, obs_vars, verbose = TRUE,
   ## steady states 0.5, 2, 4) that cost 33233 log points with no warning.
   ys_obs <- NULL
   if (!is.null(dr$ys) && !is.null(names(dr$ys))) {
-    v <- dr$ys[obs_vars]
+    v <- dr$ys[obs_base]
     if (length(v) == length(obs_vars) && !anyNA(v)) ys_obs <- as.numeric(v)
+  }
+
+  ## The aggregator's lag states. ghx gets zero columns for them (no model
+  ## variable loads on them), so historical_decomposition() still applies.
+  ghx <- dr$ghx
+  init_coordinates <- if (is.null(mf))
+    .fu_init_coordinates(m, endo_names, state_names_ordered, obs_vars)
+  if (!is.null(mf)) {
+    if (!is.null(.dr_growth(dr)))
+      .dynhr_abort(
+        "build_dsge_state_space: a balanced-growth model cannot be combined ",
+        "with obs_aggregation (the aggregated observable's trend is not ",
+        "implemented).", class = "dynhr_error_observation_trends_unsupported")
+    aug <- .mf_augment_matrices(T_mat, R_mat, Z_mat, D_mat, mf$w_list, obs_vars)
+    T_mat <- aug$TT; R_mat <- aug$RR; Z_mat <- aug$ZZ; D_mat <- aug$DD
+    dimnames(Z_mat) <- list(obs_vars, NULL)
+    dimnames(D_mat) <- list(obs_vars, colnames(dr$ghu))
+    state_names_ordered <- c(state_names_ordered, aug$aug_names)
+    ghx <- cbind(ghx, matrix(0, n_endo, aug$n_aug))
+    n_state <- n_state + aug$n_aug
+    if (!is.null(ys_obs)) ys_obs <- ys_obs * mf$scale
   }
 
   structure(
@@ -244,13 +276,13 @@ build_dsge_state_space <- function(m, dr, obs_vars, verbose = TRUE,
       obs_trend         = .obs_trend_slopes(m, params, obs_vars, dr = dr),
       obs_trend_first_obs = m$observation_trends$first_obs %||% 1L,
       ys                = dr$ys,                # full steady state (all endo)
-      ghx               = dr$ghx,
+      ghx               = ghx,
       ghu               = dr$ghu,
+      mf                = mf,                  # mixed frequency, NULL if none
       ghx_col_to_endo   = ghx_col_to_endo,     # maps ghx column i -> endo index
       ## IRIS's state coordinates, in which lik_init = "fixed_unknown" builds
       ## its init (R/kalman-fixed-unknown.R); NULL = dynhr's states.
-      init_coordinates  = .fu_init_coordinates(m, endo_names,
-                                               state_names_ordered, obs_vars),
+      init_coordinates  = init_coordinates,
       obs_idx           = obs_idx,
       state_names       = state_names_ordered,  # in ghx column order
       obs_names         = obs_vars,            # observable names (character)
@@ -710,6 +742,8 @@ kalman_smoother <- function(data, dr, model, params = NULL,
   ## per-period inputs (me_extra, shock_scale, known_shocks, shock_means) are
   ## resolved by the same rule inside .kalman_smoother_ss().
   data <- .kf_time_in(data, obs_vars, "data", "kalman_smoother")
+  ## Refuses a spec naming a column that is not there, as the filter does.
+  .mf_resolve(model$obs_aggregation, obs_vars, known = model$var_names)
   ss <- build_dsge_state_space(model, dr, obs_vars, verbose = FALSE,
                                params = params)
   res <- .kalman_smoother_ss(data, ss, d = d, me_variance = me_variance, Q = Q,
@@ -784,6 +818,16 @@ kalman_smoother <- function(data, dr, model, params = NULL,
     shock_means <- .kf_time_in(shock_means, shk_nm, "shock_means",
                                "kalman_smoother", n_periods = n_T_in,
                                subset = TRUE, fill = 0)
+
+  ## Mixed frequency: the same checks kalman_filter() applies.
+  if (!is.null(ss$mf)) {
+    if (identical(lik_init, "fixed_unknown"))
+      .dynhr_abort("kalman_smoother: lik_init = \"fixed_unknown\" cannot be ",
+                   "combined with obs_aggregation (mixed frequency).",
+                   class = "dynhr_error_bad_argument")
+    .mf_check_pattern(t(as.matrix(data)), ss$mf, ss$obs_names,
+                      what = "kalman_smoother")
+  }
 
   ## ---- Deterministic observation trends (Dynare `observation_trends`) ----
   ## Same statement kalman_filter() makes: the trend is a time-varying part of
@@ -1073,7 +1117,11 @@ kalman_smoother <- function(data, dr, model, params = NULL,
   Z_mat   <- ss$Z_mat
   D_mat   <- ss$D_mat
 
-  if (is.null(Q)) {
+  if (!is.null(Q)) {
+    ## A user's covariance: in the order of the shocks, by name.
+    Q <- .match_cov_by_name(Q, ss$shock_names %||% paste0("shock", seq_len(n_shk)),
+                            "Q", "kalman_smoother")
+  } else {
     if (!is.null(ss$Sigma_e)) {
       Q <- ss$Sigma_e
     } else {
@@ -1162,7 +1210,8 @@ kalman_smoother <- function(data, dr, model, params = NULL,
     ## could not be made comparable even in principle.
     matrix(NA_real_, n_s, n_s)
   } else {
-    solve_lyapunov(TT_mat, RQR)
+    ## kalman_filter()'s rule: NA (no stationary covariance) on a unit root.
+    .kf_stationary_P0(TT_mat, RQR) %||% matrix(NA_real_, n_s, n_s)
   }
   if (!is.null(P0_user) && identical(lik_init, "diffuse"))
     stop("kalman_smoother: `P0` and lik_init = \"diffuse\" are two different ",
@@ -2055,7 +2104,7 @@ historical_decomposition <- function(smoothed_shocks, ss, s0 = NULL,
       eps_t[is.na(eps_t)] <- 0
       smoothed[t, ] <- as.numeric(ghx %*% s_prev + ghu %*% eps_t)
       s_prev        <- smoothed_states[t, ]
-      tres[t] <- max(abs(as.numeric(smoothed_states[t, ]) -
+      tres[t] <- max(0, abs(as.numeric(smoothed_states[t, ]) -
                          as.numeric(TT_mat %*% tprev + R_mat %*% eps_t)))
       tprev   <- as.numeric(smoothed_states[t, ])
     }
@@ -2072,7 +2121,7 @@ historical_decomposition <- function(smoothed_shocks, ss, s0 = NULL,
     out$adding_up_relative <- resid / scale
     out$adding_up_ok       <- resid <= tol * scale
 
-    sscale <- max(abs(smoothed_states))
+    sscale <- max(0, abs(smoothed_states))
     if (!(sscale > 0)) sscale <- 1
     out$transition_residual            <- max(tres)
     out$transition_residual_by_period  <- tres

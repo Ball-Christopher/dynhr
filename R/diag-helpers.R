@@ -378,15 +378,21 @@
 #' Compile + solve a model at a parameter draw (identification diagnostics)
 #'
 #' @param dr_order Perturbation order (default 1).
-#' @return DecisionRules, or NULL if compilation / steady state / perturbation
+#' @param compiled The compiled model, so a caller solving at many points
+#'   compiles once.
+#' @return DecisionRules (attribute \code{params}: the parameter vector at the
+#'   steady state, including what steady_state_model computes), or NULL if compilation / steady state / perturbation
 #'   failed.
 #' @noRd
-.stoch_simul_internal_diag <- function(model, params, dr_order = 1L) {
-  compiled <- compile_model(model, verbose = FALSE)
+.stoch_simul_internal_diag <- function(model, params, dr_order = 1L,
+                                       compiled = NULL) {
+  compiled <- compiled %||% compile_model(model, verbose = FALSE)
   if (is.null(compiled)) return(NULL)
   ss <- solve_steady(compiled, params = params, verbose = FALSE)
   if (is.null(ss) || !isTRUE(ss$converged)) return(NULL)
+  params <- ss$params %||% params
   dr <- solve_perturbation(model, compiled, ss$values, params, order = dr_order, verbose = FALSE)
+  if (!is.null(dr)) attr(dr, "params") <- params
   dr
 }
 
@@ -406,4 +412,141 @@
     sigma_y = moments$var_cov,
     acf_y = if (!is.null(moments$autocorr)) moments$autocorr else NULL
   )
+}
+
+
+## ---------------------------------------------------------------------------
+## The caller's parameter point
+## ---------------------------------------------------------------------------
+
+#' The model's full parameter vector with the caller's `params` on top
+#'
+#' Every check that re-solves or rebuilds the model must start from this, not
+#' from `model$param_values`: a calibrated parameter the caller changed would
+#' otherwise be read back from the .mod file.
+#' @param params Named numeric vector (partial vectors allowed).
+#' @noRd
+.diag_full_params <- function(model, params) {
+  out <- apply_theta_to_params(model, params)
+  extra <- setdiff(names(params), names(out))
+  out[extra] <- params[extra]
+  out
+}
+
+
+## ---------------------------------------------------------------------------
+## DIME walkers as chains
+##
+## A DIME result stacks its ensemble iteration by iteration (walker varies
+## fastest). Read as ONE chain, neighbouring rows are different walkers, the
+## autocorrelation all but vanishes and the ESS comes out close to the number
+## of draws. run_dime() therefore labels every row with its walker and
+## iteration; the labels survive row subsetting (thinning) and pooling.
+## ---------------------------------------------------------------------------
+
+#' Row labels of a DIME draw matrix (walker varies fastest)
+#' @noRd
+.dime_row_names <- function(n_iter, n_walkers) {
+  sprintf("dime_w%d_t%d", rep.int(seq_len(n_walkers), n_iter),
+          rep(seq_len(n_iter), each = n_walkers))
+}
+
+#' Row numbers of each walker of a labelled DIME draw matrix
+#' @param rn Row names.
+#' @return Unnamed list of row-number vectors, in walker order; NULL when the
+#'   rows are not DIME draws.
+#' @noRd
+.dime_walker_rows <- function(rn) {
+  if (!length(rn) || !all(grepl("^dime_w[0-9]+_t[0-9]+$", rn))) return(NULL)
+  ## a second occurrence of one (walker, iteration) label is a second run
+  run <- stats::ave(seq_along(rn), rn, FUN = seq_along)
+  walker <- sub("_t[0-9]+$", "", rn)
+  unname(split(seq_along(rn), list(factor(walker, unique(walker)), run),
+               drop = TRUE))
+}
+
+#' Split a DIME draw matrix into one matrix per walker
+#'
+#' @param draws Draw matrix.
+#' @param n_walkers Number of walkers, used only when the rows carry no DIME
+#'   labels (a result saved before 0.9.4.88): the rows are then taken to be in
+#'   the sampler's own order.
+#' @return List of per-walker matrices of equal length (the last draws of a
+#'   longer one are kept), or NULL when the rows are not DIME draws.
+#' @noRd
+.dime_walker_chains <- function(draws, n_walkers = NULL) {
+  m <- as.matrix(draws)
+  idx <- .dime_walker_rows(rownames(m))
+  if (is.null(idx)) {
+    if (is.null(n_walkers)) return(NULL)
+    if (nrow(m) %% n_walkers != 0L)
+      .dynhr_abort(sprintf(paste0(
+        "DIME draws without walker labels: %d rows are not a multiple of ",
+        "%d walkers, so the walkers cannot be told apart."),
+        nrow(m), as.integer(n_walkers)))
+    idx <- split(seq_len(nrow(m)), rep_len(seq_len(n_walkers), nrow(m)))
+  }
+  n_min <- min(lengths(idx))
+  if (n_min < 4L)
+    .dynhr_abort(sprintf(paste0(
+      "DIME draws: only %d draw(s) left for some walker; R-hat and ESS need ",
+      "at least 4 per walker. Thin by whole iterations or less heavily."),
+      n_min))
+  lapply(unname(idx), function(i) m[utils::tail(i, n_min), , drop = FALSE])
+}
+
+#' Replace every DIME matrix in a list of chains by its walkers
+#' @return The list, with attribute \code{"dime"} TRUE when anything was split.
+#' @noRd
+.split_dime_chains <- function(chains_list) {
+  parts <- lapply(chains_list, function(m) .dime_walker_chains(m))
+  dime <- !all(vapply(parts, is.null, logical(1)))
+  out <- do.call(c, Map(function(p, m) p %||% list(m), parts, chains_list))
+  structure(unname(out), dime = dime)
+}
+
+## ---------------------------------------------------------------------------
+## Observable second moments (posterior-path model_solve_fn)
+## ---------------------------------------------------------------------------
+
+#' Named second moments of the observables from a compute_moments() list
+#'
+#' \code{sd_<obs>}, the contemporaneous covariances \code{cov_<a>__<b>} and the
+#' autocovariances \code{acv<k>_<obs>} / \code{acv<k>_<a>__<b>}
+#' (\eqn{Cov(a_{t+k}, b_t)}) for every lag in \code{moments$autocorr}.
+#' @noRd
+.diag_obs_moments <- function(moments, obs_names) {
+  k <- length(obs_names)
+  s <- moments$std_dev[obs_names]
+  a <- rep(obs_names, times = k)
+  b <- rep(obs_names, each = k)
+  lab <- ifelse(a == b, a, paste0(a, "__", b))
+  G0 <- moments$var_cov[obs_names, obs_names, drop = FALSE]
+  low <- lower.tri(G0)
+  acv <- lapply(seq_len(dim(moments$autocorr)[3L]), function(l) {
+    v <- as.vector(moments$autocorr[obs_names, obs_names, l] * outer(s, s))
+    stats::setNames(v, paste0("acv", l, "_", lab))
+  })
+  c(stats::setNames(s, paste0("sd_", obs_names)),
+    stats::setNames(G0[low], sprintf("cov_%s", lab[as.vector(low)])),
+    unlist(acv))
+}
+
+
+## Draw matrix in `param_names` order. Named columns are matched BY NAME
+## (they used to be overwritten by position, which moved every statistic to
+## another parameter); unnamed columns are labelled in order.
+.label_draw_cols <- function(m, param_names, caller, arg = "draws") {
+  m <- as.matrix(m)
+  if (!is.null(colnames(m))) {
+    idx <- .match_by_name(stats::setNames(seq_len(ncol(m)), colnames(m)),
+                          param_names, arg, caller)
+    return(m[, idx, drop = FALSE])
+  }
+  if (ncol(m) != length(param_names))
+    .dynhr_abort(caller, ": `", arg, "` has ", ncol(m), " unnamed columns ",
+                 "but there are ", length(param_names), " parameter names.",
+                 class = "dynhr_error_names")
+  colnames(m) <- param_names
+  m
 }

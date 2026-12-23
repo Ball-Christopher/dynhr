@@ -399,10 +399,8 @@ diag_parent_comparison <- function(chains, parent_chains,
                                     meta = NULL) {
 
     # Extract draw matrices
-    child_draws  <- if (inherits(chains,        "dynhr_chains")) chains$chain
-                    else as.matrix(chains)
-    parent_draws <- if (inherits(parent_chains, "dynhr_chains")) parent_chains$chain
-                    else as.matrix(parent_chains)
+    child_draws  <- .posterior_draws(chains)   # weighted clouds are resampled
+    parent_draws <- .posterior_draws(parent_chains)
 
     # Shared parameters
     shared_params <- intersect(colnames(child_draws), colnames(parent_draws))
@@ -523,8 +521,7 @@ diag_parent_comparison <- function(chains, parent_chains,
           x = "Posterior estimate",
           y = NULL
         )
-      if (exists("theme_dynhr_diagnostic"))
-        p <- p + theme_dynhr_diagnostic()
+      p <- p + theme_dynhr_diagnostic()
 
       p <- if (!is.null(meta)) .apply_meta(p, meta) else p
       plots$parameter_forest <- p

@@ -17,6 +17,57 @@
 ## --------------------------------------------------------------------------
 
 
+#' Weights of the rows of a result's \code{$chain}
+#'
+#' The one rule (the export rule of \code{.interop_draws()}): \code{$chain} is
+#' a weighted sample when \code{$smc_weights} has one non-uniform entry per row
+#' and the rows have not already been resampled (\code{$resample_idx}).
+#'
+#' @param x A sampler result list / \code{dynhr_chains}; anything else (a draw
+#'   matrix) carries no weights.
+#' @return Normalised weights, or \code{NULL} when the rows are equally
+#'   weighted.
+#' @noRd
+.posterior_weights <- function(x) {
+  if (!is.list(x) || is.data.frame(x) || !is.null(x$resample_idx)) return(NULL)
+  w  <- x$smc_weights
+  ch <- x$chain
+  if (is.null(w) || !is.matrix(ch) || length(w) != nrow(ch) ||
+      length(w) < 2L || all(w == w[1L]))
+    return(NULL)
+  as.numeric(w) / sum(w)
+}
+
+#' Row indices that turn a weighted \code{$chain} into equally weighted draws
+#'
+#' Systematic resampling with the mid-point offset, so it uses no random
+#' numbers: a diagnostic or plot is reproducible and leaves the caller's RNG
+#' stream alone. \code{NULL} when the rows are already equally weighted.
+#' @noRd
+.posterior_resample_index <- function(x) {
+  w <- .posterior_weights(x)
+  if (is.null(w)) return(NULL)
+  N  <- length(w)
+  cw <- cumsum(w)
+  pmin(findInterval((seq_len(N) - 0.5) / N, cw, left.open = TRUE) + 1L, N)
+}
+
+#' Equally weighted posterior draws of a result
+#'
+#' EVERY consumer that averages, takes quantiles of, subsamples or plots
+#' \code{$chain} goes through this: an SMC cloud that ended without a resample
+#' is weighted, and its raw rows are closer to the prior than the posterior.
+#'
+#' @param x A sampler result list / \code{dynhr_chains}, or a draw matrix.
+#' @return A draw matrix (\code{NULL} if the result stores none).
+#' @noRd
+.posterior_draws <- function(x) {
+  if (!is.list(x) || is.data.frame(x)) return(as.matrix(x))
+  idx <- .posterior_resample_index(x)
+  if (is.null(idx)) x$chain else x$chain[idx, , drop = FALSE]
+}
+
+
 #' Convert an SMC result to a posterior draw matrix
 #'
 #' Converts the weighted particle cloud from \code{dynhr_smc()} or
@@ -67,7 +118,9 @@ as_posterior_draws <- function(smc_result,
 
   ## ---- Check / retrieve stored weights ------------------------------------
   w_norm <- smc_result$smc_weights
-  has_weights <- !is.null(w_norm) && length(w_norm) == N && !all(w_norm == w_norm[1])
+  ## Rows already resampled ($resample_idx) must not be weighted a second time.
+  has_weights <- is.null(smc_result$resample_idx) && !is.null(w_norm) &&
+    length(w_norm) == N && !all(w_norm == w_norm[1])
 
   ## ---- ESS warning --------------------------------------------------------
   if (has_weights && !is.null(ess_warn) && is.numeric(ess_warn)) {
@@ -114,7 +167,8 @@ as_posterior_draws <- function(smc_result,
 #' @return Logical scalar.
 #' @noRd
 .is_smc_weighted <- function(result) {
-  if (is.null(result$sampler) || result$sampler != "smc")
+  if (is.null(result$sampler) || result$sampler != "smc" ||
+      !is.null(result$resample_idx))
     return(FALSE)
   w <- result$smc_weights
   if (is.null(w) || length(w) < 2L)

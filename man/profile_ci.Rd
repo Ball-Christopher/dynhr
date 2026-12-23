@@ -106,9 +106,11 @@ An object of class \code{"dynhr_profile_ci"}, a list with:
   \describe{
     \item{\code{grid}}{The grid of \code{param} values, sorted.}
     \item{\code{profile}}{Profile log-posterior at each grid point
-      (\code{-Inf} where infeasible).}
-    \item{\code{drop}}{\code{profile - max(profile, na.rm=TRUE)}, the
-      usual "nats below max" profile display.}
+      (\code{-Inf} where infeasible, or where no re-optimization ended at
+      a point where the objective is finite).}
+    \item{\code{drop}}{\code{profile - reference}, nats below the
+      objective at the supplied mode (or below the best finite grid value
+      if that is higher).}
     \item{\code{feasible}}{Logical: was ANY start (mode or seed) feasible
       at this grid point.}
     \item{\code{won_by}}{Character: \code{"mode"} or \code{"seed"} --
@@ -116,22 +118,37 @@ An object of class \code{"dynhr_profile_ci"}, a list with:
       if infeasible). \strong{The paper's headline diagnostic}: any
       \code{"seed"} entries are grid points where the naive mode-seeded
       profile would have gotten the wrong answer.}
+    \item{\code{convergence}}{Integer per grid point: \code{0} the
+      winning re-optimization passed a first-order check, \code{1}
+      iteration limit, \code{2} the objective could still be improved
+      (\code{NA} without a value). A warning is signalled for non-zero
+      codes.}
     \item{\code{theta_at}}{List of full parameter vectors at the
       optimum for each grid point (\code{NULL} where infeasible).}
+    \item{\code{n_seeds_tried}, \code{n_seeds_feasible}}{Integer per grid
+      point: the prior draws screened for a seed start, and how many of
+      them passed the feasibility screen (\code{n_seeds_feasible <
+      n_seeds} with \code{n_seeds_tried} at the 600-draw budget means the
+      search was exhausted).}
     \item{\code{intervals}}{Data frame with columns \code{lo}, \code{hi}:
       the (possibly multiple, i.e. disconnected) grid intervals inside
       the level-set confidence region.}
     \item{\code{connected}}{Logical: \code{TRUE} iff \code{intervals} has
-      exactly one row.}
+      exactly one row (\code{FALSE} for an empty set).}
+    \item{\code{empty}}{Logical: \code{TRUE} iff NO sampled grid point
+      lies within the cutoff (then \code{ci} is \code{c(NA, NA)}).}
+    \item{\code{reference}}{The reference value the drops are measured
+      from: the maximum finite value over the supplied mode and the grid.
+      A warning is signalled if a grid value beats the supplied mode.}
     \item{\code{ci}}{Numeric \code{c(lo, hi)}: the outer envelope of
       \code{intervals} (\code{min(lo), max(hi)}), for convenient use when
       the caller does not care about disconnectedness.}
     \item{\code{level}, \code{crit}}{The requested level and the
       \eqn{\chi^2(1)} cutoff used (\code{qchisq(level, df = 1) / 2} nats
       below the max).}
-    \item{\code{mode_value}}{The profile value at \code{mode[param]}
-      (approximately the unprofiled mode logpost, used as the
-      normalisation constant).}
+    \item{\code{mode_value}}{The objective at the supplied mode,
+      evaluated separately from the grid (profiled at \code{mode[param]};
+      never the nearest grid value).}
   }
 }
 \description{

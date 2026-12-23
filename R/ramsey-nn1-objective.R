@@ -11,8 +11,8 @@
 ## Key formula (Gross & Hansen 2021, Proposition 1):
 ##
 ##   W_t^{(n,n+1)} = Σ_{|α|=2}^{n+1} D^α f_t · x̃^α / α!
-##     - Σ_j λ̄_j · Σ_{|α|=2}^{n+1} D^α g_{j,t} · x̃^α / α!
-##     - Σ_l ψ̄_l · β^{-1} · Σ_{|α|=2}^{n+1} D^α h_{l,t} · x̃^α / α!
+##     + Σ_j λ̄_j · Σ_{|α|=2}^{n+1} D^α g_{j,t} · x̃^α / α!
+##     + Σ_l ψ̄_l · Σ_{|α|=2}^{n+1} D^α h_{l,t} · x̃^α / α!
 ##     + t.i.p.
 ##
 ## The result is a polynomial that starts at quadratic order (no linear
@@ -27,13 +27,13 @@
 #' the polynomial coefficients of W_t^{(n,n+1)}.
 #'
 #' For each order k from 2 to (n+1):
-#'   W_k = f_k - Σ_j λ̄_j · g_{j,k} - Σ_l ψ̄_l · β^{-1} · h_{l,k}
+#'   W_k = f_k + Σ_j λ̄_j · g_{j,k} + Σ_l ψ̄_l · h_{l,k}
 #'
 #' where f_k, g_{j,k}, h_{l,k} are the k-th order derivative tensors
 #' (divided by k!) of the objective and constraints at the steady state.
 #'
 #' @param taylor       Output of .nn1_taylor_expand().
-#' @param multipliers  Output of .compute_ramsey_ss_multipliers().
+#' @param multipliers  List of $multipliers (lambda, psi) and equation indices.
 #' @param n            Approximation order (1=LQ, 2=QC, 3, ...).
 #' @param beta         Discount factor.
 #' @param verbose      Print progress messages.
@@ -60,22 +60,10 @@
   forward_idx <- multipliers$forward_eqs
   backward_idx <- multipliers$backward_eqs
 
-  # Build mapping: equation index → multiplier value
-  # Backward equations j → λ̄_j
-  # Forward equations l → ψ̄_l · β^{-1}
+  # Equation index -> its multiplier in L = f + sum_j lambda_j g_j
   mult_weights <- setNames(numeric(n_eq), seq_len(n_eq))
-  for (j in backward_idx) {
-    nm <- names(lambda)[which(backward_idx == j)]
-    if (length(nm) > 0 && nm %in% names(lambda)) {
-      mult_weights[j] <- lambda[nm]
-    }
-  }
-  for (l in forward_idx) {
-    nm <- names(psi)[which(forward_idx == l)]
-    if (length(nm) > 0 && nm %in% names(psi)) {
-      mult_weights[l] <- psi[nm] / beta
-    }
-  }
+  mult_weights[backward_idx] <- lambda
+  mult_weights[forward_idx]  <- psi
 
   if (verbose) {
     .dynhr_cat(sprintf("[nn1_objective] Building modified objective (n=%d, %d cols)\n",
@@ -108,7 +96,7 @@
   }
 
   # Order 5+
-  for (k in 5:(n + 1)) {
+  for (k in seq_len(n + 1)[-(1:4)]) {
     W_k <- .build_order_k_coefficients(eq_tensors, obj_tensors,
                                        mult_weights, n_eq, n_cols, k)
     coefficients[[paste0("tens", k)]] <- W_k
@@ -151,10 +139,9 @@
 #' Build order-k coefficients for the modified objective
 #'
 #' For order k, computes:
-#'   W_k = f_k - Σ_j w_j · g_{j,k}
+#'   W_k = f_k + Σ_j w_j · g_{j,k}
 #'
-#' where w_j = λ̄_j for backward equations and w_j = ψ̄_l·β^{-1} for
-#' forward equations, and f_k, g_{j,k} are the k-th order derivative
+#' where w_j is the multiplier of equation j, and f_k, g_{j,k} are the k-th order derivative
 #' tensors (divided by k! at the Taylor level).
 #'
 #' @param eq_tensors   List of equation derivative tensors.
@@ -191,13 +178,13 @@
 
     if (k == 2) {
       # For Hessian: both are n_cols × n_cols matrices
-      W <- W - w * eq_t
+      W <- W + w * eq_t
     } else if (k == 3) {
       # For 3rd derivative: both are n_cols × n_cols × n_cols arrays
-      W <- W - w * eq_t
+      W <- W + w * eq_t
     } else {
       # For higher order: tensor subtraction
-      W <- W - w * eq_t
+      W <- W + w * eq_t
     }
   }
 

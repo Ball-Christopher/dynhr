@@ -337,7 +337,8 @@ boehl_find_spell_duration <- function(shock_seq, ctx, spell_regime,
 #' @param regime_path_init Integer vector (length T) warm start for the
 #'                         iterative path; ignored when single_spell = TRUE
 #' @param state_init       Numeric vector (length n_state) initial model state
-#'                         (deviations); NULL → zero initial state
+#'                         (deviations), matched to \code{dr_slack$state_vars}
+#'                         by name, else in that order; NULL → zero initial state
 #' @return Named list with:
 #'   $regime_path -- integer vector (length T): final bitfield regime per period
 #'   $paths       -- T x n_endo matrix of simulated paths (deviations;
@@ -538,7 +539,9 @@ compute_irfs_obc <- function(dr_slack, model, sys, specs,
   exo       <- dr_slack$exo_names
   n_exo     <- length(exo)
 
-  ## `params` selects the shock covariance only (the compute_irfs() rule).
+  ## `params` selects the shock covariance only (the compute_irfs() rule), so
+  ## the bounds are taken at the model's own parameters, like the rule.
+  specs <- .obc_specs_at(specs, model$param_values, "compute_irfs_obc")
   E_imp <- .irf_impulse_matrix(dr_slack, model, params, shock_size)
 
   irfs <- vector("list", n_exo)
@@ -574,17 +577,18 @@ compute_irfs_obc <- function(dr_slack, model, sys, specs,
       solve_obc_lcp(shock_seq, dr_slack, sys, specs, obs_idx = obs_idx)
     } else if (obc_solver == "mcp") {
       # MCP solver — operates on the full nonlinear compiled model
-      y0_num <- rep(0, length(endo))
-      names(y0_num) <- endo
-      mcp_res <- mcp_solve_path(
+      ## the MCP solver works in levels; the IRF is the deviation from the
+      ## steady state the decision rule is solved at
+      y0_num <- .obc_ss_levels(dr_slack, endo)
+      mcp_res <- .pf_quiet_noconv(mcp_solve_path(
         compiled   = mcp_compiled,
         y0         = y0_num,
         y_ss       = y0_num,
         shock_path = shock_seq,
         params     = model$param_values,
         mcp_specs  = mcp_specs_local
-      )
-      list(paths = mcp_res$Y, regime_path = mcp_res$active_set,
+      ))
+      list(paths = mcp_res$irf, regime_path = mcp_res$active_set,
            converged = mcp_res$converged)
     } else {
       boehl_solve_regime_path(

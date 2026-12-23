@@ -26,7 +26,12 @@ csminwel(
 \item{...}{Extra arguments passed through to \code{fcn} (and \code{grad}).}
 
 \item{H0}{Initial inverse-Hessian estimate (\code{n x n}).  \code{NULL}
-(default) uses \code{1e-4 * I}, Sims's default scaling.}
+(default): diagonal, from the curvature of \code{fcn} at \code{x0} in
+each coordinate (about \code{2 * n} extra evaluations).  Either way the
+search runs on the variables divided by the square roots of the diagonal
+of the starting matrix, so that parameters of very different magnitudes
+do not stall it (Sims's original starts at \code{1e-4 * I} whatever the
+units).}
 
 \item{grad}{Optional analytic gradient \code{grad(x, ...)} returning a
 length-\code{n} numeric vector.  \code{NULL} (default) uses forward

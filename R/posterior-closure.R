@@ -36,7 +36,7 @@
 ##   * `reject_fields` -- the failure shape. Only make_log_posterior_obc_pkf()
 ##     carries an extra `regime_path = NULL` on its -Inf returns.
 ##   * `pass_dots` -- make_log_posterior_tpf()'s closure is
-##     `function(theta, U_list = NULL)`; every other closure is
+##     `function(theta, U_list = NULL, capture_U = FALSE)`; every other closure is
 ##     `function(theta)` and must STAY that way (the parity test pins
 ##     `names(formals())`).
 ##
@@ -85,6 +85,7 @@
 #' @noRd
 .posterior_spectral_radius <- function(dr, reuse = TRUE) {
   ns <- length(dr$state_idx)
+  if (ns == 0L) return(0)          # a model without lags
   ev <- dr$eigenvalues
   if (reuse && !is.null(ev) && length(ev) >= ns)
     max(Mod(ev[seq_len(ns)]))
@@ -112,7 +113,7 @@
   if (stationarity != "none") {
     sr <- .posterior_spectral_radius(dr, reuse = identical(stationarity,
                                                            "spectral"))
-    if (sr >= 1) return(NULL)
+    if (sr >= 1 - .UNIT_ROOT_MARGIN) return(NULL)
   }
   list(sys = sys, dr = dr)
 }
@@ -311,8 +312,10 @@
                                     ## structural parameters do not move.
                                     structural_cache  = FALSE,
                                     extra_attrs       = NULL) {
-  if (!isTRUE(obs_trends_ok))
+  if (!isTRUE(obs_trends_ok)) {
     .refuse_obs_trends(model, "this likelihood")
+    .refuse_obs_aggregation(model, "this likelihood")
+  }
 
   ## Force everything the closure reads: without this they stay unevaluated
   ## promises pointing at the adapter's frame, and a mirai daemon shipped the

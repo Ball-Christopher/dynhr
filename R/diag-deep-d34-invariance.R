@@ -170,10 +170,7 @@ d34_policy_invariance <- function(model        = NULL,
   full_cn <- colnames(draws)
   if (is.null(param_names))
     param_names <- full_cn %||% paste0("theta_", seq_len(ncol(draws)))
-  if (length(param_names) != ncol(draws))
-    .dynhr_abort(sprintf("D34: %d param_names for %d full-sample columns.",
-                         length(param_names), ncol(draws)))
-  colnames(draws) <- param_names
+  draws <- .label_draw_cols(draws, param_names, "D34")
 
   reg_names <- names(results_sub)
   if (is.null(reg_names)) reg_names <- rep("", length(results_sub))
@@ -181,23 +178,24 @@ d34_policy_invariance <- function(model        = NULL,
   reg_names[empty] <- paste0("Regime_", which(empty))
   reg_names <- make.unique(c("Full sample", reg_names), sep = "_")[-1L]
 
-  # Align every regime's columns with the full sample: BY NAME when both carry
+  # Align every regime's columns with the full sample: BY NAME when it carries
   # names (a positional match silently compares different parameters when the
-  # column orders differ), otherwise by position.
+  # column orders differ), otherwise by position. Extra columns are ignored.
   results_sub <- lapply(seq_along(results_sub), function(i) {
     m <- as.matrix(results_sub[[i]])
     if (!is.null(full_cn) && !is.null(colnames(m))) {
-      miss <- setdiff(full_cn, colnames(m))
+      miss <- setdiff(param_names, colnames(m))
       if (length(miss) > 0L)
         .dynhr_abort(sprintf("D34: regime '%s' lacks column(s): %s",
                              reg_names[i], paste(miss, collapse = ", ")))
-      m <- m[, full_cn, drop = FALSE]
-    } else if (ncol(m) != length(param_names)) {
+      return(m[, param_names, drop = FALSE])
+    }
+    if (ncol(m) != length(param_names))
       .dynhr_abort(sprintf("D34: regime '%s' has %d columns, full sample %d.",
                            reg_names[i], ncol(m), length(param_names)))
-    }
-    colnames(m) <- param_names
-    m
+    ## unnamed regime columns follow the full sample's order as supplied
+    colnames(m) <- full_cn %||% param_names
+    m[, param_names, drop = FALSE]
   })
   names(results_sub) <- reg_names
   for (m in c(list(draws), results_sub)) {

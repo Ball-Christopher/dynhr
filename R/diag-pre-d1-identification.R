@@ -415,6 +415,15 @@ d1_local_identification <- function(model_solve_fn,
 #' sampling-noise-dependent (the same finite-sample concern that keeps D29's
 #' Stock-Wright S test informational).
 #'
+#' If the covariance cannot be used (not positive definite, or more moments
+#' than half the observations it was estimated from), the strength is computed
+#' on a subset of the moments: without the lagged cross-moments, else each
+#' observable's own moments only. A subset is used only when it identifies every
+#' parameter; its t-ratios are conservative, so a weak parameter then gives
+#' \code{pass = NA}, not a failure. When no subset is usable the rank is still
+#' tested (unweighted) but the strength is NOT assessed: \code{pass = NA}
+#' unless the rank fails.
+#'
 #' \strong{Rank.} Rank deficiency is decided exactly as in D1 (shared helper):
 #' on the row/column-equilibrated weighted Jacobian, with a tolerance that
 #' accounts for the finite-difference error of J (estimated from a second
@@ -430,9 +439,8 @@ d1_local_identification <- function(model_solve_fn,
 #' \code{"scaled"} the strengths are \strong{informational}: they carry the
 #' units of the moments, so a "weak" flag there is a ranking hint, not a
 #' verdict, and a full-rank model PASSes with an INFO note listing the weak
-#' parameters. Shock standard deviations (names starting \code{sig_},
-#' \code{sigma_}, \code{stderr_}, \code{se_}, \code{std_}) are reported as
-#' INFO only under every weighting. The \eqn{|s_i| \ge 1} bar itself is a
+#' parameters. Parameters that enter the shock covariance only (see
+#' \code{shock_only_params}) are reported as INFO only under every weighting. The \eqn{|s_i| \ge 1} bar itself is a
 #' package choice with no literature source; Iskrev and Dynare report the
 #' strength bars without a numeric cutoff.
 #'
@@ -442,6 +450,11 @@ d1_local_identification <- function(model_solve_fn,
 #' @param moment_names Optional character vector of moment names.
 #' @param eps Step size for finite differences (must match a supplied
 #'   \code{jacobian}).
+#' @param shock_only_params Names (from \code{param_names}) of the parameters
+#'   that enter the shock covariance only; their weakness does not fail the
+#'   badge. \code{NULL} (default) decides from the model when
+#'   \code{model_solve_fn} is the package's data-moment function, and exempts
+#'   nothing for a user function. Names are never used to decide.
 #' @param weighting \code{"none"} (default), \code{"scaled"} or
 #'   \code{"sampling"}; see Details. \code{"sampling"} weights only the moments
 #'   present in \code{moment_cov} (aligned by name); if it is missing or does
@@ -468,7 +481,8 @@ d20_fisher_identification_strength <- function(model_solve_fn,
                                                moment_cov = NULL,
                                                jacobian   = NULL,
                                                tol_rank   = NULL,
-                                               meta  = NULL) {
+                                               meta  = NULL,
+                                               shock_only_params = NULL) {
 
     weighting <- match.arg(weighting)
     n_par <- length(theta)
@@ -527,10 +541,14 @@ d20_fisher_identification_strength <- function(model_solve_fn,
     # sampling: Jw = Omega^{-1/2} J over the moments that have a sampling
     #   covariance (aligned by name), so I = J' Var(m_hat)^{-1} J.
     # scaled:   Jw = diag(1/|f0|) J.
+    J2 <- if (is.null(tol_rank)) .numerical_jacobian(model_solve_fn, theta, eps = 2 * eps)
+    if (!identical(dim(J2), dim(J)) || !all(is.finite(J2))) J2 <- NULL
     f0v <- as.numeric(f0)
     f0v[!is.finite(f0v)] <- 0
     weighting_note   <- NULL
     weighting_actual <- weighting
+    strength_unavailable <- FALSE
+    strength_subset <- FALSE
     rows_used <- moment_names
     Wh <- NULL
     m_scale <- NULL
@@ -539,8 +557,33 @@ d20_fisher_identification_strength <- function(model_solve_fn,
                 all(is.finite(moment_cov))
       common <- if (ok_cov) intersect(moment_names, rownames(moment_cov)) else character(0)
       if (length(common) >= 1L) {
-        rows_used <- common
-        Wh <- .robust_Omega_inv_sqrt(moment_cov[common, common, drop = FALSE])
+        rows_of <- function(M, nm, Wh) if (!is.null(M)) {
+          M <- as.matrix(M)
+          dimnames(M) <- list(moment_names, param_names)
+          Wh %*% M[nm, , drop = FALSE]
+        }
+        ## A subset may only replace the full set when it still identifies
+        ## every parameter; its t-ratios are then valid but conservative.
+        use <- .d20_usable_moments(
+          moment_cov, common,
+          accept = function(nm, Wh) .ident_equilibrated_rank(
+            rows_of(J, nm, Wh), rows_of(J2, nm, Wh),
+            tol_rank = tol_rank)$rank == length(param_names))
+        if (!is.null(use$names)) {
+          rows_used <- use$names
+          Wh <- use$Wh
+          strength_subset <- !is.null(use$why)
+          if (strength_subset) weighting_note <- sprintf(
+            paste0("sampling weighting on %d of %d moments (the full set is ",
+                   "not usable: %s); s_i is conservative"),
+            length(use$names), length(common), use$why)
+        } else {
+          weighting_actual     <- "none"
+          strength_unavailable <- TRUE
+          weighting_note <- paste0(
+            "sampling weighting not usable (", use$why, "): identification ",
+            "strength NOT ASSESSED; rank only, on unweighted J'J")
+        }
       } else {
         weighting_actual <- "none"
         weighting_note   <- "sampling weighting requested but moment_cov was missing/unaligned; fell back to unweighted J'J"
@@ -560,8 +603,7 @@ d20_fisher_identification_strength <- function(model_solve_fn,
     n_moments_used <- nrow(Jw)
 
     # --- Rank: same equilibration + FD-noise-aware tolerance as D1 ---
-    J2 <- if (is.null(tol_rank)) .numerical_jacobian(model_solve_fn, theta, eps = 2 * eps)
-    J2w <- if (!is.null(J2) && identical(dim(J2), dim(J)) && all(is.finite(J2))) weigh(J2)
+    J2w <- if (!is.null(J2)) weigh(J2)
     rk <- .ident_equilibrated_rank(Jw, J2w, tol_rank = tol_rank)
     fisher_rank <- rk$rank
     fisher_rank_deficient <- fisher_rank < n_par
@@ -623,9 +665,15 @@ d20_fisher_identification_strength <- function(model_solve_fn,
     sv_e <- rk$singular_values
     cond_num <- if (min(sv_e) > 0) rk$sv_max / min(sv_e) else Inf
 
-    # Shock standard deviations are INFO-only in the gate.
-    sigma_pat <- "^(sig|sigma|stderr|se|std)(_|$)"
-    is_sigma <- grepl(sigma_pat, strength_df$parameter, ignore.case = TRUE)
+    # Parameters that enter Sigma_e only are INFO-only in the gate. Decided
+    # from the model, never from the name (a habit parameter named `sigma` or
+    # `se` is structural).
+    if (is.null(shock_only_params)) {
+      from_model <- attr(model_solve_fn, "shock_only_params", exact = TRUE)
+      if (!is.null(from_model) && !is.null(names(theta)))
+        shock_only_params <- param_names[names(theta) %in% from_model(theta)]
+    }
+    is_sigma <- strength_df$parameter %in% shock_only_params
     is_weak  <- abs(strength_df$s_dyn) < 1
     sigma_e_weak    <- strength_df$parameter[is_weak & is_sigma]
     structural_weak <- strength_df$parameter[is_weak & !is_sigma]
@@ -633,9 +681,15 @@ d20_fisher_identification_strength <- function(model_solve_fn,
     # The rank test always gates. The strength table gates only under
     # "sampling", where s_i is a genuine t-ratio; under "none"/"scaled" the
     # s_i carry the moments' units and are informational only (see Details).
-    strength_gates <- identical(weighting_actual, "sampling")
+    ## "Weak" on a subset of the moments is not evidence of weakness on all, so
+    ## a subset can pass a parameter but not fail one.
+    strength_gates <- identical(weighting_actual, "sampling") && !strength_subset
     pass <- !fisher_rank_deficient &&
             (!strength_gates || length(structural_weak) == 0L)
+    ## Full rank but the requested t-ratios could not be formed: no verdict.
+    if (!fisher_rank_deficient &&
+        (strength_unavailable || (strength_subset && length(structural_weak))))
+      pass <- NA
 
     col_norms <- sqrt(colSums(Jw^2))
     names(col_norms) <- param_names
@@ -653,7 +707,7 @@ d20_fisher_identification_strength <- function(model_solve_fn,
       floor_val <- 10^(floor(log10(min(c(pos, 1)))) - 1)
       pdf_$abs_s_plot <- pmax(pdf_$abs_s, floor_val)
       pdf_$status <- ifelse(!pdf_$identified, "Not identified (s = 0, at floor)",
-                     paste0(ifelse(grepl(sigma_pat, pdf_$parameter, ignore.case = TRUE),
+                     paste0(ifelse(pdf_$parameter %in% shock_only_params,
                                    "Shock s.d. (INFO): ", "Structural: "),
                             ifelse(pdf_$abs_s >= 1, "adequate", "weak")))
       pdf_$parameter <- factor(pdf_$parameter, levels = pdf_$parameter)
@@ -715,7 +769,12 @@ d20_fisher_identification_strength <- function(model_solve_fn,
                      "strength measure."),
               weighting_actual, paste(structural_weak, collapse = ", "))
     }
-    summary_detail <- if (pass) {
+    summary_detail <- if (is.na(pass)) {
+      if (strength_subset) paste0(
+        "INCONCLUSIVE -- full Fisher rank, but weak on the usable subset of ",
+        "the moments: ", paste(structural_weak, collapse = ", "), ".")
+      else "INCONCLUSIVE -- full Fisher rank, but identification strength was not assessed."
+    } else if (pass) {
       paste0(if (length(structural_weak) == 0L)
                "PASS -- full Fisher rank and no weakly identified structural parameters."
              else "PASS -- full Fisher rank (the strength table is informational here).",
@@ -762,7 +821,8 @@ d20_fisher_identification_strength <- function(model_solve_fn,
         weighting_detail, summary_detail
       ),
       llm_summary = paste(c(
-        sprintf("D20 | Fisher Identification Strength | %s", if (pass) "PASS" else "FAIL"),
+        sprintf("D20 | Fisher Identification Strength | %s",
+                if (is.na(pass)) "INFO" else if (pass) "PASS" else "FAIL"),
         sprintf("  params=%d fisher_rank=%d min_abs_s=%.3f median_abs_s=%.3f cond_Je=%.1e weighting=%s",
                 n_par, fisher_rank, min(abs(strength_df$s_dyn)),
                 stats::median(abs(strength_df$s_dyn)), cond_num, weighting_actual),
@@ -776,7 +836,9 @@ d20_fisher_identification_strength <- function(model_solve_fn,
                 length(sigma_e_weak), length(structural_weak)),
         sprintf("  strength_gates_badge=%s", strength_gates),
         sprintf("  action: %s",
-                if (pass && length(structural_weak) == 0L)
+                if (is.na(pass))
+                  "Rank is full but strength is not settled; use a longer sample or fewer observables."
+                else if (pass && length(structural_weak) == 0L)
                   "Structural identification strength adequate (shock s.d. weakness is INFO-only)."
                 else if (pass)
                   sprintf(paste0("Fisher rank is full -- PASS. INFO only: %s have |s_i| < 1 under ",
@@ -798,59 +860,185 @@ d20_fisher_identification_strength <- function(model_solve_fn,
 }
 
 
-#' Model-implied var/autocovariance moments as a function of theta (D20)
+#' Cross-moment layout shared by the D20 model and data moments
+#'
+#' For each pair of observables: the contemporaneous covariance
+#' \code{cov_a:b} (names sorted, so the key does not depend on the column
+#' order) and, for lags \code{1..cross_lag}, \code{acvL_a:b} =
+#' \eqn{Cov(a_t, b_{t-L})} in BOTH orders. \code{":"} cannot occur in a
+#' variable name, so these keys cannot collide with the own-moment keys.
+#' @return data.frame(name, a, b, lag); zero rows for one observable.
+#' @noRd
+.d20_cross_index <- function(obs_names, cross_lag = 1L) {
+  obs <- as.character(obs_names)
+  g <- expand.grid(a = obs, b = obs, stringsAsFactors = FALSE)
+  g <- g[g$a != g$b, , drop = FALSE]
+  g0 <- g[match(g$a, obs) < match(g$b, obs), , drop = FALSE]
+  key0 <- vapply(seq_len(nrow(g0)), function(i)
+    paste(sort(c(g0$a[i], g0$b[i]), method = "radix"), collapse = ":"), character(1))
+  out <- data.frame(name = sprintf("cov_%s", key0), a = g0$a, b = g0$b,
+                    lag = rep(0L, nrow(g0)), stringsAsFactors = FALSE)
+  for (l in seq_len(cross_lag)) {
+    out <- rbind(out, data.frame(
+      name = sprintf("acv%d_%s:%s", l, g$a, g$b), a = g$a, b = g$b,
+      lag = rep(l, nrow(g)), stringsAsFactors = FALSE))
+  }
+  out
+}
+
+
+#' Largest usable set of second moments, with its whitening matrix (D20, D26)
+#'
+#' Tries all of \code{nm}, then drops the lagged cross-moments, then all
+#' cross-moments. A set is usable when it has at most half as many moments as
+#' observations, its covariance is positive definite and \code{accept(names,
+#' Wh)} is TRUE. The covariance is screened and inverted in correlation form
+#' (\code{Wh = C^{-1/2} D^{-1}}), so neither depends on the moments' units.
+#' @param Om Covariance from \code{.d20_moment_sampling_cov()}.
+#' @return list(names, Wh, why): \code{why} says why the FULL set was not used
+#'   (NULL when it was); \code{names} is NULL when no set is usable.
+#' @noRd
+.d20_usable_moments <- function(Om, nm = rownames(Om),
+                                accept = function(nm, Wh) TRUE) {
+  T_obs <- attr(Om, "T_obs")
+  why <- NULL
+  sets <- unique(list(nm, nm[!grepl("^acv[0-9]+_.*:", nm)],
+                      nm[!grepl(":", nm, fixed = TRUE)]))
+  for (set in sets[lengths(sets) > 0L]) {
+    V  <- Om[set, set, drop = FALSE]
+    sd <- sqrt(pmax(diag(V), 0))
+    sd[sd <= 0] <- 1
+    C   <- V / outer(sd, sd)
+    chk <- .d29_omega_check(C)
+    bad <- if (!is.null(T_obs) && length(set) > T_obs / 2) {
+      sprintf("%d moments from %d observations", length(set), as.integer(T_obs))
+    } else if (!chk$ok) {
+      paste0("moment covariance not positive definite: ", chk$reason)
+    }
+    if (is.null(bad)) {
+      Wh <- .robust_Omega_inv_sqrt(C) %*% diag(1 / sd, length(sd))
+      colnames(Wh) <- set
+      ## the full set is always accepted: its rank IS the verdict
+      if (length(set) == length(nm) || isTRUE(accept(set, Wh)))
+        return(list(names = set, Wh = Wh, why = why))
+    }
+    if (is.null(why)) why <- bad
+  }
+  list(names = NULL, Wh = NULL, why = why)
+}
+
+
+#' Model-implied second moments of the observables as a function of theta (D20)
 #'
 #' Re-solves the model (steady state + first-order perturbation) at each
 #' theta, so structural parameters AND shock standard deviations move the
-#' moments. Names match \code{.compute_data_moments} /
-#' \code{.d20_moment_sampling_cov}. A theta at which the model does not solve
+#' moments. The moments are each observable's variance and autocovariances
+#' (lags \code{1..max_lag}) and every cross-covariance and lag-1
+#' cross-autocovariance between observables (Iskrev's set at Dynare's default
+#' \code{ar = 1}; a shock correlation is identified only by the cross terms).
+#' Names match \code{.d20_moment_sampling_cov} and, for the own moments,
+#' \code{.compute_data_moments}. A theta at which the model does not solve
 #' returns NA moments (D20 then reports a non-finite Jacobian).
 #' @noRd
 .d20_data_moment_fn <- function(model, compiled, params, obs_names, max_lag = 4L) {
   sys_cache <- cache_system_structure(compiled)
   state <- new.env(parent = emptyenv())
+  cross <- .d20_cross_index(obs_names, min(1L, max_lag))
   nm <- c(paste0("var_", obs_names),
-          unlist(lapply(seq_len(max_lag), function(l) paste0("acv", l, "_", obs_names))))
-  function(theta) {
+          unlist(lapply(seq_len(max_lag), function(l) paste0("acv", l, "_", obs_names))),
+          cross$name)
+  fn <- function(theta) {
     pp  <- .apply_theta_to_params(model, theta, params)
     sol <- .solve_dr_for_theta(model, compiled, sys_cache, pp, state)
     if (is.null(sol)) return(stats::setNames(rep(NA_real_, length(nm)), nm))
-    mm <- compute_moments(sol$dr, model, n_ar = max_lag, params = sol$params)
+    mm <- compute_moments(sol$dr, model, n_ar = max(max_lag, 1L), params = sol$params)
     v  <- diag(mm$var_cov)[obs_names]
     acv <- lapply(seq_len(max_lag), function(l)
       vapply(obs_names, function(o) mm$autocorr[o, o, l], numeric(1)) * v)
-    stats::setNames(c(v, unlist(acv)), nm)
+    xc <- vapply(seq_len(nrow(cross)), function(i) {
+      a <- cross$a[i]; b <- cross$b[i]
+      if (cross$lag[i] == 0L) mm$var_cov[a, b]
+      else mm$autocorr[a, b, cross$lag[i]] * sqrt(v[[a]] * v[[b]])
+    }, numeric(1))
+    stats::setNames(c(v, unlist(acv), xc), nm)
   }
+  attr(fn, "shock_only_params") <- function(theta)
+    .d20_shock_only_params(model, compiled, params, theta)
+  fn
 }
 
 
-#' Sampling covariance of the var/autocovariance moment estimator (D20)
+#' Which entries of theta enter the shock covariance only
+#'
+#' Perturbs each entry of \code{theta}, re-solves, and returns the names for
+#' which Sigma_e moves while the decision rule (ghx, ghu) does not: estimated
+#' shock standard deviations and correlations, and parameters that appear only
+#' in the shocks block.
+#' @noRd
+.d20_shock_only_params <- function(model, compiled, params, theta) {
+  sys_cache <- cache_system_structure(compiled)
+  state <- new.env(parent = emptyenv())
+  at <- function(th) {
+    pp  <- .apply_theta_to_params(model, th, params)
+    sol <- .solve_dr_for_theta(model, compiled, sys_cache, pp, state)
+    if (is.null(sol)) return(NULL)
+    list(g = c(sol$dr$ghx, sol$dr$ghu),
+         S = .get_shock_cov(model, sol$dr$exo_names, sol$params))
+  }
+  base <- at(theta)
+  if (is.null(base)) return(character(0))
+  moved <- function(a, b) max(abs(a - b)) > 1e-10 * max(abs(a), abs(b))
+  only <- vapply(seq_along(theta), function(i) {
+    h <- 1e-3 * max(abs(theta[[i]]), 0.1)
+    for (step in c(h, -h)) {
+      th <- theta
+      th[i] <- th[[i]] + step
+      alt <- at(th)
+      if (!is.null(alt)) return(moved(base$S, alt$S) && !moved(base$g, alt$g))
+    }
+    FALSE
+  }, logical(1))
+  names(theta)[only]
+}
+
+
+#' Sampling covariance of the second-moment estimator (D20)
 #'
 #' \eqn{Var(\hat m) = \hat\Omega / T}, where \eqn{\hat\Omega} is the Bartlett
 #' (Newey-West) long-run covariance of the per-period moment contributions
-#' \eqn{y_{t}^2} and \eqn{y_t y_{t-k}} (k = 1..max_lag) of the demeaned data.
+#' \eqn{y_{a,t} y_{b,t-k}} of the demeaned data, for the own moments
+#' (k = 0..max_lag) and the cross moments of \code{.d20_cross_index()}.
 #' The truncation lag uses Andrews' (1991) AR(1) plug-in bandwidth
 #' \eqn{S_T = 1.1447 (\hat\alpha(1) T)^{1/3}} (lags \eqn{j < S_T} get weight
 #' \eqn{1 - j/S_T}); a fixed small lag badly under-states the long-run
-#' variance of squared persistent series.
+#' variance of squared persistent series. It is computed on standardised
+#' series and scaled back, so the bandwidth does not depend on units.
 #' @param Y T x n_obs data matrix with column names.
 #' @param max_lag Largest autocovariance lag in the moment vector.
-#' @return named n_mom x n_mom matrix (names as \code{.compute_data_moments}),
-#'   with attribute \code{"bandwidth"}.
+#' @return named n_mom x n_mom matrix (names as \code{.d20_data_moment_fn}),
+#'   with attributes \code{"bandwidth"} and \code{"T_obs"}.
 #' @noRd
 .d20_moment_sampling_cov <- function(Y, max_lag = 4L) {
   Y <- scale(as.matrix(Y), scale = FALSE)
   T_obs <- nrow(Y)
-  nm <- colnames(Y) %||% seq_len(ncol(Y))
-  cols <- list()
-  for (lag in 0:max_lag) {
-    lead <- Y[(lag + 1):T_obs, , drop = FALSE]
-    lagd <- Y[1:(T_obs - lag), , drop = FALSE]
-    prod_ <- rbind(matrix(0, lag, ncol(Y)), lead * lagd)
-    colnames(prod_) <- paste0(if (lag == 0) "var" else paste0("acv", lag), "_", nm)
-    cols[[lag + 1L]] <- prod_
-  }
-  u <- scale(do.call(cbind, cols), scale = FALSE)
+  nm <- colnames(Y) %||% as.character(seq_len(ncol(Y)))
+  s <- sqrt(colMeans(Y^2))
+  s[!(s > 0)] <- 1
+  Y <- sweep(Y, 2, s, "/")
+  colnames(Y) <- nm
+  pairs <- rbind(
+    data.frame(
+      name = unlist(lapply(0:max_lag, function(l)
+        paste0(if (l == 0) "var" else paste0("acv", l), "_", nm))),
+      a = rep(nm, max_lag + 1L), b = rep(nm, max_lag + 1L),
+      lag = rep(0:max_lag, each = length(nm)), stringsAsFactors = FALSE),
+    .d20_cross_index(nm, min(1L, max_lag)))
+  u <- vapply(seq_len(nrow(pairs)), function(i) {
+    lag <- pairs$lag[i]
+    c(rep(0, lag), Y[(lag + 1):T_obs, pairs$a[i]] * Y[1:(T_obs - lag), pairs$b[i]])
+  }, numeric(T_obs))
+  colnames(u) <- pairs$name
+  u <- scale(u, scale = FALSE)
 
   # Andrews (1991) AR(1) plug-in, unit weights, Bartlett kernel.
   num <- 0; den <- 0
@@ -866,7 +1054,10 @@ d20_fisher_identification_strength <- function(model_solve_fn,
   L <- min(max(ceiling(S_T) - 1L, 0L), T_obs - 1L)
   # .newey_west weights lag j by 1 - j/(L+1); L+1 = ceiling(S_T).
   Om <- .newey_west(u, max_lag = L) / T_obs
-  dimnames(Om) <- list(colnames(u), colnames(u))
+  unit <- s[pairs$a] * s[pairs$b]
+  Om <- Om * outer(unit, unit)
+  dimnames(Om) <- list(pairs$name, pairs$name)
   attr(Om, "bandwidth") <- L + 1L
+  attr(Om, "T_obs") <- T_obs
   Om
 }

@@ -5,6 +5,38 @@
 ## nmkb_optimize() -- Nelder-Mead with box constraints (dfoptim::nmkb)
 ## --------------------------------------------------------------------------
 
+## One parameter, in dfoptim's return shape: golden section / parabolic
+## search over a finite range (keeping the start if that is better), else
+## L-BFGS-B from the start.
+.nmkb_univariate <- function(par, fn, lower, upper, tol) {
+  count <- new.env(parent = emptyenv())
+  count$evals <- 0L
+  f <- function(x) {
+    count$evals <- count$evals + 1L
+    fn(x)
+  }
+  if (is.finite(lower) && is.finite(upper)) {
+    o <- stats::optimize(f, c(lower, upper), tol = tol)
+    x <- o$minimum
+    v <- o$objective
+    conv <- 0L
+  } else {
+    o <- stats::optim(par, f, method = "L-BFGS-B", lower = lower,
+                      upper = upper)
+    x <- o$par
+    v <- o$value
+    conv <- o$convergence
+  }
+  f_start <- f(par)
+  if (f_start < v) {
+    x <- par
+    v <- f_start
+  }
+  list(par = unname(x), value = v, convergence = conv, feval = count$evals,
+       message = "one parameter: univariate search")
+}
+
+
 #' Nelder-Mead mode finder with box constraints
 #'
 #' @param fn         Objective to MINIMISE (return scalar numeric)
@@ -18,7 +50,7 @@
 nmkb_optimize <- function(fn, par, lower = -Inf, upper = Inf,
                           max_iter = 5000, tol = 1e-8,
                           verbose = TRUE, ...) {
-  if (!requireNamespace("dfoptim", quietly = TRUE))
+  if (length(par) > 1L && !requireNamespace("dfoptim", quietly = TRUE))
     stop("Package 'dfoptim' needed. Install with: install.packages('dfoptim')")
 
   n         <- length(par)
@@ -38,8 +70,15 @@ nmkb_optimize <- function(fn, par, lower = -Inf, upper = Inf,
   if (verbose)
     .dynhr_cat(sprintf("  nmkb: n=%d  maxfeval=%d  tol=%.1e\n", n, max_iter, tol))
 
-  res <- dfoptim::nmkb(par, fn_safe, lower = lower, upper = upper,
-                       control = list(maxfeval = max_iter, tol = tol))
+  ## dfoptim refuses a single parameter, and a problem with no bound at all
+  res <- if (n == 1L) {
+    .nmkb_univariate(par, fn_safe, lower, upper, tol)
+  } else if (!any(is.finite(c(lower, upper)))) {
+    dfoptim::nmk(par, fn_safe, control = list(maxfeval = max_iter, tol = tol))
+  } else {
+    dfoptim::nmkb(par, fn_safe, lower = lower, upper = upper,
+                  control = list(maxfeval = max_iter, tol = tol))
+  }
 
   best_par <- setNames(res$par, par_names)
   best_val <- res$value

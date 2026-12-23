@@ -124,6 +124,7 @@ hank_twoasset_steady <- function(K = 3, Z = 1, alpha = 0.11, delta = 0.02,
     if (is.null(Pi)) Pi <- inc$Pi
     if (is.null(e))  e  <- inc$e
   }
+  .hank_check_unit_labour(Pi, e, "hank_twoasset_steady")
   ra <- alpha * Z * K^(alpha - 1) - delta
   w  <- (1 - alpha) * Z * K^alpha
   rb <- ra - spread

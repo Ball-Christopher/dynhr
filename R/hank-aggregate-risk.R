@@ -561,9 +561,10 @@ hank_tfp_chain <- function(rho, sigma, n = 5L) {
 #'   household calibration (\code{a_grid}, \code{Pi}, \code{e}, \code{beta},
 #'   \code{eis}, \code{amin}), the firm calibration (\code{alpha},
 #'   \code{delta}) and the deterministic reference point \code{K_ss}.
-#' @param Z_grid Numeric length-\code{n_z} aggregate TFP levels, or a list as
-#'   returned by \code{\link{hank_tfp_chain}} (in which case \code{Pi_Z} is
-#'   taken from it). \code{Z_grid = 1} with \code{Pi_Z = matrix(1)} is the
+#' @param Z_grid Numeric length-\code{n_z} aggregate TFP levels (their range
+#'   must contain \code{ks$Z}), or a list as returned by
+#'   \code{\link{hank_tfp_chain}} (in which case \code{Pi_Z} is taken from it
+#'   and its levels are multiplied by \code{ks$Z}). \code{Z_grid = 1} with \code{Pi_Z = matrix(1)} is the
 #'   degenerate (no aggregate risk) chain.
 #' @param Pi_Z Row-stochastic \code{n_z x n_z} aggregate transition matrix.
 #' @param K_grid Optional aggregate-capital grid. \code{NULL} (default) sizes a
@@ -648,11 +649,14 @@ hank_ks_aggregate_risk <- function(ks, Z_grid, Pi_Z = NULL, K_grid = NULL,
            "hank_tfp_chain() object (it already carries the transition ",
            "matrix); passing both is ambiguous.")
     chain <- Z_grid
-    Pi_Z <- chain$Pi_Z; Z_grid <- chain$Z_grid
+    ## A hank_tfp_chain() is centred on log Z = 0: its levels are RELATIVE to
+    ## the steady-state TFP of `ks`.
+    Pi_Z <- chain$Pi_Z; Z_grid <- ks$Z * chain$Z_grid
   } else {
     chain <- NULL
   }
   Z_grid <- as.numeric(Z_grid)
+  .hank_refuse_tax(ks, "hank_ks_aggregate_risk")
   n_z <- length(Z_grid)
   if (n_z < 1L || any(!is.finite(Z_grid)) || any(Z_grid <= 0))
     stop("hank_ks_aggregate_risk(): 'Z_grid' must be finite and strictly ",
@@ -660,10 +664,17 @@ hank_ks_aggregate_risk <- function(ks, Z_grid, Pi_Z = NULL, K_grid = NULL,
   if (is.null(Pi_Z)) Pi_Z <- matrix(1, 1L, 1L)
   Pi_Z <- as.matrix(Pi_Z)
   .hank_check_markov(Pi_Z, n_z, caller = "hank_ks_aggregate_risk")
+  ## Numeric levels must be levels around the economy `ks` describes.
+  if (ks$Z < min(Z_grid) * (1 - 1e-8) || ks$Z > max(Z_grid) * (1 + 1e-8))
+    .dynhr_abort("hank_ks_aggregate_risk(): `Z_grid` holds TFP levels in [",
+                 format(min(Z_grid)), ", ", format(max(Z_grid)), "], which ",
+                 "does not contain the steady state's ks$Z = ", format(ks$Z),
+                 ". Scale the levels by ks$Z, or pass a hank_tfp_chain().",
+                 class = "dynhr_error_invalid_argument")
   if (!is.numeric(damp) || length(damp) != 1L || damp <= 0 || damp > 1)
     stop("hank_ks_aggregate_risk(): 'damp' must be a scalar in (0, 1].")
   T_sim <- as.integer(T_sim); burn_in <- as.integer(burn_in)
-  if (burn_in >= T_sim)
+  if (burn_in < 0L || burn_in >= T_sim)
     stop("hank_ks_aggregate_risk(): 'burn_in' (", burn_in, ") must be less ",
          "than 'T_sim' (", T_sim, ").")
 
@@ -926,6 +937,11 @@ simulate.hank_ks_agg_risk <- function(object, nsim = 1, seed = NULL,
   for (s in seq_len(nsim)) {
     zp <- if (is.null(z_path)) .hank_agg_draw_z(object$Pi_Z, as.integer(T_sim), z0)
           else as.integer(z_path)
+    if (as.integer(burn_in) < 0L || as.integer(burn_in) >= length(zp))
+      .dynhr_abort("simulate.hank_ks_agg_risk(): `burn_in` (", burn_in,
+                   ") must be non-negative and less than the ", length(zp),
+                   " simulated periods.",
+                   class = "dynhr_error_invalid_argument")
     sp <- .hank_agg_simulate_path(sol, blk$a_grid, blk$Pi, blk$e,
                                   ks$alpha, ks$delta, object$Z_grid,
                                   object$K_grid, zp, D0, K0)

@@ -91,6 +91,8 @@ new_dsge_ss <- function(T_mat, R_mat, Z_mat, D_mat, Sigma_e,
   n_shock <- ncol(R_mat)
 
   if (is.null(d)) d <- rep(0, n_obs)
+  Sigma_e <- .kf_check_Sigma_e(Sigma_e, shock_names %||% colnames(R_mat),
+                               n_shock, "new_dsge_ss")
 
   structure(
     c(
@@ -146,6 +148,13 @@ new_dsge_ss <- function(T_mat, R_mat, Z_mat, D_mat, Sigma_e,
     isTRUE(model$balanced_growth) || !is.null(.dr_growth(dr))
 }
 
+#' Does no variable of the model appear with a lag (no state variables)?
+#' @noRd
+.has_no_states <- function(model) {
+  lli <- model$lead_lag_incidence
+  is.matrix(lli) && nrow(lli) == 3L && all(lli[1L, ] == 0)
+}
+
 #' Abort unless the caller's filter honours observation_trends.
 #'
 #' Only kalman_filter() / the Gaussian posterior and the Kalman smoother
@@ -172,6 +181,17 @@ new_dsge_ss <- function(T_mat, R_mat, Z_mat, D_mat, Sigma_e,
   invisible(TRUE)
 }
 
+## The same for mixed-frequency observables (a spec that changes nothing passes).
+.refuse_obs_aggregation <- function(model, what) {
+  spec <- model$obs_aggregation
+  if (!is.null(.mf_resolve(spec, names(spec))))
+    .dynhr_abort(what, " does not support model$obs_aggregation (mixed ",
+                 "frequency); use kalman_filter(), kalman_smoother() or ",
+                 "likelihood = \"gaussian\".",
+                 class = "dynhr_error_inapplicable_argument")
+  invisible(TRUE)
+}
+
 ## `dr` (optional): a decision rule whose `$growth` (balanced growth, see
 ## R/balanced-growth.R) adds g[obs] to the slope of each observable -- the
 ## observation intercept of period t is then ys[obs] + g[obs] * (first_obs +
@@ -192,6 +212,8 @@ new_dsge_ss <- function(T_mat, R_mat, Z_mat, D_mat, Sigma_e,
          else intersect(obs_vars, names(ot$trends))
   if (length(hit) == 0L) return(g_obs)
   if (is.null(params)) params <- model$param_values
+  params <- .block_params(model, params, unlist(lapply(
+    ot$trends[hit], function(x) all.names(str2expression(as.character(x))))))
   env <- .dynhr_param_eval_env(params)
   slopes <- stats::setNames(numeric(length(obs_vars)), obs_vars)
   if (!is.null(g_obs)) slopes <- slopes + g_obs

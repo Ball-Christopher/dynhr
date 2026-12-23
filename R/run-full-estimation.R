@@ -64,8 +64,15 @@ print.dynhr_estimation_result <- function(x, ...) {
     ## a programming error is re-raised)
     thames_line <- tryCatch({
       tr <- thames_mdd_from_chains(x$chains)
-      if (is.finite(tr$log_mdd))
-        sprintf("  log p(Y|M) [THAMES]: %.3f +/- %.3f\n", tr$log_mdd, tr$se)
+      ## One prior convention for every evidence line: post_logpost carries
+      ## log_prior()'s truncated, not renormalised, prior.
+      mass <- .prior_log_mass(x$prior_spec, colnames(x$chains$chain))
+      if (is.finite(tr$log_mdd) && is.finite(mass$log_mass))
+        sprintf("  log p(Y|M) [THAMES]: %.3f +/- %.3f\n",
+                tr$log_mdd - mass$log_mass, tr$se)
+      else if (is.finite(tr$log_mdd))
+        sprintf(paste0("  log p(Y|M) [THAMES, UNNORMALISED prior: %s]: ",
+                       "%.3f +/- %.3f\n"), mass$reason, tr$log_mdd, tr$se)
       else
         NULL
     }, error = function(e) .dynhr_reraise_bug(e, NULL))
@@ -107,6 +114,10 @@ print.dynhr_estimation_result <- function(x, ...) {
   dr_slack <- .solve_from_system(sys, model, compiled, ss_result$ss, params, FALSE)
   if (is.null(dr_slack) || !dr_slack$bk_satisfied)
     return(NULL)
+
+  ## bounds written in terms of parameters, at the mode
+  obc_specs <- .obc_specs_at(obc_specs, params)
+  if (is.null(obc_specs)) return(NULL)
 
   # Set up regime cache and seed with slack policy
   regime_cache <- new.env(parent = emptyenv(), hash = TRUE)
@@ -684,14 +695,8 @@ run_estimation <- function(spec) {
   data <- spec$data$value
   if (is.null(data)) {
     data_raw <- utils::read.csv(spec$data$path)
-    data_col_map <- spec$likelihood$data_col_map
-    if (!is.null(data_col_map)) {
-      for (mod_nm in names(data_col_map)) {
-        dat_nm <- data_col_map[[mod_nm]]
-        if (dat_nm %in% names(data_raw) && !(mod_nm %in% names(data_raw)))
-          names(data_raw)[names(data_raw) == dat_nm] <- mod_nm
-      }
-    }
+    names(data_raw) <- .spec_apply_col_map(names(data_raw),
+                                           spec$likelihood$data_col_map)
     if (!all(obs_vars %in% names(data_raw)))
       .dynhr_abort(sprintf("obs_vars not found in data: %s",
                            paste(setdiff(obs_vars, names(data_raw)), collapse = ", ")),
@@ -699,6 +704,11 @@ run_estimation <- function(spec) {
     data <- as.matrix(data_raw[, obs_vars])
   }
   if (is.null(colnames(data))) colnames(data) <- obs_vars
+  ## data_col_map renames the columns of a matrix too, not only of a CSV
+  ## (validate_spec() has refused an entry that renames nothing)
+  map <- spec$likelihood$data_col_map
+  if (!is.null(spec$data$value) && !is.null(map))
+    colnames(data) <- .spec_apply_col_map(colnames(data), map)
   lik <- spec$likelihood
   if (lik$first_obs > 1L || !is.null(lik$nobs)) {
     last <- if (is.null(lik$nobs)) nrow(data) else lik$first_obs + lik$nobs - 1L

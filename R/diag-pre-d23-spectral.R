@@ -477,14 +477,21 @@ d23_spectral_identification_impl <- function(dr,
 ## compiled model. Re-solves the steady state and the first-order solution at
 ## theta and re-derives Sigma_e from params (so estimated `stderr` entries
 ## move the spectrum). Returns NULL where the model does not solve.
-.d23_state_space_solve_fn <- function(model, compiled, obs_names) {
+## `params` is the point the caller evaluates at: theta (the parameters being
+## differentiated) goes on top of it, and it on top of the calibration.
+.d23_state_space_solve_fn <- function(model, compiled, obs_names,
+                                      params = NULL) {
   if (is.null(compiled$lead_lag_incidence) &&
       !is.null(compiled$model$lead_lag_incidence))
     compiled$lead_lag_incidence <- compiled$model$lead_lag_incidence
   sys_cache <- cache_system_structure(compiled)
+  ## an aggregate is not observed every period, as the spectrum assumes
+  if (!is.null(model$obs_aggregation)) return(function(theta) NULL)
   state <- new.env(parent = emptyenv())
   state$ss_warm <- NULL
   function(theta) {
+    if (!is.null(params))
+      theta <- apply_theta_to_params(model, theta, params)
     sol <- .solve_dr_for_theta(model, compiled, sys_cache, theta, state,
                                lik_init = "diffuse")
     if (is.null(sol)) return(NULL)

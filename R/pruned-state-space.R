@@ -190,6 +190,14 @@ pruned_ss_moments <- function(pss, n_ar = 5L) {
     compute_third_cumulant(pss$dr, pss$model)$skewness,
     error = function(e) .dynhr_reraise_bug(e, NULL)
   )
+  if (is.null(skewness) &&
+      !is.null(.cumulant_shock_skew(pss$model, pss$exo_names, pss$params,
+                                    pss$Sigma_e)))
+    .dynhr_warn("pruned_ss_moments: the model has skewed shocks. $skewness is ",
+                "NULL and the second moments treat the shocks as Gaussian: ",
+                "exact order-2 moments are not implemented for skewed shocks. ",
+                "Simulate the model instead (simulate_model()).",
+                class = "dynhr_warning_skew_moments")
 
   list(
     mean      = mn,
@@ -807,7 +815,7 @@ make_log_posterior_pruned <- function(model, data, prior_spec, obs_vars,
   ## the BK check, and a system prior that is added to $logpost WITHOUT
   ## folding into $logprior (mode "extra") against dr2 and the pruned
   ## Sigma_e -- all pinned by test-posterior-closure-parity.R.
-  .make_posterior_closure(
+  lp <- .make_posterior_closure(
     model, data, prior_spec, obs_vars, compiled,
     solve_fn = function(model, compiled, sys_cache, ss, params, theta) {
       s1 <- .posterior_solve1(model, compiled, sys_cache, ss, params, "none")
@@ -836,6 +844,8 @@ make_log_posterior_pruned <- function(model, data, prior_spec, obs_vars,
     warm_retry        = FALSE,
     system_prior      = system_priors,
     system_prior_mode = "extra")
+  attr(lp, "grad_args") <- list(pruned_order = 2L)
+  lp
 }
 
 

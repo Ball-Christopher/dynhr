@@ -17,7 +17,8 @@ A data.frame with columns \code{var} (character), \code{horizon}
     \item{\code{attr(., "type")}}{Consensus type (\code{"unanticipated"} or
       \code{"anticipated"}).}
     \item{\code{attr(., "method")}}{Consensus method (\code{"hard"} or
-      \code{"soft"}).}
+      \code{"soft"}; \code{"soft"} as soon as one entry is soft, with
+      \code{stderr = NA} on the hard entries, which stay exact).}
   }
   Returns an empty data.frame (zero rows) with default type/method if the
   plan has no condition entries.

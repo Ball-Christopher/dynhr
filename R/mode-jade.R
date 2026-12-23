@@ -31,9 +31,12 @@ jade_optimize <- function(fn, par, lower = -Inf, upper = Inf,
   if (length(upper) == 1) upper <- rep(upper, n)
   if (is.null(NP)) NP <- max(20, 5 * n)
 
+  ## as in the other stages: an undefined point is a very bad one. NaN here
+  ## stopped the selection step ("missing value where TRUE/FALSE needed").
   fn_safe <- function(x) {
     names(x) <- par_names
-    fn(x)
+    val <- fn(x)
+    if (!is.finite(val)) 1e20 else val
   }
 
   pop <- matrix(0, n, NP)
@@ -153,6 +156,7 @@ jade_optimize <- function(fn, par, lower = -Inf, upper = Inf,
     }
 
     f_hist <- c(f_hist, best_val)
+    if (best_val >= 1e20) next
     if (length(f_hist) > 20) {
       recent <- tail(f_hist, 20)
       if (max(recent) - min(recent) < tol_f) { converged <- TRUE; break }
@@ -164,6 +168,8 @@ jade_optimize <- function(fn, par, lower = -Inf, upper = Inf,
   if (!is.null(pb)) cli::cli_progress_done(id = pb)
 
   names(best_par) <- par_names
+  ## a population that never left the undefined region has not converged
+  if (!(best_val < 1e20)) converged <- FALSE
   list(par = best_par, value = best_val,
        convergence = as.integer(!converged),
        iterations = gen,

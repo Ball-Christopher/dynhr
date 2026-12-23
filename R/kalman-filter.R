@@ -837,6 +837,17 @@
 }
 
 
+### Steady-state lock, seen from the observables (run after
+### max|dP| < ss_tol * max|P| has passed, which is relative to the largest
+### state variance only): every entry of Z dP Z', the change still to come in
+### F, against sqrt(F_ii F_jj). `F_diag` is diag(F_t). Mirrors kf_lock_obs()
+### in src/kalman_ss.cpp.
+.kf_lock_obs <- function(dP, ZZ, F_diag, ss_tol) {
+  d <- ZZ %*% dP %*% t(ZZ)
+  sc <- sqrt(abs(F_diag))
+  isTRUE(all(abs(d) <= ss_tol * tcrossprod(sc)))
+}
+
 ### -- Numerically singular F: chol() succeeding is NOT the test -------------
 ###
 ### A Cholesky factorisation can succeed on a matrix that is singular to
@@ -1025,6 +1036,22 @@
 }
 
 
+## The measurement-error floor detector for one variance per observable.
+## Measuring observable i in units of sqrt(me_i) turns diag(me) into the
+## identity, so that variances in different units are never compared: the
+## inflation is then 1 + 1 / (smallest eigenvalue of the rescaled F). A
+## noise-free observable is given a large weight, which conditions on it.
+.kf_me_floor_ratio_vec <- function(TT, ZZ, QQ, HH, SS, Sxi0, me_vec) {
+  w <- 1 / sqrt(me_vec)
+  free <- me_vec == 0
+  if (any(free)) {
+    f_ii <- rowSums((ZZ %*% Sxi0) * ZZ) + diag(HH)
+    w[free] <- 1e4 / sqrt(ifelse(f_ii[free] > 0, f_ii[free], 1))
+  }
+  .pruned_me_floor_ratio(TT, ZZ * w, QQ, HH * outer(w, w),
+                         sweep(SS, 2L, w, "*"), Sxi0, 1)
+}
+
 ### -- User-supplied initial condition (a0 / P0) ------------------------------
 ###
 ### Both entry points hard-coded a zero-mean state and a lik_init-derived P0,
@@ -1155,7 +1182,7 @@
     K      <- (TT %*% PZ + SS) %*% Fi
     P_new  <- tcrossprod(TT %*% P, TT) + QQ - tcrossprod(K %*% Ft, K)
     P_new  <- (P_new + t(P_new)) * 0.5
-    if (max(abs(P_new - P)) <
+    if (max(abs(P_new - P)) <=     # `<=`: all-zero P (no states)
         (if (relative) tol * max(abs(P_new), abs(QQ)) else tol)) {
       return(list(P = P_new, K = K, F = Ft, F_inv = Fi,
                   F_chol = Fc, log_det_F = 2 * sum(log(diag(Fc))),
@@ -1174,9 +1201,9 @@
 ### Partition the state space into a unit-root ("diffuse") subspace, spanned
 ### by the orthonormal columns A_inf, and its orthogonal complement A_star
 ### (the stationary subspace). The partition is obtained from the same
-### ordered-Schur decomposition used by .build_P0_Q2() in
-### R/backend-monolith.R: TT = U %*% Ts %*% t(U) with the unit-root block of
-### Ts (|diag| > 1 - ur_tol) swapped to the leading nunit x nunit block.
+### reordered Schur decomposition of .unit_root_split() in
+### R/backend-monolith.R: TT = U %*% Ts %*% t(U) with the unit-root blocks of
+### Ts (modulus within ur_tol of 1) moved to the leading nunit x nunit block.
 ###
 ###   P_inf_0  = A_inf  %*% t(A_inf)                  (= U[,1:nunit] U[,1:nunit]')
 ###   P_star_0 = solve the stable-block Lyapunov equation in the rotated
@@ -1187,26 +1214,10 @@
 ### (the diffuse path degenerates immediately: P_inf == 0).
 .kf_diffuse_P0 <- function(TT, QQ, ur_tol = 1e-6) {
   n <- nrow(TT)
-  schur <- Matrix::Schur(Matrix::Matrix(TT, sparse = FALSE))
-  Ts <- as.matrix(schur@T)
-  Qs <- as.matrix(schur@Q)
-
-  ## Push unit-root blocks (|diag| > 1 - ur_tol) to the leading block,
-  ## mirroring .build_P0_Q2()'s swap logic.
-  ur_target <- 0L
-  for (i in seq_len(n)) {
-    if (abs(abs(diag(Ts)[i]) - 1) < ur_tol) {
-      j <- i
-      while (j > ur_target + 1L) {
-        sw <- .swap_schur_11(Ts, Qs, j - 1L)
-        Ts <- sw$T; Qs <- sw$Q
-        j <- j - 1L
-      }
-      ur_target <- ur_target + 1L
-    }
-  }
-  nunit <- ur_target
-  U <- Qs
+  split <- .unit_root_split(TT, ur_tol)
+  Ts <- split$T
+  U  <- split$U
+  nunit <- split$nunit
 
   P_inf <- matrix(0, n, n)
   if (nunit > 0L) {
@@ -1740,8 +1751,7 @@
 #' \code{"stationary"} initialises \code{P0} via the discrete Lyapunov
 #' equation (\code{solve_lyapunov(TT, QQ)}); this is the historical default
 #' and is only valid when \code{TT} is stable (spectral radius < 1). On a
-#' unit-root \code{TT} it returns a \code{NaN} \code{P0} and the filter
-#' fails. \code{"diffuse"} implements the exact diffuse initialization of
+#' unit-root \code{TT} the filter stops with an error. \code{"diffuse"} implements the exact diffuse initialization of
 #' Koopman & Durbin (2003) and Durbin & Koopman (2012, ch. 5): the unit-root
 #' subspace gets an (improper, infinite-variance) diffuse prior handled
 #' analytically via a separate \code{P_inf} recursion, with no arbitrary
@@ -1753,23 +1763,19 @@
 #' constant (it shifts the LEVEL of the log-likelihood but not differences
 #' between parameter draws at the same \code{kappa}). \strong{Do not mix
 #' \code{lik_init} settings within a marginal-likelihood comparison.}
-#' \code{"auto"} (the default) chooses the cheapest \emph{valid} init by
-#' letting the stationary Lyapunov solve decide. It inspects the eigenvalues
-#' of \code{TT}: with all \code{|lambda| <= 1 - 1e-6} it uses
-#' \code{"stationary"} directly. When a (near-)unit root is present it
-#' \emph{attempts} \code{solve_lyapunov(TT, QQ)} and uses \code{"stationary"}
-#' whenever the result is a valid covariance (finite and positive
-#' semi-definite), falling back to \code{"diffuse"} only when the solve
-#' genuinely fails (a \code{NaN}/non-PSD \code{P0}, i.e. a true unit or
-#' explosive root such as a random-walk trend at \code{rho == 1}). This
-#' matters for performance \emph{and} accuracy: a root in
-#' \code{[1 - 1e-6, 1)} is still stationary, so \code{"stationary"} is both
-#' the exact likelihood (the process really is stationary) and far cheaper
-#' than the per-step exact-diffuse phase (~10 ms vs ~500-800 ms/eval on a
-#' medium model). Near-unit-root mode-finding and MCMC sample the
-#' feasibility boundary heavily, so this is the difference between a
-#' tractable and an intractable run. The stationary \code{P0} computed
-#' during resolution is cached and reused (no second Lyapunov solve).
+#' \code{"auto"} (the default) uses \code{"diffuse"} when \code{TT} has a
+#' unit root and \code{"stationary"} otherwise. An eigenvalue within
+#' \code{1e-10} of the unit circle counts as a unit root: a unit root computed
+#' in floating point can come out just below one, where the Lyapunov solve
+#' still returns a (meaningless, huge) covariance. \code{"stationary"}
+#' refuses such a root. A unit root that no shock moves (a constant, or a trend
+#' whose shock has zero variance) has a stationary covariance, zero, so
+#' \code{"auto"} keeps it at its steady state; use \code{"diffuse"} or
+#' \code{"fixed_unknown"} when its level is unknown.
+#' Near-unit roots further away, such as 0.999 or
+#' 0.99999, are stationary: that is their exact likelihood and far cheaper than
+#' the per-step exact-diffuse phase. The smoother, the Student-t filter and the
+#' gradient kernels apply the same rule.
 #' \strong{Note:} \code{"auto"} is therefore \emph{not} bit-identical to a
 #' forced \code{lik_init = "diffuse"} on near-unit-root models -- it returns
 #' the (correct) stationary likelihood there. To force the exact-diffuse
@@ -2095,6 +2101,9 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
   n_state   <- length(state_idx)
   n_exo     <- length(exo)
   n_obs     <- length(obs_vars)
+  if (n_obs == 0L)
+    .dynhr_abort("kalman_filter: `obs_vars` is empty; name at least one ",
+                 "observed variable.", class = "dynhr_error_invalid_argument")
   if (anyDuplicated(obs_vars))
     .dynhr_abort("kalman_filter: `obs_vars` lists ",
                  paste(unique(obs_vars[duplicated(obs_vars)]), collapse = ", "),
@@ -2150,6 +2159,18 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
     d <- d * mf$scale
   }
 
+  ## A model with no lags has no state. The recursions (and the kernels) need
+  ## at least one, so carry a state that is identically zero and drop it from
+  ## everything reported (in .kf_result()).
+  no_states <- n_state == 0L
+  if (no_states) {
+    TT <- matrix(0, 1L, 1L)
+    RR <- matrix(0, 1L, n_exo)
+    ZZ <- matrix(0, n_obs, 1L)
+    state_names_out <- ".none"
+    n_state <- 1L
+  }
+
   ## -- User-supplied initial condition -----------------------------------
   ## Validated here, once TT/n_state/state_names_out are final (the
   ## mixed-frequency augmentation above adds states, so a0/P0 must cover them
@@ -2198,9 +2219,8 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
   ## an unchanged system cost only the Lyapunov solve + a hash (the
   ## un-memoized Riccati was ~13x a small-model KF sweep; kf_rbc_standard
   ## perf-gate regression, 2026-08-05).
-  ## A per-observable vector is checked at its LARGEST entry: the inflation
-  ## of the smallest eigenvalue by diag(me) is at most 1 + max(me) / e_min, so
-  ## this is the conservative (warn-if-possibly-dominant) bound.
+  ## A per-observable vector is compared observable by observable in units of
+  ## its own noise, see .kf_me_floor_ratio_vec().
   ## The Lyapunov solve is kept (P0_lyap) and reused as the stationary initial
   ## covariance below -- it is the same solve_lyapunov(TT, QQ), so the filter
   ## no longer pays for it twice on a call that runs this check.
@@ -2210,9 +2230,12 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
     Sxi0_chk <- tryCatch(solve_lyapunov(TT, QQ), error = function(e) NULL)
     P0_lyap  <- Sxi0_chk
     if (!is.null(Sxi0_chk) && all(is.finite(Sxi0_chk))) {
-      .warn_me_floor_lock(
-        .pruned_me_floor_ratio(TT, ZZ, QQ, HH, SS, Sxi0_chk, me_chk),
-        obs_vars, me_chk)
+      chk <- if (me_scalar) {
+        .pruned_me_floor_ratio(TT, ZZ, QQ, HH, SS, Sxi0_chk, me_chk)
+      } else {
+        .kf_me_floor_ratio_vec(TT, ZZ, QQ, HH, SS, Sxi0_chk, me_vec)
+      }
+      .warn_me_floor_lock(chk, obs_vars, me_chk)
     }
   }
 
@@ -2452,41 +2475,19 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
   }
 
   ## -- Resolve lik_init = "auto" --------------------------------------
-  ## Inspect the eigenvalues of TT. Roots well inside the unit circle => the
-  ## stationary init (P0 from solve_lyapunov) is exact and fast, so use it.
-  ##
-  ## For roots within 1e-6 of the unit circle the eigenvalue test alone is too
-  ## conservative: solve_lyapunov(TT, QQ) only actually DIVERGES (NaN P0) for
-  ## roots AT/ABOVE 1. For roots in [1-1e-6, 1) the stationary variance is large
-  ## but FINITE, and the stationary filter is both the EXACT likelihood (the
-  ## process really is stationary) AND ~50x cheaper than the per-step exact-
-  ## diffuse phase. Near-unit-root mode-finding/MCMC samples the feasibility
-  ## boundary heavily, so eagerly picking "diffuse" there dominated wall time
-  ## (~700 ms/eval vs ~11 ms). So: when a near-unit root is present, let the
-  ## Lyapunov solve DECIDE -- use stationary when it converges (reusing the P0
-  ## below), and fall back to the exact-diffuse init only when it genuinely
-  ## fails (true unit/explosive root, e.g. a random-walk trend at rho == 1).
+  ## Stationary init (P0 from solve_lyapunov, exact and fast -- also for near-
+  ## unit roots, where it is far cheaper than the per-step diffuse phase) unless
+  ## TT has a unit root, then the exact-diffuse init. The rule, shared with the
+  ## smoother, the Student-t filter and the gradient kernels, is
+  ## .kf_stationary_P0(): a root within .UNIT_ROOT_MARGIN of the unit circle is
+  ## a unit root however the Lyapunov solve comes out.
   P0_auto <- NULL
   if (lik_init == "auto") {
-    ## symmetric = FALSE skips R's isSymmetric()/all.equal() probe (TT is the
-    ## non-symmetric state transition); only Mod() of the eigenvalues is used,
-    ## so the result is identical. Profiled at ~6-8% of an RWMH draw.
-    ## The solve that produced `dr` already knows the radius of exactly this
-    ## block (kept on the rule, validated by identity); .state_radius() only
-    ## runs the eigen() when it does not, e.g. a hand-built or augmented TT.
-    tt_radius <- .state_radius(TT, dr)
-    if (tt_radius > 1 - 1e-6) {
-      P0_auto <- if (!is.null(P0_lyap)) P0_lyap
-                 else tryCatch(solve_lyapunov(TT, QQ), error = function(e) NULL)
-      ## Accept the stationary init only if P0 is finite AND a valid covariance
-      ## (PSD). A genuine unit root => NaN P0; an explosive root (|lambda| > 1,
-      ## which a BK-satisfying dr never produces, but guard anyway) => a finite
-      ## but NON-PSD P0 (negative variance). Both must fall back to diffuse.
-      ok_stat <- .kf_stationary_P0_ok(P0_auto)
-      lik_init <- if (ok_stat) "stationary" else "diffuse"
-      if (lik_init == "diffuse") P0_auto <- NULL   # not reusable on the diffuse path
-    } else {
-      lik_init <- "stationary"
+    lik_init <- "stationary"
+    ## Away from the unit circle the P0 is solved where it is used.
+    if (.state_radius(TT, dr) > 1 - 1e-6) {
+      P0_auto <- .kf_stationary_P0(TT, QQ, dr, P0 = P0_lyap)
+      if (is.null(P0_auto)) lik_init <- "diffuse"
     }
   }
   ## has_shock_scale + "diffuse" (passed literally, or "auto" resolved to it
@@ -2513,10 +2514,7 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
   if (lik_init_orig %in% c("diffuse", "kappa") &&
       !(has_missing && lik_init_orig == "diffuse") &&
       method_orig %in% c("standard", "dare", "chandrasekhar", "reference")) {
-    has_unit_roots <- if (exists("tt_radius"))   # reuse from "auto" branch
-      tt_radius > 1 - 1e-6
-    else
-      .state_radius(TT, dr) > 1 - 1e-6
+    has_unit_roots <- .state_radius(TT, dr) > 1 - 1e-6
     if (has_unit_roots) {
       .dynhr_warn("kalman_filter: unit-root model detected with method = \"",
               method, "\". ",
@@ -2791,6 +2789,14 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
     if (!is.null(final_cov)) {
       final_cov <- as.matrix(final_cov)
       dimnames(final_cov) <- list(state_names_out, state_names_out)
+    }
+    if (no_states) {
+      if (!is.null(filtered_states)) {
+        filtered_states  <- filtered_states[, 0L, drop = FALSE]
+        predicted_states <- predicted_states[, 0L, drop = FALSE]
+      }
+      if (!is.null(final_state)) final_state <- numeric(0)
+      if (!is.null(final_cov)) final_cov <- matrix(0, 0L, 0L)
     }
     routes <- route_log
     ## `fallback` is one row, or several: a singularity fallback into the
@@ -3512,7 +3518,8 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
       ## as in the standard filter's lock.
       dP_ch <- tcrossprod(WM, W)
       P_ch  <- P_ch + dP_ch
-      if (t > 1L && max(abs(dP_ch)) < ss_tol * max(abs(P_ch))) {
+      if (t > 1L && max(abs(dP_ch)) < ss_tol * max(abs(P_ch)) &&
+          .kf_lock_obs(dP_ch, ZZ, diag(as.matrix(F_mat)), ss_tol)) {
         ch_ss_step  <- t
         ll_ss_const <- ll_const - 0.5 * log_det_F
         tail_start  <- t + 1L
@@ -3800,7 +3807,10 @@ kalman_filter <- function(data, dr, model, params, obs_vars,
         ## large-scale one. Mirrored in kalman_standard_loop_cpp() and the
         ## Chandrasekhar recursion, which lock at the same period.
         if (!has_me_extra && !has_shock_scale && t > 1L &&
-            max(abs(step$P - P)) < ss_tol * max(abs(step$P))) {
+            max(abs(step$P - P)) < ss_tol * max(abs(step$P)) &&
+            .kf_lock_obs(step$P - P, ZZ,
+                          rowSums((ZZ %*% P) * ZZ) + diag(as.matrix(HH + me_diag)),
+                          ss_tol)) {
           ss_reached   <- TRUE
           K_ss         <- step$K; F_inv_ss <- step$F_inv
           log_det_F_ss <- step$log_det_F

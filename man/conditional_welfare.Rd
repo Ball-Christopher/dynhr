@@ -15,15 +15,17 @@ conditional_welfare(
   method = c("auto", "stochastic", "deterministic", "analytic"),
   seed = NULL,
   n_mc_draws = 500L,
-  ...
+  ...,
+  discount = NULL
 )
 }
 \arguments{
 \item{result}{A policy result object (\code{dynhr_ramsey_result},
 \code{dynhr_ramsey_result2}, \code{dynhr_nn1_result}).}
 
-\item{initial_state}{Named numeric vector of initial state values. If
-\code{NULL}, uses the steady state (returns steady-state welfare).}
+\item{initial_state}{Named numeric vector of initial state values (levels),
+named by variables of the decision rules; others are at their steady
+state.  \code{NULL} is the steady state.}
 
 \item{model}{Optional \code{dynhr_mod}.}
 
@@ -55,6 +57,10 @@ state is always restored.}
 cost of runtime.}
 
 \item{...}{Additional arguments passed to methods.}
+
+\item{discount}{Discount factor. \code{NULL} (default) takes it from
+\code{result}; it is an error when the result carries none or a
+different one.}
 }
 \value{
 A list with class \code{dynhr_conditional_welfare} containing:
@@ -62,47 +68,54 @@ A list with class \code{dynhr_conditional_welfare} containing:
     \item{welfare}{Conditional welfare value.}
     \item{initial_state}{The initial state vector used (levels).}
     \item{steady_welfare}{Welfare at the steady state.}
-    \item{gap_vs_steady}{State-dependent welfare correction
-      \eqn{V(s_0) - W_{ss}}.}
+    \item{gap_vs_steady}{The part of \code{welfare - steady_welfare}
+      that depends on \eqn{s_0}.}
+    \item{future_shocks}{The expected effect of the shocks from period 1
+      on (zero for \code{method = "deterministic"}).}
     \item{method}{Computation method.}
     \item{dr_order}{Order of decision rules.}
   }
 }
 \description{
-Computes the expected discounted sum of future utility conditional on
-the economy starting from a given initial state vector \eqn{s_0}.
+Computes the expected discounted sum of utility
+\eqn{W(s_0) = E[\sum_{t \ge 1} \beta^{t-1} U(y_t) | s_0]}, where
+\eqn{s_0} is the state at the end of period 0 and the shocks from period 1
+on are unknown.
 }
 \details{
-For first-order (LQ) approximations the state-dependent part is computed in
-closed form (Schmitt-Grohe & Uribe):
-\deqn{V(s_0) = W_{ss} + g' C (I - \beta A)^{-1} s_0 + \tfrac12 s_0' P s_0,}
-where \eqn{A = ghx[state,]}, \eqn{C = ghx}, \eqn{g} and \eqn{H} are the
-gradient and Hessian of the objective at the steady state, and \eqn{P}
-solves the discounted Lyapunov equation \eqn{P = C'HC + \beta A' P A}. The
-(\eqn{s_0}-independent) stochastic-volatility term cancels in the reported
-\code{gap_vs_steady}, so the correction is exact for a quadratic objective
-and second-order accurate otherwise.
+For first-order rules it is computed in closed form (Schmitt-Grohe & Uribe):
+with \eqn{s_t = A s_{t-1} + B e_t}, \eqn{y_t = C s_{t-1} + D e_t},
+\deqn{W(s_0) = W_{ss} + g' C (I - \beta A)^{-1} s_0 + \tfrac12 s_0' P s_0
+  + \frac{tr(\Sigma (D'HD + \beta B'PB))}{2(1-\beta)},}
+where \eqn{g} and \eqn{H} are the gradient and Hessian of the objective at
+the steady state and \eqn{P = C'HC + \beta A' P A}.  It is exact for a
+linear model and a quadratic objective, and its average over the stationary
+distribution of \eqn{s_0} is then the unconditional welfare.  Where the
+objective has a non-zero gradient at the steady state or the model is
+nonlinear, first-order rules miss second-order terms: use order 2.
+\code{gap_vs_steady} is the part that depends on \eqn{s_0},
+\eqn{g' C (I - \beta A)^{-1} s_0 + s_0' P s_0 / 2}; the effect of the
+future shocks is reported in \code{future_shocks}.
 
-For second-order rules, the deterministic (zero-shock) path misses the
-s0-dependent conditional volatility from the bilinear
-\eqn{h_{xu}(\varepsilon \otimes x^1)} term (whose variance scales with
-\eqn{\|h_x^t s_0\|^2}).  Two methods capture it:
+For a \code{\link{ramsey_model}} or \code{\link{ramsey_nn1}} result the
+lagged multipliers start at zero (the planner commits today) unless
+\code{initial_state} gives them.  Pass their steady-state values for the
+timeless perspective.
+
+For second-order rules two methods are available:
 \itemize{
-  \item \code{"analytic"} (the default for order-2 rules) — a fast,
-    deterministic second-order Taylor expansion of the objective around the
-    s0-conditional mean path, using the EXACT conditional moments of the
-    pruned second-order output (mean \eqn{m_t} and covariance
-    \eqn{\Sigma_t}): \eqn{E[W|s_0] = \sum_t \beta^{t-1}\{f(m_t) +
-    \tfrac12\,\mathrm{tr}(H_f \Sigma_t)\}}.  EXACT for a quadratic objective
-    (constant \eqn{H_f}), second-order accurate otherwise.  No Monte Carlo.
+  \item \code{"analytic"} (the default) — a deterministic second-order
+    Taylor expansion of the objective around the s0-conditional mean path,
+    using the exact conditional moments of the pruned second-order output:
+    \eqn{E[W|s_0] = \sum_t \beta^{t-1}\{f(m_t) +
+    \tfrac12\,\mathrm{tr}(H_f \Sigma_t)\}}.  Exact for a quadratic
+    objective.
   \item \code{"stochastic"} — a fixed-seed Monte-Carlo average over
-    \code{n_mc_draws} replications from \eqn{s_0} minus the same from
-    \eqn{s_0 = 0}.  Exact for any objective up to MC noise; the caller's RNG
-    state is saved/restored.  Use it when the objective is strongly
-    non-quadratic.
+    \code{n_mc_draws} replications from \eqn{s_0}; the caller's RNG state
+    is saved and restored.
 }
-Pass \code{method = "deterministic"} for the old zero-shock path (fast but
-biased for order-2 rules with non-trivial \eqn{h_{xu}}).
+\code{method = "deterministic"} follows the zero-shock path from \eqn{s_0}
+and leaves the future shocks out.
 }
 \examples{
 \dontrun{

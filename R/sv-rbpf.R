@@ -421,6 +421,8 @@ make_log_posterior_sv_rbpf <- function(model, data, prior_spec, obs_vars,
          "Declare a stochastic_volatility block or pass one via the ",
          "'stochastic_volatility' argument.", call. = FALSE)
 
+  .refuse_shock_skew(model, NULL, prior_spec$name, "make_log_posterior_sv_rbpf")
+
   ## A per-observable vector: refused with a classed error; an all-equal
   ## vector is the scalar.
   if (length(me_variance) > 1L)
@@ -495,6 +497,7 @@ make_log_posterior_sv_rbpf <- function(model, data, prior_spec, obs_vars,
       DD <- dr$ghu[obs_idx,   , drop = FALSE]
       d  <- dr$ys[obs_vars]
       Sigma_e <- .get_shock_cov(model, exo, params)
+      .refuse_shock_skew(model, params, NULL, "make_log_posterior_sv_rbpf")
 
       ## ---- Resolve SV spec against dr shock order + params ----------------
       sv_idx <- .sv_shock_index(sv_spec, exo)

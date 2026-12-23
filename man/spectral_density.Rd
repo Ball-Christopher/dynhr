@@ -12,7 +12,8 @@ spectral_density(ss, omega, me_variance = 0, normalise = c("2pi", "density"))
 
 \item{omega}{A single angular frequency in \eqn{(0, \pi]}.}
 
-\item{me_variance}{Non-negative scalar; added to the diagonal of \eqn{S}
+\item{me_variance}{Non-negative scalar, or one value per observable
+(matched by name); added to the diagonal of \eqn{S}
 as measurement-error variance (before any
 \code{normalise} scaling).}
 

@@ -163,31 +163,32 @@ solve_model <- function(mod_file,
   .vcat(sprintf("  converged=%s, iter=%d, max_res=%.2e\n",
                 ss$converged, ss$iterations, ss$max_residual))
 
-  # Parameters assigned INSIDE a steady_state_model block (e.g.
-  # `theta = lambda*w/n^xi;`) are computed during steady-state solving and
-  # returned in ss$params.  The dynamic Jacobian must see those updated values,
-  # not the stale calibrated defaults (e.g. `theta = 0; // set in SS`), or the
-  # perturbation will silently use wrong derivatives.  Adopt the SS-updated
-  # parameter vector when the steady-state solver supplied one; this is a no-op
-  # for models with no steady_state_model param assignments (ss$params is then
-  # identical to params, or NULL via the Newton/nleqslv path -> we keep params).
-  if (!is.null(ss$params))
-    params <- ss$params
+  # Parameters assigned inside a steady_state_model block replace the
+  # calibrated values from here on (Jacobian, Sigma_e, IRFs, moments).
+  params <- .params_at_ss(model, params, ss$params)
 
   # -------------------------------------------------------------------
   # Step 5: Perturbation
   # -------------------------------------------------------------------
   .vcat(sprintf("-- Step 4: Perturbation (order = %d) --\n", order))
   po <- perturbation_options
+  po_known <- c("Sigma_e", "h", "sigma3", "loglinear", "center")
+  if (length(po) && (is.null(names(po)) || !all(names(po) %in% po_known)))
+    .dynhr_abort("solve_model: `perturbation_options` takes the named entries ",
+                 paste(po_known, collapse = ", "), "; got ",
+                 paste(names(po) %||% "unnamed entries", collapse = ", "), ".",
+                 class = "dynhr_error_bad_argument")
   dr <- solve_perturbation(
     model    = model,
     compiled = compiled,
-    ss       = ss$values,
+    ss       = ss,
     params   = params,
     order    = order,
     Sigma_e  = Sigma_e %||% po$Sigma_e,
     h        = po$h,
     sigma3   = po$sigma3,
+    loglinear = po$loglinear %||% FALSE,
+    center   = po$center,
     verbose  = verbose
   )
   .vcat(sprintf("  BK satisfied=%s, n_stable=%d\n",
@@ -203,6 +204,11 @@ solve_model <- function(mod_file,
         "solve_model: a balanced-growth model (steady_options = list(growth ",
         "= TRUE) with non-zero growth) is solved at order 1 only.",
         class = "dynhr_error_growth_unsupported")
+    if (isTRUE(dr$loglinear))
+      .dynhr_abort(
+        "solve_model: loglinear = TRUE is not implemented for a ",
+        "balanced-growth model with non-zero growth.",
+        class = "dynhr_error_loglinear")
     dr$growth <- ss$growth
     model$balanced_growth <- TRUE
   }

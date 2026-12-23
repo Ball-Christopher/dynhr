@@ -344,7 +344,8 @@ hank_loglik_ar_grad <- function(data, ss, rho = NULL, sigma = NULL,
   ## construction, since .hank_stacked_loglik() evaluates the same expression
   ## on the same (ch, yk).
   data <- .hank_orient_data(data, ss, "hank_loglik_ar_grad")
-  me_sd <- .hank_me_sd(me_variance, "hank_loglik_ar_grad")
+  me_sd <- .hank_me_sd(me_variance, "hank_loglik_ar_grad",
+                       .hank_obs_names(ss), ncol(data))
   prep <- .hank_ar_prepare(data, ss, rho = rho, sigma = sigma, me_sd = me_sd,
                            q = q, check_boundary = check_boundary,
                            boundary_tol = boundary_tol, cache = cache)
@@ -747,6 +748,8 @@ make_posterior_grad_hank_ar <- function(model, data, obs_vars, q = NULL,
   ## T x n_obs (rows are periods), resolved ONCE at build time: inside the
   ## per-draw tryCatch a refusal would be scored as an infeasible draw.
   data <- .hank_orient_data(data, obs_vars, "make_posterior_grad_hank_ar")
+  me_variance <- .hank_me_variance(me_variance, "make_posterior_grad_hank_ar",
+                                   obs_vars)
   rep_named <- function(x, nm) {
     if (is.null(names(x))) stats::setNames(rep(x, length.out = length(nm)), nm)
     else x[nm]

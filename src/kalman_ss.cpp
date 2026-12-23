@@ -16,6 +16,25 @@
 using Rcpp::List;
 using Rcpp::_;
 
+// Steady-state lock, seen from the observables. The callers' first test
+// max|dP| < ss_tol * max|P| is relative to the LARGEST state variance, so a
+// persistent block in small units was frozen long before it had converged.
+// This second test (run only once the first passes) holds every entry of
+// ZZ dP ZZ', the change still to come in F, against sqrt(F_ii F_jj). It does
+// not depend on the units of any observable or state, and states whose
+// variance decays to nothing cannot block the lock. External linkage: used by
+// kalman_struct.cpp as well. Mirrors .kf_lock_obs() in R.
+bool kf_lock_obs(const arma::mat& Pn, const arma::mat& P, const arma::mat& ZZ,
+                 const arma::mat& Ft, double ss_tol) {
+  const arma::mat D = ZZ * (Pn - P) * ZZ.t();
+  const arma::vec sc = arma::sqrt(arma::abs(Ft.diag()));
+  for (arma::uword j = 0; j < D.n_cols; ++j)
+    for (arma::uword i = 0; i < D.n_rows; ++i)
+      if (!(std::abs(D(i, j)) <= ss_tol * sc[i] * sc[j])) return false;
+  return true;
+}
+
+
 // [[Rcpp::export]]
 List kalman_ss_loop_cpp(const arma::mat& Y_minus_d,
                         const arma::mat& ZZ,
@@ -210,7 +229,8 @@ List kalman_standard_loop_cpp(const arma::mat& Y_minus_d,
       s = s_n;
       // RELATIVE lock, as in the R loop (kalman_filter): an absolute ss_tol
       // froze the gain at t = 2 on a model whose P is ~1e-15.
-      if (t > 0 && arma::abs(P_n - P).max() < ss_tol * arma::abs(P_n).max()) {
+      if (t > 0 && arma::abs(P_n - P).max() < ss_tol * arma::abs(P_n).max() &&
+          kf_lock_obs(P_n, P, ZZ, Ft, ss_tol)) {
         ss_reached  = true;
         K_ss        = K;
         F_inv_ss    = Fi;
@@ -533,7 +553,8 @@ List kalman_standard_general_loop_cpp(const arma::mat& Y_minus_d,
     }
     s = s_n;
     if (!has_mx && !has_sc && t > 0 &&
-        arma::abs(P_n - P).max() < ss_tol * arma::abs(P_n).max()) {
+        arma::abs(P_n - P).max() < ss_tol * arma::abs(P_n).max() &&
+        kf_lock_obs(P_n, P, ZZ, Ft, ss_tol)) {
       ss_reached  = true;
       K_ss        = K;
       F_inv_ss    = Fi;

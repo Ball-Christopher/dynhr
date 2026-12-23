@@ -8,7 +8,7 @@ pf_newton_solve(
   compiled,
   y0,
   y_ss,
-  shock_path,
+  shock_path = NULL,
   params,
   obc_specs = list(),
   max_iter = 50L,
@@ -16,7 +16,8 @@ pf_newton_solve(
   max_regime_iter = 30L,
   step_size = 1,
   method = c("auto", "sparse", "dense"),
-  verbose = FALSE
+  verbose = FALSE,
+  n_periods = 100L
 )
 }
 \arguments{
@@ -32,7 +33,10 @@ periods). Named columns must be shocks of the model
 (varexo_names); missing shocks are zero. An unnamed
 matrix must have exactly n_exo columns (an unnamed
 n_exo x T or square matrix is an error; a matrix named
-by shock on its ROWS is transposed with a message).}
+by shock on its ROWS is transposed with a message).
+NULL (default): \code{n_periods} of the path the .mod file
+describes, as in \code{\link{perfect_foresight_solve}}; an
+explicit path wins.}
 
 \item{params}{Named numeric parameter vector.}
 
@@ -64,11 +68,15 @@ problems or strong nonlinearities).}
 
 \item{method}{Linear algebra method: \code{"auto"} (default — selects
 sparse when T*n_endo >= 100), \code{"sparse"} (always use
-dgCMatrix + Matrix::solve with LU reuse), or \code{"dense"}
+dgCMatrix + sparse LU, refactorised at every Newton
+iteration), or \code{"dense"}
 (original base::solve on a dense matrix).}
 
 \item{verbose}{Logical (default FALSE): print per-iteration Newton residuals
 and regime-switch progress (matches perfect_foresight_solve()).}
+
+\item{n_periods}{Number of periods when \code{shock_path} is NULL (default
+100).}
 }
 \value{
 List with:
@@ -79,6 +87,7 @@ List with:
     \item \code{irf} — T x n_endo deviation from steady state
     \item \code{converged} — Logical: TRUE if Newton converged on the final
       regime AND that regime satisfies complementarity in every period
+      (a warning is also raised when Newton does not converge)
     \item \code{n_iter} — Integer: Newton iterations on the final regime
     \item \code{endo_names} — Character: variable ordering of Y columns
   }

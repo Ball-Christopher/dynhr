@@ -143,8 +143,11 @@ run_smc_mirai <- function(
   ## .local_seed(): seeded for the whole run, and the caller's RNG stream is
   ## restored on exit (a bare set.seed() here used to overwrite it).
   .local_seed(seed_base)
-  theta_mat <- t(vapply(seq_len(n_particles), function(i) prior_sampler(),
-                        numeric(length(par_names))))
+  ## matrix(byrow) rather than t(vapply()): with ONE parameter vapply returns
+  ## a plain vector and t() made it 1 x N, so colnames<- then failed.
+  theta_mat <- matrix(vapply(seq_len(n_particles), function(i) prior_sampler(),
+                             numeric(length(par_names))),
+                      nrow = n_particles, byrow = TRUE)
   colnames(theta_mat) <- par_names
   d <- ncol(theta_mat)
 
@@ -174,9 +177,11 @@ run_smc_mirai <- function(
            envir = .ev_env)
   environment(eval_task) <- .ev_env
   ev <- mirai::mirai_map(seq_len(n_particles), eval_task)[]
+  .mirai_abort_task_errors(ev, "run_smc_mirai")
   log_liks <- vapply(ev, function(z) z[["loglik"]], numeric(1))
   log_pris <- vapply(ev, function(z) z[["logprior"]], numeric(1))
   log_phi  <- vapply(ev, function(z) z[["phi"]], numeric(1))
+  log_sys  <- vapply(ev, function(z) z[["log_sysprior"]], numeric(1))
   n_eval <- n_eval + n_particles
   n_valid <- sum(log_phi > ll_floor)
   if (verbose)
@@ -206,14 +211,17 @@ run_smc_mirai <- function(
     ## The bisection targets the ESS of the COMBINED weights (incoming
     ## log_w x increment); see .smc_next_lambda().
     adaptive_step <- is.null(lambda_schedule) || stage > length(lambda_schedule)
-    lambda_next <- if (!adaptive_step)
-      lambda_schedule[stage]
-    else .smc_next_lambda(log_phi, lambda_curr, ess_target, n_particles,
-                          log_w_prev = log_w)
-    lambda_next <- min(lambda_next, 1)
+    hard_out <- rep(FALSE, n_particles)
+    if (adaptive_step) {
+      st <- .smc_adaptive_step(log_phi, lambda_curr, ess_target, n_particles,
+                               log_w, -1e300, who = "run_smc_mirai")
+      lambda_next <- st$lambda_next
+      hard_out    <- st$infeasible
+    } else lambda_next <- min(lambda_schedule[stage], 1)
     dlambda <- lambda_next - lambda_curr
 
     inc_log_w <- dlambda * log_phi
+    inc_log_w[hard_out] <- -Inf   # hard support restriction (see dynhr_smc())
 
     # p(Y|M) contribution = sum_i W_prev_i * exp(inc_log_w_i), where W_prev are
     # the NORMALISED weights coming INTO this stage (reduces to the old
@@ -231,11 +239,12 @@ run_smc_mirai <- function(
 
     ## An adaptive step short of lambda = 1 put the combined ESS AT the
     ## target -- resample (see dynhr_smc()).
-    if (ess < ess_target * n_particles || (adaptive_step && lambda_next < 1)) {
+    if (ess < ess_target * n_particles || (adaptive_step && lambda_next < 1) ||
+          any(hard_out)) {
       idx <- .smc_systematic_resample(w_norm, n_particles)
       theta_mat <- theta_mat[idx, , drop = FALSE]
       log_liks  <- log_liks[idx]; log_pris <- log_pris[idx]
-      log_phi   <- log_phi[idx]
+      log_phi   <- log_phi[idx]; log_sys <- log_sys[idx]
       log_w     <- rep(0, n_particles)
       w_norm    <- rep(1 / n_particles, n_particles)
     }
@@ -261,12 +270,14 @@ run_smc_mirai <- function(
 
     ## All names referenced below (theta_mat, ll_vec, ...) are FREE variables in
     ## mutate_task and therefore passed through `...` of mirai_map.
+    sp_vec <- log_sys
     mutate_task <- function(i) {
       lpf <- get0(".worker_lp", envir = globalenv(), inherits = FALSE)
       RNGkind("Mersenne-Twister", "Inversion", "Rejection")
       set.seed(stage_seeds[i])
       theta_i <- theta_mat[i, ]; names(theta_i) <- par_names
       ll_i <- ll_vec[i]; lp_i <- lp_vec[i]; phi_i <- phi_vec[i]
+      sp_i <- sp_vec[i]
       tlp_i <- lp_i + lambda_next * phi_i
       acc <- 0L
       for (s in seq_len(n_mh_steps)) {
@@ -289,6 +300,7 @@ run_smc_mirai <- function(
         rp <- lpf(theta_prop)
         pp <- .smc_particle_parts(rp, -1e300, missing_prior = -Inf)
         ll_p <- pp[["loglik"]]; lp_p <- pp[["logprior"]]; phi_p <- pp[["phi"]]
+        sp_p <- pp[["log_sysprior"]]
         tlp_p <- lp_p + lambda_next * phi_p
         log_alpha <- tlp_p - tlp_i
         if (use_mixture) {
@@ -302,23 +314,26 @@ run_smc_mirai <- function(
         }
         if (is.finite(log_alpha) && log(runif(1)) < log_alpha) {
           theta_i <- theta_prop; ll_i <- ll_p; lp_i <- lp_p; phi_i <- phi_p
+          sp_i <- sp_p
           tlp_i <- tlp_p; acc <- acc + 1L
         }
       }
       list(theta = theta_i, loglik = ll_i, logprior = lp_i, phi = phi_i,
-           accepted = acc)
+           log_sysprior = sp_i, accepted = acc)
     }
     ## Sever env via a data-bound child of the dynhr namespace (see eval_task);
     ## note `scale` collides with base::scale, so the data binding is essential.
     .mut_env <- new.env(parent = asNamespace("dynhr"))
     list2env(list(theta_mat = theta_mat, ll_vec = log_liks, lp_vec = log_pris,
-                  phi_vec = log_phi, lambda_next = lambda_next, scale = scale, L_prop = L_prop,
+                  phi_vec = log_phi, sp_vec = sp_vec, lambda_next = lambda_next,
+                  scale = scale, L_prop = L_prop,
                   n_mh_steps = n_mh_steps, d = d, par_names = par_names,
                   stage_seeds = stage_seeds, use_mixture = use_mixture,
                   mixture_weights = mixture_weights, theta_bar = theta_bar,
                   chol_S = chol_S, chol_Dg = chol_Dg), envir = .mut_env)
     environment(mutate_task) <- .mut_env
     mut <- mirai::mirai_map(seq_len(n_particles), mutate_task)[]
+    .mirai_abort_task_errors(mut, "run_smc_mirai")
 
     n_acc <- 0L
     for (i in seq_len(n_particles)) {
@@ -326,6 +341,7 @@ run_smc_mirai <- function(
       log_liks[i]    <- mut[[i]]$loglik
       log_pris[i]    <- mut[[i]]$logprior
       log_phi[i]     <- mut[[i]]$phi
+      log_sys[i]     <- mut[[i]]$log_sysprior
       n_acc <- n_acc + mut[[i]]$accepted
     }
     n_eval <- n_eval + n_particles * n_mh_steps
@@ -357,6 +373,7 @@ run_smc_mirai <- function(
     log_liks         = log_liks,
     log_priors       = log_pris,
     log_phi          = log_phi,
+    log_sysprior     = log_sys,
     logpost_trace    = logpost_final,
     post_logpost     = logpost_final,
     log_marginal_lik = log_marginal,
@@ -372,6 +389,8 @@ run_smc_mirai <- function(
     elapsed_secs     = elapsed,
     sampler          = "smc"
   )
+  ## as dynhr_smc(): marginal_likelihoods() reads the prior from the result
+  out$prior_spec <- prior_spec
   bnds <- .smc_support_bounds(prior_spec, par_names)
   if (!is.null(bnds$lower)) {
     out$support_lower <- bnds$lower

@@ -22,10 +22,11 @@
 ##               y_sim[,t]   = gg$f0
 ##
 ## Stochastic extension (quadrature != NULL):
-##   Step 3a: the objective is E_t[f(x_t, y_t, x_{t+1}, y_{t+1})] = 0, where
-##   x_{t+1} = xp_cand + ETA %*% u, u ~ N(0, Sigma_e).  The expectation is
-##   approximated by a weighted sum over quadrature nodes u_k with weights w_k:
-##     obj = sum_k w_k * residuals_fn(dy(xp_cand + ETA*u_k, y, xt, yp(xp+ETA*u_k)))
+##   Step 3a: the objective is E_t[f] = 0 over next period's model shocks
+##   u ~ N(0, Sigma_e).  Today's values (xp, y) are known; next period's are
+##   yp_k = ghat(xp) + ghu[jump, ] u_k and xpp_k = hhat(xp) + ghu[state, ] u_k:
+##     obj = sum_k w_k * residuals_fn(dy(xp, y, xt, yp_k, xpp_k))
+##   ETA is only the loading of the SIMULATED shocks on the states.
 ##   The IFT Jacobian at the solution is similarly computed at the quadrature-
 ##   weighted mean (the deterministic node xp_sol, zero shock), which gives the
 ##   correct leading-order risk correction to O(sigma^2).
@@ -85,16 +86,20 @@
 #'       an (n_nodes x n_shock) matrix of shock vectors and \code{weights} is a
 #'       length-n_nodes vector summing to 1.}
 #'   }
-#'   Requires \code{Sigma_e} when \code{quadrature} is not a pre-built rule.
+#'   Requires \code{Sigma_e} (for a pre-built rule the nodes are the model's
+#'   shocks, in \code{dr$exo_names} order) and \code{dr$ghu}: the expectation
+#'   is over next period's model shocks, which enter next period's variables
+#'   through \code{ghu}; \code{ETA} plays no part in it.
 #'   ACCURACY NOTE: the stochastic version integrates the FIRST-ORDER local
 #'   policy over the shock nodes, so it captures the model's f-nonlinearity
 #'   \eqn{O(\sigma^2)} risk term but NOT the second-order policy-curvature
-#'   (\code{ghxx}/\code{ghuu}) part of the full risk correction.  Its
-#'   steady-state risk adjustment has the correct sign but is only a partial
-#'   fraction of the order-2 \code{ghss} correction (~1/3 in tests); full
-#'   second-order risk accuracy requires a second-order local policy in the
-#'   backward sweep (a future increment).
-#' @param Sigma_e    Shock covariance matrix (n_shock x n_shock).  Required
+#'   (\code{ghxx}/\code{ghuu}) part of the full risk correction: it can be
+#'   well away from the order-2 \code{ghss} correction.  Full second-order
+#'   risk accuracy requires a second-order local policy in the backward sweep
+#'   (a future increment).  The steady-state risk adjustment is found by the
+#'   backward sweep, so it needs a long enough \code{n_aux}.
+#' @param Sigma_e    Covariance matrix of the model's shocks (n_exo x n_exo;
+#'   dimnames, when given, are matched to \code{dr$exo_names}).  Required
 #'   when \code{quadrature} is non-NULL.  Typical usage:
 #'   \code{Sigma_e = diag(dr$se_estim^2)} or \code{Sigma_e = dr$Sigma_e}.
 #' @return A list with:
@@ -138,8 +143,17 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
       stop("'Sigma_e' (shock covariance matrix) must be supplied when ",
            "'quadrature' is non-NULL.")
     }
-    Sigma_e <- as.matrix(Sigma_e)
+    ## the model's shocks, in dr$exo_names order (matched by name)
+    if (is.null(dr$ghu))
+      stop("'dr' must carry 'ghu' when 'quadrature' is non-NULL.")
+    exo     <- dr$exo_names %||% colnames(dr$ghu)
+    Sigma_e <- .match_cov_by_name(Sigma_e, exo, "Sigma_e",
+                                  "dynamic_path_perturbation")
     q_spec  <- .dp_resolve_quadrature(quadrature, Sigma_e)
+    if (ncol(q_spec$nodes) != ncol(dr$ghu))
+      stop(sprintf(paste0(
+        "Dimension mismatch: the quadrature rule has %d shock columns but the ",
+        "model has %d shocks."), ncol(q_spec$nodes), ncol(dr$ghu)))
   }
 
   # Extract model structure
@@ -170,16 +184,24 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
   if (is.null(x_0)) {
     x_0 <- x_ss
   } else {
-    if (length(x_0) != nx) {
-      stop(sprintf("x_0 must have length %d (number of state variables: %s)",
-                   nx, paste(state_vars, collapse = ", ")))
-    }
-    if (is.null(names(x_0))) names(x_0) <- state_vars
+    ## by name when named, else one entry per state in dr$state_vars order
+    x_0 <- .match_by_name(x_0, state_vars, "x_0", "dynamic_path_perturbation")
   }
 
   # ---- Shock matrices ----------------------------------------------------
   n_shk <- if (!is.null(ETA)) ncol(ETA) else 0L
   if (is.null(ETA))    ETA    <- matrix(0, nx, 0L)
+  if (nrow(ETA) != nx)
+    stop(sprintf("ETA must have %d rows (the state variables: %s)", nx,
+                 paste(state_vars, collapse = ", ")))
+  ## rows named by state are matched by name
+  if (!is.null(rownames(ETA))) {
+    if (!setequal(rownames(ETA), state_vars))
+      .dynhr_abort("dynamic_path_perturbation: the row names of `ETA` must be ",
+                   "the state variables (", paste(state_vars, collapse = ", "),
+                   ").", class = "dynhr_error_names")
+    ETA <- ETA[state_vars, , drop = FALSE]
+  }
   ## `shocks` is T x n_shocks (rows = periods; R/time-orientation.R): columns
   ## named as colnames(ETA) when ETA has column names (names decide), else an
   ## unnamed matrix with exactly n_shocks columns. It may have fewer than T
@@ -220,7 +242,8 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
     }
 
     # 2. Initialize local policy at SS
-    gg <- list(df = gg_ss, x0 = x_ss, f0 = y_ss)
+    ## a column matrix even with no jump variables (every variable a state)
+    gg <- list(df = gg_ss, x0 = x_ss, f0 = matrix(y_ss, ncol = 1L))
     hh <- list(df = hh_ss, x0 = x_ss, f0 = x_ss)
 
     # 3. Backward sweep from xaux[:,n_aux] back to xaux[:,1]
@@ -251,6 +274,7 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
           xp_cand <- z[seq_len(nx)]
           y_cand  <- z[nx + seq_len(ny)]
           yp_cand <- gg$df %*% (xp_cand - gg$x0) + gg$f0
+          xpp_cand <- hh$df %*% (xp_cand - hh$x0) + hh$f0
           dy <- .dp_build_dy(
             xp  = xp_cand,
             y   = y_cand,
@@ -259,7 +283,8 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
             state_vars  = state_vars,
             jump_vars   = jump_vars,
             dyn_col_map = dyn_col_map,
-            ss          = ss
+            ss          = ss,
+            xpp         = as.numeric(xpp_cand)
           )
           as.numeric(residuals_fn(dy, params, ss))
         }
@@ -272,17 +297,11 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
         q_weights <- q_spec$weights  # n_nodes
         n_nodes   <- q_spec$n_nodes
 
-        # Verify ETA dimension matches quadrature shock dimension.
-        n_shock_q <- q_spec$n_shock
-        if (ncol(ETA) != n_shock_q) {
-          stop(sprintf(
-            "Dimension mismatch: ETA has %d columns (shocks) but Sigma_e has %d rows. ",
-            ncol(ETA), n_shock_q),
-            "Ensure ETA and Sigma_e refer to the same shock vector.")
-        }
-
-        # ETA_q: precomputed shifted nodes in state space (nx x n_nodes)
-        ETA_nodes <- ETA %*% t(q_nodes)   # nx x n_nodes (precomputed outside loop)
+        ## Response of the next period's states and jumps to its shocks
+        ## (n_endo x n_nodes), by the model's own impact matrix ghu.  The
+        ## current period's states and jumps are known and carry no node.
+        du_x <- dr$ghu[state_vars, , drop = FALSE] %*% t(q_nodes)
+        du_y <- dr$ghu[jump_vars,  , drop = FALSE] %*% t(q_nodes)
 
         function(z) {
           xp_cand <- z[seq_len(nx)]
@@ -291,17 +310,20 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
           n_eq    <- nx + ny   # number of equilibrium equations
           res_sum <- numeric(n_eq)
           for (k in seq_len(n_nodes)) {
-            xp_k  <- xp_cand + ETA_nodes[, k]
-            yp_k  <- as.numeric(gg$df %*% (xp_k - gg$x0) + gg$f0)
+            yp_k  <- as.numeric(gg$df %*% (xp_cand - gg$x0) + gg$f0) +
+              du_y[, k]
+            xpp_k <- as.numeric(hh$df %*% (xp_cand - hh$x0) + hh$f0) +
+              du_x[, k]
             dy_k  <- .dp_build_dy(
-              xp  = xp_k,
+              xp  = xp_cand,
               y   = y_cand,
               xt  = xt,
               yp  = yp_k,
               state_vars  = state_vars,
               jump_vars   = jump_vars,
               dyn_col_map = dyn_col_map,
-              ss          = ss
+              ss          = ss,
+              xpp         = xpp_k
             )
             res_sum <- res_sum + q_weights[k] * as.numeric(residuals_fn(dy_k, params, ss))
           }
@@ -325,6 +347,7 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
 
         # 3b. Compute AD Jacobian at solution
         yp_sol <- as.numeric(gg$df %*% (xp_sol - gg$x0) + gg$f0)
+        xpp_sol <- as.numeric(hh$df %*% (xp_sol - hh$x0) + hh$f0)
         dy_sol <- .dp_build_dy(
           xp  = xp_sol,
           y   = y_sol,
@@ -333,14 +356,15 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
           state_vars  = state_vars,
           jump_vars   = jump_vars,
           dyn_col_map = dyn_col_map,
-          ss          = ss
+          ss          = ss,
+          xpp         = xpp_sol
         )
         J_sol <- jacobian_fn(dy_sol, params, ss)
 
-        # 3c. Split into Eaa and Ebb.  gg$df is passed so the xp block of Eaa
-        # picks up the chain-rule term J[, jump@+1] %*% gg$df from yp = ghat(xp).
+        # 3c. Split into Eaa and Ebb.  gg$df and hh$df are passed so the xp block
+        # of Eaa picks up the chain-rule terms of everything dated t+1.
         blocks <- .dp_split_jacobian(J_sol, state_vars, jump_vars, dyn_col_map,
-                                     gg_df = gg$df)
+                                     gg_df = gg$df, hh_df = hh$df)
         Eaa <- blocks$Eaa
         Ebb <- blocks$Ebb
 
@@ -358,7 +382,7 @@ dynamic_path_perturbation <- function(compiled, ss, params, dr,
           hh$f0 <- matrix(xp_sol, nrow = nx)
           gg$df <- tmp[nx + seq_len(ny), , drop = FALSE]
           gg$x0 <- xt
-          gg$f0 <- matrix(y_sol, nrow = ny)
+          gg$f0 <- matrix(y_sol, nrow = ny, ncol = 1L)
         } else if (verbose) {
           .dynhr_cat(sprintf("  IFT solve failed at tb=%d, t=%d\n", tb, t))
         }

@@ -38,17 +38,18 @@ Defaults to \code{names(theta_mode)}.}
 
 \item{n_grid}{Number of grid points per parameter (default 50).}
 
-\item{grid_width_sd}{Multiplier: grid spans mode +/- \code{grid_width_sd}
-nominal Hessian SEs.  Default 5.  Ignored when \code{grid_bounds} is
-supplied.}
+\item{grid_width_sd}{Multiplier: the initial grid spans mode +/-
+\code{grid_width_sd} nominal SEs.  Default 5.  While a grid end is still
+inside the set the grid is widened (by a factor of 4, up to 8 times); a
+side that never leaves the set is reported as unbounded.  Ignored when
+\code{grid_bounds} is supplied.}
 
 \item{grid_bounds}{Named list of \code{c(lo, hi)} per parameter.  If
 supplied, overrides \code{grid_width_sd} for the named parameters.}
 
 \item{hess_se}{Named numeric vector of nominal (Hessian-based) SEs.
-Used only to set grid bounds when \code{grid_bounds} is NULL.  If
-NULL and \code{grid_bounds} is also NULL, a default grid width of 0.2
-(absolute) is used.}
+Used to set the initial grid and for the Wald interval.  If NULL, the
+SEs come from the outer product of the per-period scores at the mode.}
 
 \item{eps}{Step scale for the per-period score matrix FD (default 1e-4).}
 
@@ -67,7 +68,15 @@ A warning is issued if \code{max(|colSums(S_mat) - S_T|)} exceeds this.}
 A list with:
 \describe{
   \item{\code{$ci}}{data.frame(param, lo, hi, bounded, wald_lo, wald_hi,
-    wald_width, robust_width) -- the robust marginal interval.}
+    wald_width, robust_width, status) -- the robust marginal interval (the
+    hull of the accepted values; its ends are located by bisection).
+    \code{status} is \code{"bounded"}; \code{"unbounded"} (the set reaches
+    the end of the widest automatic grid; that end is +/-Inf);
+    \code{"grid_edge"} (the set reaches a user-supplied
+    \code{grid_bounds} end); \code{"domain_edge"} (the likelihood cannot be
+    evaluated beyond that end); or \code{"not_resolved"} (no accepted value
+    was found, \code{lo} and \code{hi} are NA -- this does NOT mean the set
+    is unbounded).}
   \item{\code{$grid}}{list, one element per param: data.frame(value, lm2,
     in_ci) for plotting the LM2 profile.}
   \item{\code{$critical_value}}{The chi^2 critical value used.}

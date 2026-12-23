@@ -119,14 +119,16 @@ ppf_reweight_posterior <- function(chains, model, compiled, data,
         params      <- ss_result$params %||% params
         sys_i       <- extract_system_matrices_fast(sys_cache_i, ss_result$ss, params)
         dr_i        <- .solve_from_system(sys_i, model, compiled, ss_result$ss, params, FALSE)
-        if (!is.null(dr_i) && dr_i$bk_satisfied) {
+        ## bounds written in terms of parameters move with the draw
+        specs_i     <- .obc_specs_at(specs, params)
+        if (!is.null(dr_i) && dr_i$bk_satisfied && !is.null(specs_i)) {
           endo_i    <- model$var_names
           obs_idx_i <- match(obs_vars, endo_i)
           rc_i      <- new.env(parent = emptyenv(), hash = TRUE)
-          obc_ensure_policy(0L, rc_i, sys_i, dr_i, specs, obs_idx_i)
+          obc_ensure_policy(0L, rc_i, sys_i, dr_i, specs_i, obs_idx_i)
 
           pf_i        <- ppf_likelihood(
-            Y, dr_i, rc_i, sys_i, model, params, obs_vars, specs,
+            Y, dr_i, rc_i, sys_i, model, params, obs_vars, specs_i,
             obs_idx     = obs_idx_i,
             N           = n_particles,
             me_variance = me_variance,

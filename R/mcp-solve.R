@@ -73,7 +73,8 @@
 .mcp_build_stacked_system <- function(Y, y0_num, y_ss_num, eps_mat,
                                        pf_meta, mcp_meta,
                                        mcp_specs, compiled,
-                                       params, T, n_endo) {
+                                       params, T, n_endo,
+                                       exo_terminal = NULL) {
   dyn      <- compiled$dynamic
   n_spec   <- length(mcp_specs)
   n_total  <- T * n_endo
@@ -81,6 +82,7 @@
 
   # Preallocate
   R <- numeric(n_total)
+  mag <- numeric(n_total)   # magnitude of each row's terms (Newton stop)
 
   # Sparse triplet storage
   i_triplet <- integer(0)
@@ -121,7 +123,10 @@
     col_off <- (t - 1L) * n_endo
 
     # Build dy vector for this period
-    dy <- .pf_make_dy(pf_meta, Y, y0_num, y_ss_num, eps_mat[t, ], t, T)
+    ## with the exogenous leads and lags (a shock lead e(+1)), as
+    ## perfect_foresight_solve(); .pf_make_dy() left them out of dy
+    dy <- .pf_make_dy_exo(pf_meta, Y, y0_num, y_ss_num, eps_mat, t, T,
+                           ncol(eps_mat), exo_terminal = exo_terminal)
 
     # Compute full residual and Jacobian
     Rt <- dyn$residuals_fn(dy, params, NULL)
@@ -132,6 +137,7 @@
       Rt <- Rt[eq_selector]
       Jt <- Jt[eq_selector, , drop = FALSE]
     }
+    Mt <- .pf_term_mag(Jt, dy)
 
     # Remap: MCP spec eq_idx -> row in the selected system
     # Find which selected row corresponds to each spec's eq_idx
@@ -177,6 +183,11 @@
         if (isTRUE(abs(dphi_da) < .Machine$double.eps &&
                    abs(dphi_db) < .Machine$double.eps)) next
 
+        ## phi(a, b) has the round-off of |da| |a's terms| + |db| |b's terms|
+        m_fb <- abs(dphi_db) * Mt[sr] +
+          abs(dphi_da) * (abs(x_cur) + abs(sp$bound))
+        Mt[sr] <- if (is.finite(m_fb)) m_fb else 0
+
         # Modify Jacobian row sr by the chain rule d phi = phi_a da + phi_b db:
         #   lower: a = x - l, b =  F  ->  da = +e_x, db = +J_F
         #          J_new[sr, :] = +(dphi_db * J_orig[sr, :] + dphi_da * e_x)
@@ -206,6 +217,7 @@
 
     # Store residual and route Jacobian columns into sparse triplets
     R[row_off + seq_len(n_endo)] <- Rt
+    mag[row_off + seq_len(n_endo)] <- Mt
 
     # Route Jacobian columns to global sparse entries
     # Lag columns -> block (t, t-1)
@@ -271,7 +283,7 @@
     )
   }
 
-  list(J = J, R = R, fb = fb_mat)
+  list(J = J, R = R, fb = fb_mat, mag = mag)
 }
 
 
@@ -306,6 +318,8 @@
 #'   (\code{varexo_names}); missing shocks are zero.  An unnamed matrix must
 #'   have exactly n_exo columns (an unnamed n_exo x T or square matrix is an
 #'   error; a matrix named by shock on its ROWS is transposed with a message).
+#'   NULL (default): \code{n_periods} of the path the .mod file describes, as
+#'   in \code{\link{perfect_foresight_solve}}; an explicit path wins.
 #' @param params    Named numeric parameter vector.
 #' @param mcp_specs List of MCP specs from \code{\link{mcp_parse_tags}} or
 #'   \code{obc_parse_tags}.  Empty list → no constraints (standard Newton).
@@ -326,15 +340,17 @@
 #' @param method         Sparse-solve method: \code{"sparse"} (uses
 #'   \code{Matrix::sparseQR}), \code{"dense"} (uses \code{solve}), or
 #'   \code{"auto"} (chooses dense for \code{T * n_endo < 100}, sparse otherwise).
-#' @param backend        Sparse solve backend: \code{"Matrix"} (default, uses
-#'   \code{Matrix::solve} on dgCMatrix) or \code{"Rcpp"} (uses Armadillo
-#'   \code{spsolve} via SuperLU, typically 2-5x faster for systems > 1000×1000).
+#' @param backend        Sparse solve backend: \code{"Matrix"} (the only one).
+#'   \code{"Rcpp"} is deprecated: it warns and uses \code{Matrix::solve} too.
 #' @param Y_init         Optional initial path (T × n_endo matrix) for
 #'   warm-starting.  NULL → initialize at steady state (default).
+#' @param n_periods      Number of periods when \code{shock_path} is NULL
+#'   (default 100).
 #' @return List with:
 #'   \item{Y}{T × n_endo solution matrix (rows = periods, cols = variables).}
 #'   \item{irf}{T × n_endo deviation from steady state.}
-#'   \item{converged}{Logical: TRUE if Newton converged.}
+#'   \item{converged}{Logical: TRUE if Newton converged; FALSE also warns
+#'   (class \code{dynhr_warning_pf_noconv}).}
 #'   \item{n_iter}{Integer: Newton iterations used.}
 #'   \item{max_res}{Numeric: final max|R_stack|.}
 #'   \item{fb_final}{T × n_spec matrix (rows = periods) of final FB residuals.}
@@ -357,7 +373,7 @@
 mcp_solve_path <- function(compiled,
                             y0,
                             y_ss,
-                            shock_path,
+                            shock_path      = NULL,
                             params,
                             mcp_specs       = list(),
                             max_iter        = 50L,
@@ -369,11 +385,14 @@ mcp_solve_path <- function(compiled,
                             homotopy        = "auto",
                             method          = c("sparse", "dense", "auto"),
                             backend         = c("Matrix", "Rcpp"),
-                            Y_init          = NULL) {
+                            Y_init          = NULL,
+                            n_periods       = 100L) {
 
   dyn    <- compiled$dynamic
   n_endo <- length(dyn$endo_names)
   n_eq   <- dyn$n_eq
+  mcp_specs <- .mcp_specs_checked(mcp_specs, compiled$model, params,
+                                  "mcp_solve_path")
   n_spec <- length(mcp_specs)
 
   # Validate: with MCP constraints, we need n_eq >= n_endo - n_distinct_specs
@@ -389,13 +408,38 @@ mcp_solve_path <- function(compiled,
   # rows = periods rule (R/time-orientation.R): named columns may be a subset
   # (missing shocks are zero); an unnamed matrix must carry one column per
   # shock (an n_exo x T matrix is refused, not read as an n_exo-period path).
-  eps_mat <- .kf_time_in(shock_path, dyn$exo_names, "shock_path",
-                         "mcp_solve_path", subset = TRUE, fill = 0)
+  # NULL: the path the .mod file describes, as in perfect_foresight_solve().
+  caller <- "mcp_solve_path"
+  if (is.null(shock_path)) {
+    mx <- .pf_model_exo(compiled$model, dyn$exo_names, as.integer(n_periods),
+                        caller)
+    eps_mat <- mx$eps
+    eps_base <- matrix(rep(mx$init, each = nrow(eps_mat)), nrow(eps_mat))
+    ## the value of a shock lead after the last period
+    exo_term <- mx$term
+    term_base <- mx$init
+  } else {
+    dt <- compiled$model$det_shocks
+    if (is.data.frame(dt) && nrow(dt) > 0L)
+      .dynhr_inform(caller, ": `shock_path` was given, so the model's shocks ",
+                    "periods/values entries are not used.", once = TRUE,
+                    key = "mcp:shock_path_wins")
+    eps_mat <- .kf_time_in(shock_path, dyn$exo_names, "shock_path",
+                           caller, subset = TRUE, fill = 0)
+    eps_base <- 0
+    exo_term <- NULL           # after y_ss is aligned
+    term_base <- 0
+  }
   T <- nrow(eps_mat)
 
   # Align y0 and y_ss
-  y0_num   <- as.numeric(y0[dyn$endo_names])
-  y_ss_num <- as.numeric(y_ss[dyn$endo_names])
+  y0_num   <- as.numeric(.pf_match_state(y0, dyn$endo_names, dyn$exo_names,
+                                         "y0", caller))
+  y_ss_num <- as.numeric(.pf_match_state(y_ss, dyn$endo_names, dyn$exo_names,
+                                         "y_ss", caller))
+  if (is.null(exo_term))
+    exo_term <- .pf_exo_after(compiled, params, y_ss_num, eps_mat[T, ],
+                              0 * eps_mat[T, ])
 
   # Precompute column metadata
   pf_meta  <- .pf_col_meta(dyn)
@@ -404,18 +448,20 @@ mcp_solve_path <- function(compiled,
   # Select linear algebra method and backend
   method  <- match.arg(method)
   backend <- match.arg(backend)
+  if (backend == "Rcpp")
+    .dynhr_warn("mcp_solve_path: backend = \"Rcpp\" is deprecated and uses ",
+                "Matrix::solve(), the same solver as backend = \"Matrix\". The ",
+                "compiled solver needed a library the package is not built ",
+                "with, so it never ran.",
+                once = TRUE, class = "dynhr_warning_mcp_backend")
   if (method == "auto") {
     method <- if (T * n_endo < 100L) "dense" else "sparse"
   }
 
   # Initialize path: warm-start or steady state
   if (!is.null(Y_init)) {
-    if (nrow(Y_init) != T || ncol(Y_init) != n_endo) {
-      stop(sprintf("Y_init must be %d x %d (T x n_endo), got %d x %d",
-                   T, n_endo, nrow(Y_init), ncol(Y_init)))
-    }
-    Y <- Y_init
-    colnames(Y) <- dyn$endo_names
+    Y <- .orient_time_matrix(Y_init, dyn$endo_names, "Y_init", caller,
+                             n_periods = T)
   } else {
     Y <- matrix(rep(y_ss_num, T), nrow = T, byrow = TRUE)
     colnames(Y) <- dyn$endo_names
@@ -427,7 +473,7 @@ mcp_solve_path <- function(compiled,
   # Armijo line search, a best-vetted-point fallback on line-search failure,
   # and a Levenberg-Marquardt step when the FB Jacobian singularises.
   # ==========================================================================
-  .mcp_run_newton <- function(Y_start, eps_use) {
+  .mcp_run_newton <- function(Y_start, eps_use, term_use = NULL) {
     Y_loc <- Y_start
     colnames(Y_loc) <- dyn$endo_names
 
@@ -435,7 +481,7 @@ mcp_solve_path <- function(compiled,
       ss <- .mcp_build_stacked_system(
         Y_try, y0_num, y_ss_num, eps_use,
         pf_meta, mcp_meta, mcp_specs, compiled,
-        params, T, n_endo
+        params, T, n_endo, exo_terminal = term_use
       )
       if (anyNA(ss$R) || any(!is.finite(ss$R))) return(1e30)  # invalid step
       0.5 * sum(ss$R * ss$R)
@@ -446,6 +492,7 @@ mcp_solve_path <- function(compiled,
     max_res_loc <- Inf
     fb_loc      <- matrix(0, n_spec, T)
     merit_loc   <- numeric(0)
+    res_hist    <- numeric(0)
 
     for (iter in seq_len(max_iter)) {
       n_iter_loc <- iter
@@ -453,7 +500,7 @@ mcp_solve_path <- function(compiled,
       sys <- .mcp_build_stacked_system(
         Y_loc, y0_num, y_ss_num, eps_use,
         pf_meta, mcp_meta, mcp_specs, compiled,
-        params, T, n_endo
+        params, T, n_endo, exo_terminal = term_use
       )
 
       # Non-finite residuals (e.g. C^(-sigma) with C<0 after an over-large
@@ -471,33 +518,17 @@ mcp_solve_path <- function(compiled,
       theta_cur <- 0.5 * sum(sys$R * sys$R)
       merit_loc <- c(merit_loc, theta_cur)
 
-      conv <- mcp_check_convergence(sys$R, sys$fb, tol = tol)
-      if (isTRUE(conv$converged)) { conv_loc <- TRUE; break }
+      ## the FB residuals are rows of R; .pf_newton_stop() is relative to each
+      ## row's terms as well as absolute, so the units do not matter
+      if (.pf_newton_stop(sys$R, sys$mag, tol, res_hist)) {
+        conv_loc <- TRUE
+        break
+      }
+      res_hist <- c(res_hist, max_res)
 
       # ---- Solve J * delta = -R (with singular-Jacobian LM fallback) ----
       delta_vec <- if (method == "dense") {
         tryCatch(solve(as.matrix(sys$J), -sys$R), error = function(e) NULL)
-      } else if (backend == "Rcpp") {
-        tryCatch({
-          J_sp <- sys$J
-          i <- J_sp@i + 1L
-          j <- rep(seq_len(ncol(J_sp)), diff(J_sp@p))
-          x <- J_sp@x
-          n_dim <- nrow(J_sp)
-          n_elems <- length(i)
-          if (n_elems != length(j) || n_elems != length(x))
-            stop("mcp_solve_path: sparse matrix triplet extraction mismatch")
-          if (n_dim < 1L) stop("mcp_solve_path: Jacobian has zero rows")
-          if (length(sys$R) != n_dim)
-            stop("mcp_solve_path: RHS length ", length(sys$R), " != n_dim ", n_dim)
-          mcp_sparse_solve_cpp(i, j, x, -sys$R, n_dim)
-        }, error = function(e) {
-          if (.dynhr_is_programming_error(e)) stop(e)
-          if (sparse_fallback)
-            tryCatch(as.numeric(Matrix::solve(sys$J, -sys$R)),
-                     error = function(e2) NULL)
-          else NULL
-        })
       } else {
         tryCatch(as.numeric(Matrix::solve(sys$J, -sys$R)),
                  error = function(e) NULL)
@@ -530,7 +561,9 @@ mcp_solve_path <- function(compiled,
         if (is.null(ls$Y_new)) {
           # No tried step reduced the merit — do NOT take a blind half step
           # (the old behaviour blew the path up). Stop this run; the
-          # homotopy driver can retry with continuation.
+          # homotopy driver can retry with continuation. With max|R| < tol
+          # already, only round-off is left (.pf_newton_stop()).
+          conv_loc <- max_res < tol
           break
         }
         Y_loc <- ls$Y_new
@@ -548,8 +581,8 @@ mcp_solve_path <- function(compiled,
   }
 
   # ==========================================================================
-  # Homotopy / continuation driver. Ramp the shock path from zero (steady
-  # state) to its full value over `n_stage` stages, warm-starting each stage.
+  # Homotopy / continuation driver. Ramp the shock path from zero (the
+  # initval levels for a model-built path) to its full value over `n_stage` stages, warm-starting each stage.
   # ==========================================================================
   run_homotopy <- function(n_stage) {
     n_stage <- max(1L, as.integer(n_stage))
@@ -557,8 +590,9 @@ mcp_solve_path <- function(compiled,
     res     <- NULL
     for (st in seq_len(n_stage)) {
       frac   <- if (n_stage == 1L) 1 else st / n_stage
-      eps_st <- frac * eps_mat
-      res    <- .mcp_run_newton(Y_cur, eps_st)
+      eps_st <- (1 - frac) * eps_base + frac * eps_mat
+      term_st <- (1 - frac) * term_base + frac * exo_term
+      res    <- .mcp_run_newton(Y_cur, eps_st, term_st)
       Y_cur  <- res$Y
       if (!res$converged && st < n_stage && !all(is.finite(res$Y))) break
     }
@@ -583,6 +617,8 @@ mcp_solve_path <- function(compiled,
   max_res_final <- result$max_res
   fb_final      <- result$fb
   merit_hist    <- result$merit_history
+
+  if (!converged) .pf_warn_noconv("mcp_solve_path", max_res_final)
 
   # Extract active set
   active_set <- mcp_assemble_active_set(Y, mcp_specs, tol = 1e-6)
@@ -650,6 +686,8 @@ mcp_solve_steady <- function(compiled, params, mcp_specs = list(),
   # Exogenous names come from the dynamic model (static model may not store them)
   exo_names <- compiled$dynamic$exo_names %||% compiled$model$varexo_names %||% character(0)
   n_exo  <- length(exo_names)
+  mcp_specs <- .mcp_specs_checked(mcp_specs, compiled$model, params,
+                                  "mcp_solve_steady")
   n_spec <- length(mcp_specs)
 
   # Steady-state residual and Jacobian
@@ -667,18 +705,22 @@ mcp_solve_steady <- function(compiled, params, mcp_specs = list(),
   # Ensure params is a plain numeric vector
   if (is.list(params)) params <- unlist(params)
 
-  # Initial guess for endogenous variables
+  # Initial guess for endogenous variables (unnamed: one per variable)
+  if (!is.null(y0) && is.null(names(y0)))
+    y0 <- .match_by_name(y0, static$endo_names, "y0", "mcp_solve_steady")
   y <- if (!is.null(y0)) setNames(as.numeric(y0[static$endo_names]), static$endo_names)
        else setNames(rep(0, n_endo), static$endo_names)
   y[is.na(y)] <- 0
 
   converged <- FALSE
   n_iter <- 0L
+  res_hist <- numeric(0)
 
   for (iter in seq_len(max_iter)) {
     n_iter <- iter
     R <- res_fn(y, x_ss, params, y)
     J <- jac_fn(y, x_ss, params, y)
+    mag <- .pf_term_mag(J, y)
 
     # Apply FB modifications for MCP-constrained equations
     if (n_spec > 0L) {
@@ -702,14 +744,18 @@ mcp_solve_steady <- function(compiled, params, mcp_specs = list(),
         sgn <- if (sp$op == ">") 1 else -1
         J[ei, ] <- sgn * deriv$db * J[ei, ]
         J[ei, vi] <- J[ei, vi] + sgn * deriv$da
+        m_fb <- abs(deriv$db) * mag[ei] +
+          abs(deriv$da) * (abs(x_cur) + abs(sp$bound))
+        mag[ei] <- if (is.finite(m_fb)) m_fb else 0
       }
     }
 
     max_res <- max(abs(R))
-    if (max_res < tol) {
+    if (.pf_newton_stop(R, mag, tol, res_hist)) {
       converged <- TRUE
       break
     }
+    res_hist <- c(res_hist, max_res)
 
     # Newton step
     delta <- solve(J, -R)

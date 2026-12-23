@@ -17,6 +17,10 @@
 using Rcpp::List;
 using Rcpp::_;
 
+// The observables' half of the steady-state lock (kalman_ss.cpp).
+bool kf_lock_obs(const arma::mat& Pn, const arma::mat& P, const arma::mat& ZZ,
+                 const arma::mat& Ft, double ss_tol);
+
 // [[Rcpp::export]]
 List kf_score_sigma_cpp(const arma::mat& Yd,        // n_obs x T (already Y - d)
                         const arma::mat& TT,
@@ -162,6 +166,9 @@ List kf_score_sigma_cpp(const arma::mat& Yd,        // n_obs x T (already Y - d)
     Pn = 0.5 * (Pn + Pn.t());
     const double P_drift = arma::abs(Pn - P).max();
     const double P_scale = arma::abs(Pn).max();
+    // ...and the forward filter's second test, at the observables' scale.
+    const bool P_obs = t >= 1 && P_drift < ss_tol * P_scale &&
+                       kf_lock_obs(Pn, P, ZZ, F, ss_tol);
     P = Pn;
 
     // Lock once both P and all dP_k have converged. The P test is the forward
@@ -176,7 +183,7 @@ List kf_score_sigma_cpp(const arma::mat& Yd,        // n_obs x T (already Y - d)
     // drop it for FD. Each dP_k is held to the same
     // relative rule against its own scale, so the lock can only come at or
     // after the forward's.
-    if (t >= 1 && P_drift < ss_tol * P_scale && dP_drift < ss_tol) {
+    if (P_obs && dP_drift < ss_tol) {
       ss = true;
       K_ss = Kg; Fi_ss = Fi; logdetF_ss = logdetF;
       for (arma::uword k = 0; k < K; ++k) {

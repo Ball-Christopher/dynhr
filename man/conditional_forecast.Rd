@@ -78,7 +78,10 @@ conditions; with \code{type = "unanticipated"} each period's shock is
 drawn from its exact conditional law given only that period's conditions
 and the realised path so far. As \code{stderr} tends to 0 each variant
 reproduces the corresponding hard solution. \code{free_shocks} is honoured:
-the other shocks are held at zero.}
+the other shocks are held at zero. Rows with \code{stderr} \code{NA} or 0
+are imposed exactly (an infeasible one is an error), so hard and soft
+conditions can be mixed; \code{method = "hard"} refuses a positive
+\code{stderr}.}
 
 \item{n_draws}{Integer: number of draws from the conditional shock
 distribution (default 0 = point forecast only).}

@@ -58,7 +58,8 @@ unchanged (an absolute tolerance previously,
 iterative path; ignored when single_spell = TRUE}
 
 \item{state_init}{Numeric vector (length n_state) initial model state
-(deviations); NULL → zero initial state}
+(deviations), matched to \code{dr_slack$state_vars}
+by name, else in that order; NULL → zero initial state}
 }
 \value{
 Named list with:

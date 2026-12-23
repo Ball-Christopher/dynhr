@@ -26,7 +26,8 @@
   src <- list(draws = NULL, logpost = NULL, support_lower = NULL,
               support_upper = NULL, model = NULL, compiled = NULL,
               data = NULL, obs_vars = NULL, ctx = NULL,
-              laplace = NA_real_, smc = NA_real_)
+              laplace = NA_real_, smc = NA_real_,
+              prior_spec = NULL, sysprior = FALSE)
 
   if (is.matrix(result) || is.data.frame(result)) {
     src$draws <- as.matrix(result)
@@ -46,6 +47,7 @@
         if (!is.finite(src$smc) && is.numeric(ch$log_marginal_lik) &&
             length(ch$log_marginal_lik) == 1L)
           src$smc <- ch$log_marginal_lik
+        src$sysprior <- src$sysprior || any(ch$log_sysprior != 0, na.rm = TRUE)
       }
     }
     if (length(parts) > 0L) src$draws <- do.call(rbind, parts)
@@ -56,6 +58,8 @@
     src$data     <- mr$data
     src$obs_vars <- mr$obs_vars
     src$ctx      <- mr$ctx
+    src$prior_spec <- mr$prior_spec
+    src$sysprior <- src$sysprior || !is.null(mr$ctx$system_priors)
     if (is.numeric(mr$log_marglik_laplace)) src$laplace <- mr$log_marglik_laplace
     return(src)
   }
@@ -74,7 +78,11 @@
   src$support_upper <- e$chains$support_upper
   if (is.numeric(chains$log_marginal_lik) && length(chains$log_marginal_lik) == 1L)
     src$smc <- chains$log_marginal_lik
+  src$prior_spec <- chains$prior_spec
+  src$sysprior <- any(chains$log_sysprior != 0, na.rm = TRUE)
   if (inherits(result, "dynhr_estimation_result")) {
+    src$prior_spec <- result$prior_spec %||% src$prior_spec
+    src$sysprior <- src$sysprior || !is.null(result$ctx$system_priors)
     src$model    <- result$model
     src$compiled <- result$compiled
     src$data     <- result$data
@@ -89,7 +97,7 @@
 ## The theta -> per-period contribution closure: the caller's, or
 ## make_loglik_contrib() built from the result's configuration with any
 ## `...` overrides (model, data, obs_vars, compiled, me_variance, lik_init,
-## me_extra, shock_scale, likelihood).
+## me_extra, shock_scale, likelihood, filter_method, singular_obs).
 .pc_contrib_fn <- function(src, dots, where) {
   if (length(dots) > 0L &&
       (is.null(names(dots)) || any(!nzchar(names(dots)))))
@@ -105,8 +113,18 @@
                lik_init    = ctx$lik_init %||% "auto",
                me_extra    = ctx$me_extra,
                shock_scale = ctx$shock_scale,
-               likelihood  = ctx$likelihood %||% "gaussian")
+               likelihood  = ctx$likelihood %||% "gaussian",
+               filter_method = ctx$filter_method %||% "auto",
+               singular_obs  = ctx$singular_obs %||% "reject")
   for (nm in names(dots)) args[nm] <- list(dots[[nm]])
+  ## make_loglik_contrib() is the linear Kalman filter: scoring an
+  ## occasionally-binding-constraint posterior with it would score a
+  ## likelihood that was not the one estimated.
+  if (length(ctx$obc_specs) > 0L && !"likelihood" %in% names(dots))
+    .dynhr_abort(where, ": the posterior was sampled with occasionally-",
+                 "binding constraints, which the per-period Kalman ",
+                 "likelihood cannot represent. Pass `loglik_contrib_fn`.",
+                 class = "dynhr_error_predictive_input")
   need <- c("model", "data", "compiled")
   miss <- need[vapply(args[need], is.null, logical(1))]
   if (length(miss) > 0L)
@@ -242,7 +260,8 @@
 #' @param ... Named overrides of the \code{\link{make_loglik_contrib}}
 #'   arguments (\code{model}, \code{data}, \code{obs_vars}, \code{compiled},
 #'   \code{me_variance}, \code{lik_init}, \code{me_extra}, \code{shock_scale},
-#'   \code{likelihood}); ignored when \code{loglik_contrib_fn} is given.
+#'   \code{likelihood}, \code{filter_method}, \code{singular_obs}); ignored
+#'   when \code{loglik_contrib_fn} is given.
 #' @return A list with \code{lpd} (total), \code{mc_se}, \code{p_waic},
 #'   \code{elpd_waic}, \code{pointwise} (data frame: \code{period},
 #'   \code{lpd}, \code{mc_se}, \code{p_waic}; its \code{lpd} column sums to
@@ -610,6 +629,19 @@ psis_lfo <- function(result, L, n_draws = 1000L, k_threshold = 0.7,
 #' An estimator the result cannot support is reported as \code{NA} with the
 #' reason in \code{note}; the function does not error for that.
 #'
+#' \strong{Prior convention.} Every row is the evidence under the prior
+#' RENORMALISED over its bounds, \eqn{p(\theta)/c} with \eqn{c} the prior
+#' probability inside \code{[lower, upper]}. SMC samples from that prior.
+#' \code{\link{log_prior}} does not renormalise, so the Laplace, MHM and THAMES
+#' estimates, which are built from log-posterior values, have \eqn{\log c}
+#' subtracted. \eqn{c} is computed from the prior CDFs (independent across
+#' parameters), from \code{prior_spec} or the specification the result
+#' carries; this assumes the log posterior was built with \code{log_prior()}.
+#' When no specification is available, those three rows are left as they are
+#' and \code{note} labels them \code{UNNORMALISED prior}: with a truncating
+#' bound they differ from the SMC row by \eqn{-\log c}. A system prior enters
+#' every row as the same unnormalised factor.
+#'
 #' Disagreement between the draw-based estimators well beyond their
 #' \code{se} is itself a diagnostic (non-Gaussian or multimodal posterior,
 #' draws piled against a bound); do not pick the most favourable row.
@@ -625,6 +657,9 @@ psis_lfo <- function(result, L, n_draws = 1000L, k_threshold = 0.7,
 #'   does not carry one.
 #' @param se_method \code{"batch"} (default; honest for autocorrelated MCMC
 #'   draws) or \code{"iid"}, for the MHM and THAMES standard errors.
+#' @param prior_spec Optional prior specification used to renormalise the
+#'   prior when \code{result} does not carry one (e.g. a \code{dynhr_chains}
+#'   object from \code{\link{dynhr_mcmc}}); see Details.
 #' @return A data frame with columns \code{estimator}, \code{log_mdd},
 #'   \code{se} and \code{note}, one row per estimator.
 #' @seealso \code{\link{mdd_modified_harmonic_mean}}, \code{\link{thames_mdd}},
@@ -639,9 +674,11 @@ psis_lfo <- function(result, L, n_draws = 1000L, k_threshold = 0.7,
 #' marginal_likelihoods(ch, se_method = "iid")
 #' @export
 marginal_likelihoods <- function(result, tau = 0.5, mode_result = NULL,
-                                 se_method = c("batch", "iid")) {
+                                 se_method = c("batch", "iid"),
+                                 prior_spec = NULL) {
   se_method <- match.arg(se_method)
   src <- .pc_source(result, "marginal_likelihoods")
+  spec <- prior_spec %||% mode_result$prior_spec %||% src$prior_spec
 
   rows <- list()
   .row <- function(est, val, se, note)
@@ -701,5 +738,34 @@ marginal_likelihoods <- function(result, tau = 0.5, mode_result = NULL,
                    else "not an SMC run")
   out <- do.call(rbind, rows)
   rownames(out) <- NULL
+
+  ## One prior convention for the whole table (see Details): the rows built
+  ## from log-posterior values carry log_prior()'s unnormalised prior.
+  par_names <- if (!is.null(draws)) colnames(draws)
+               else names(mode_result$theta_mode) %||% spec$name
+  mass <- .prior_log_mass(spec, par_names)
+  from_lp <- out$estimator != "smc" & is.finite(out$log_mdd)
+  if (is.finite(mass$log_mass)) {
+    out$log_mdd[from_lp] <- out$log_mdd[from_lp] - mass$log_mass
+    tag <- if (mass$log_mass == 0) "normalised prior (no truncation)" else
+      sprintf("normalised prior (log prior mass in bounds %.4f removed)",
+              mass$log_mass)
+    out$note[from_lp] <- paste0(out$note[from_lp], "; ", tag)
+  } else if (any(from_lp)) {
+    out$note[from_lp] <- paste0(out$note[from_lp], "; UNNORMALISED prior (",
+                                mass$reason, ")")
+    if (is.finite(src$smc))
+      .dynhr_warn("marginal_likelihoods: the SMC row uses the normalised ",
+                  "prior but the other rows do not (", mass$reason, "), so ",
+                  "they are not comparable if a bound truncates a prior. ",
+                  "Pass `prior_spec`.",
+                  class = "dynhr_warning_mdd_prior_convention")
+  }
+  smc_row <- out$estimator == "smc" & is.finite(out$log_mdd)
+  out$note[smc_row] <- paste0(out$note[smc_row], "; normalised prior")
+  if (src$sysprior) {
+    done <- is.finite(out$log_mdd)
+    out$note[done] <- paste0(out$note[done], "; system prior unnormalised")
+  }
   out
 }

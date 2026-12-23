@@ -1056,6 +1056,7 @@ hank_model_dist_irf <- function(model, dZ, ...) {
 #'   \code{asset_mkt}, exogenous \code{Z}.
 #' @export
 hank_ks_model <- function(ks, T_h) {
+  .hank_refuse_tax(ks, "hank_ks_model")
   alpha <- ks$alpha; delta <- ks$delta
 
   firm <- hank_simple_block(

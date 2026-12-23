@@ -467,8 +467,10 @@ global_pf_sbc <- function(n_repl = 100L, T_obs = 60L, n_particles = 600L,
       return(list(reason = "projection_solve_at_theta_star"))
 
     ## Stationary state-lag initialisation, identical to the filter's.
-    Sigma_e <- .get_shock_cov(model, g$shock_names, params)
-    Le <- tryCatch(t(chol(Sigma_e)), error = function(e) .tpf_psd_sqrt(Sigma_e))
+    Sigma_e <- .get_shock_cov(model, g$shock_names, g$params)
+    Le <- .global_shock_root(Sigma_e)
+    if (is.null(Le))
+      return(list(reason = "shock_covariance_at_theta_star"))
     TT <- dr$ghx[dr$state_idx, , drop = FALSE]
     RR <- dr$ghu[dr$state_idx, , drop = FALSE]
     P0 <- tryCatch(kf_stationary_init(TT, RR, Sigma_e),

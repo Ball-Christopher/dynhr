@@ -439,7 +439,7 @@ run_mode_finding <- function(solved,
 ## Log-posterior-constructor extras (likelihood$extra / mode$extra) that
 ## make_posterior_grad() takes too: the mode stage forwards them to both.
 .mode_grad_extras <- c("cumulant_orders", "cumulant_weight", "weight_matrix",
-                       "debias")
+                       "debias", "order")
 ## Extras that change the objective of `likelihood` but that the analytic
 ## gradient cannot take: with one of them the mode stage keeps the numerical
 ## gradient rather than differentiate another posterior. (The per-daemon pool
@@ -447,7 +447,7 @@ run_mode_finding <- function(solved,
 ## posterior -- see grad_on_pool -- so it never sees these extras.)
 .mode_grad_blocking_extras <- function(likelihood)
   switch(likelihood,
-         cumulant = c("order", "h"),
+         cumulant = "h",
          character(0))
 
 ## The mode stage of the spec runner (formerly the body of run_mode_finding()).
@@ -521,7 +521,8 @@ run_mode_finding <- function(solved,
   ## so that the compiled specs live in ctx$plan for provenance.
   if (!is.null(plan)) {
     .plan_ctx <- estimation_context(plan = plan,
-                                    sample_start = model$sample_start,
+                                    sample_start = lik$sample_start %||%
+                                      model$sample_start,
                                     likelihood   = likelihood)
     filter_tunes           <- attr(.plan_ctx$plan, ".filter_tunes_spec")
     heteroskedastic_shocks <- attr(.plan_ctx$plan, ".shock_scale_spec")
@@ -572,8 +573,40 @@ run_mode_finding <- function(solved,
   ## implements (the single home of that check).
   use_obc <- .spec_obc_active(spec)
 
-  obc_specs <- NULL
-  if (use_obc) {
+  ## ONE estimation context holds every likelihood option of the spec. The
+  ## objective is built from it, the predicates below read it, the result
+  ## stores it (sampler stage, forecasts). An option that is not in it does not
+  ## reach the target (review 2026-12-22 V1/V2: ms_spec and tpf_options were
+  ## dropped here).
+  ## With OBC the filter is likelihood$obc_filter (pkf, ppf or copf).
+  lp_likelihood <- if (use_obc) lik$obc_filter else likelihood
+  obc_specs <- if (use_obc) obc_parse_tags(model)
+  lp_ctx <- estimation_context(
+    me_variance     = me_variance,
+    likelihood      = lp_likelihood,
+    lik_init        = lik_init,
+    filter_method   = filter_method,
+    singular_obs    = singular_obs,
+    me_extra        = me_extra,
+    shock_scale     = shock_scale_mat,
+    freq_band       = freq_band,
+    system_priors   = system_priors,
+    tpf_options     = lik$tpf_options,
+    obc_options     = lik$obc_options,
+    obc_specs       = obc_specs,
+    gradient_policy = lik$gradient_policy,
+    ms_spec         = lik$ms_spec,
+    ms_struct_spec  = lik$ms_struct_spec,
+    ms_collapse     = lik$ms_collapse,
+    student_df      = lik$student_df,
+    ## pruned_order = 3 is only valid with likelihood "pruned" or "tpf"
+    pruned_order    = if (lp_likelihood %in% c("pruned", "tpf")) pruned_order else 2L
+  )
+  lp_ctx$infeasible_penalty <- lik$infeasible_penalty
+  if (!is.null(plan)) lp_ctx$plan <- plan
+
+  .mf_dots <- lp_dots
+  if (use_obc && identical(lp_likelihood, "pkf")) {
     ## Announced, not silent: an OBC model is estimated through the OBC/PKF
     ## log-posterior (per the fail-loud-on-fidelity-downgrade convention).
     .vcat("  OBC model detected -- using PKF log-posterior\n")
@@ -583,37 +616,30 @@ run_mode_finding <- function(solved,
             "likelihoods cannot represent occasionally-binding constraints). ",
             "Pass posterior_options = list(obc_filter = \"ppf\"|\"copf\") to ",
             "use a particle filter instead.")
-    obc_specs   <- obc_parse_tags(model)
     log_post_fn <- make_log_posterior_obc_pkf(
       model, data, priors, obs_vars, compiled,
       specs       = obc_specs,
       me_variance = me_variance,
-      max_inner   = lik$obc_max_inner
+      max_inner   = lik$obc_max_inner,
+      power       = lik$power_posterior
     )
   } else {
-    ## CPM routing (v1 limitation, documented on make_log_posterior_tpf's
-    ## `burn_in_init` @param): when likelihood$tpf_options$cpm_rho_u is set,
-    ## the sampler stage will later dispatch this closure to rwmh_cpm(),
-    ## which calls it with a non-NULL U_list on every step after the priming
-    ## call. burn_in_init > 0 hard-errors against a supplied U_list (the CPM
-    ## slot layout has no burn-in slots), so this is the build site that must
-    ## pin burn_in_init = 0L for that case -- unless the caller already passed
-    ## burn_in_init explicitly.
-    .mf_dots <- lp_dots
-    .cpm_rho_u <- lik$tpf_options$cpm_rho_u %||% NULL
-    if (identical(likelihood, "tpf") && !is.null(.cpm_rho_u) &&
-        is.null(.mf_dots$burn_in_init)) {
-      .mf_dots$burn_in_init <- 0L
+    if (use_obc) {
+      .vcat(sprintf("  OBC model detected -- using the %s particle filter\n",
+                    toupper(lp_likelihood)))
+      .mf_dots$specs <- .mf_dots$specs %||% obc_specs
     }
     ## The target, ONE list: the objective gets it all and the Step-5
     ## gradient gets the part make_posterior_grad() takes (the
     ## gradient used to miss the extras and the tempering exponent passed
     ## through them, and so differentiated another posterior). The exponent
-    ## is the typed field (validate_spec() refuses it as an `extra`).
+    ## is the typed field (validate_spec() refuses it as an `extra`). The
+    ## context repeats these values and adds the ones make_log_posterior() has
+    ## no argument for.
     lp_target <- list(
       me_variance        = me_variance,
-      likelihood         = likelihood,
-      pruned_order       = pruned_order,
+      likelihood         = lp_likelihood,
+      pruned_order       = lp_ctx$pruned_order,
       lik_init           = lik_init,
       filter_method      = filter_method,
       singular_obs       = singular_obs,
@@ -627,7 +653,8 @@ run_mode_finding <- function(solved,
     ## pskf factory takes it
     if (identical(likelihood, "pskf")) lp_target$pskf_cdf <- lik$pskf_cdf
     log_post_fn <- do.call(make_log_posterior,
-      c(list(model, data, priors, obs_vars, compiled), lp_target, .mf_dots))
+      c(list(model, data, priors, obs_vars, compiled), lp_target,
+        list(ctx = lp_ctx), .mf_dots))
   }
 
   # -------------------------------------------------------------------
@@ -665,19 +692,13 @@ run_mode_finding <- function(solved,
 
   mo <- modifyList(list(), mode_options)
 
-  ## Build a temporary ctx to use .ctx_is_standard_gaussian (avoids duplication).
-  .tmp_mode_ctx <- estimation_context(
-    me_variance  = me_variance,
-    likelihood   = likelihood,
-    me_extra     = me_extra,
-    shock_scale  = shock_scale_mat,
-    freq_band    = freq_band,
-    pruned_order = pruned_order,
-    student_df   = lik$student_df
-  )
-  par_standard <- .ctx_is_standard_gaussian(.tmp_mode_ctx, use_obc = use_obc,
+  par_standard <- .ctx_is_standard_gaussian(lp_ctx, use_obc = use_obc,
                                             model = model)
-  rm(.tmp_mode_ctx)
+  is_ms <- !is.null(lp_ctx$ms_spec) || !is.null(lp_ctx$ms_struct_spec)
+  ## The exact gradient: unless opted out per run (mode_options) or by the
+  ## spec (likelihood$gradient_policy = "numerical"); none for MS.
+  use_exact_grad <- isTRUE(mo$use_analytic_grad %||% TRUE) &&
+    !identical(lp_ctx$gradient_policy, "numerical") && !is_ms
   ## Decouple the parallel MULTI-START (Step 5) from the parallel HESSIAN
   ## (Step 6, use_par_hess below -- independent).
   ##
@@ -716,7 +737,7 @@ run_mode_finding <- function(solved,
   ## per-daemon pool path (no host gradient) builds it on each daemon under
   ## the same eligibility (grad_on_pool).
   grad_fn <- NULL
-  grad_on_pool <- isTRUE(mo$use_analytic_grad %||% TRUE) && !use_obc &&
+  grad_on_pool <- use_exact_grad && !use_obc &&
     identical(likelihood, "gaussian") && par_standard
 
   if (!isTRUE(optimise)) {
@@ -790,7 +811,7 @@ run_mode_finding <- function(solved,
         ##
         system_priors  = system_priors,
         transform      = mode_transform,
-        analytic_grad  = isTRUE(mo$use_analytic_grad %||% TRUE),
+        analytic_grad  = use_exact_grad,
         likelihood     = likelihood, freq_band = freq_band,
         ## the stage's own lik_init: run_mode_mirai re-binds .worker_lp to it
         ## (pool_ready) and the chains build their gradients with it.
@@ -829,7 +850,7 @@ run_mode_finding <- function(solved,
       ## cmaes_newrat chains converge (FD-only newrat is far too slow). Only the
       ## standard recompile-per-daemon path can build it. Opt out via
       ## mode_options$use_analytic_grad = FALSE.
-      analytic_grad = par_standard && isTRUE(mo$use_analytic_grad %||% TRUE),
+      analytic_grad = par_standard && use_exact_grad,
       likelihood   = likelihood,
       ## The pool's .worker_lp and the chains' gradients use this init; it
       ## defaulted to "auto" whatever the stage's lik_init was.
@@ -850,7 +871,7 @@ run_mode_finding <- function(solved,
     ## gradient-polished step never regresses the CMA-ES result. Opt out with
     ## mode_options$use_analytic_grad = FALSE.
     grad_fn <- NULL
-    use_analytic_grad <- isTRUE(mo$use_analytic_grad %||% TRUE)
+    use_analytic_grad <- use_exact_grad
     ## Methods that use a gradient: combined, nelder, cmaes_jade (L-BFGS-B
     ## polish), and the newrat/cmaes_newrat csminwel stages.
     methods_using_grad <- c("combined", "nelder", "cmaes_jade",
@@ -914,7 +935,7 @@ run_mode_finding <- function(solved,
     h0_method <- mo$h0_method %||% "auto"   # "auto" | "numderiv" | "analytic"
     ## Shared eligibility for an analytic-quality H0 seed (standard Gaussian KF).
     h0_eligible <- method %in% c("newrat", "cmaes_newrat") && !use_obc &&
-      identical(likelihood, "gaussian") &&
+      identical(likelihood, "gaussian") && !is_ms &&
       is.null(me_extra) && is.null(shock_scale_mat) && !anyNA(data)
 
     ## Option B: when a parallel pool is available, seed newrat's H0 from a
@@ -1067,8 +1088,8 @@ run_mode_finding <- function(solved,
   ## failure or inapplicable model. Cached in the result for NUTS/Laplace reuse.
   hessian_exact <- NULL
   .allows_exact_hess <- identical(likelihood, "gaussian") &&
-    !isTRUE(use_obc) && is.null(me_extra) && is.null(shock_scale_mat) &&
-    !anyNA(data) &&
+    !isTRUE(use_obc) && !is_ms && is.null(me_extra) &&
+    is.null(shock_scale_mat) && !anyNA(data) &&
     ## posterior_hessian() has no curvature kernel for these inits (it
     ## refuses them; see .rmf_h0_init_in_force)
     !(lik_init %in% c("diffuse", "kappa"))
@@ -1172,30 +1193,10 @@ run_mode_finding <- function(solved,
   .vcat("  Mode-finding complete\n")
   .vcat("================================================================\n\n")
 
-  ## Build estimation context to store in the result: the ctx carries all
-  ## options so they can be read back without loss (system_priors, freq_band).
-  ## Store plan provenance in mode_ctx$plan.
-  ## When use_obc = TRUE, stamp the OBC filter type (likelihood$obc_filter) so
-  ## that conditional_forecast() dispatches to the correct terminal-state path
-  ## (ppf/copf stamping). The mode stage always
-  ## builds make_log_posterior_obc_pkf.
-  mode_ctx_likelihood <- if (use_obc) lik$obc_filter else likelihood
-  mode_ctx <- estimation_context(
-    me_variance   = me_variance,
-    likelihood    = mode_ctx_likelihood,
-    lik_init      = lik_init,
-    me_extra      = me_extra,
-    shock_scale   = shock_scale_mat,
-    freq_band     = freq_band,
-    system_priors = system_priors,
-    tpf_options   = lik$tpf_options,
-    obc_specs     = obc_specs,
-    student_df    = lik$student_df,
-    ## pruned_order=3 is only valid with likelihood="pruned" or "tpf"; the
-    ## OBC branch rewrites the ctx likelihood, so fall back to the default there.
-    pruned_order  = if (mode_ctx_likelihood %in% c("pruned", "tpf")) pruned_order else 2L
-  )
-  if (!is.null(plan)) mode_ctx$plan <- plan
+  ## The result stores the context the objective was built from: every option
+  ## can be read back from it (sampler stage, conditional_forecast()'s
+  ## OBC-filter dispatch).
+  mode_ctx <- lp_ctx
 
   result <- list(
     solved         = solved,

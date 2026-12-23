@@ -32,6 +32,16 @@ print.GlobalSolution <- function(x, ...) {
   invisible(x)
 }
 
+## `init_state` in state order.  A named vector may carry more than the states
+## (a whole steady state); an unnamed one has one entry per state.
+#' @noRd
+.global_match_state <- function(x, state_names, caller) {
+  if (!is.null(names(x)) && all(state_names %in% names(x))) x <- x[state_names]
+  stats::setNames(
+    .obc_match_state_init(x, state_names, "init_state", caller), state_names)
+}
+
+
 #' Evaluate the global policy function at given state (lag) points
 #'
 #' @param object  A \code{GlobalSolution} object.
@@ -115,13 +125,12 @@ simulate.GlobalSolution <- function(object, nsim = 100L, seed = NULL,
   n_state     <- length(state_names)
   n_endo      <- length(endo)
   n_exo       <- length(exo)
-  shock_sds   <- object$shock_sds
 
   ## Initial state lag
   if (is.null(init_state)) {
     state_lag <- object$ss_vals[state_names]
   } else {
-    state_lag <- init_state[state_names]
+    state_lag <- .global_match_state(init_state, state_names, "simulate")
   }
 
   out <- matrix(NA_real_, nrow = nsim, ncol = n_endo)
@@ -136,7 +145,7 @@ simulate.GlobalSolution <- function(object, nsim = 100L, seed = NULL,
     ## psi*eps_t. This is the recursion .global_pf_loglik() filters (F1-C
     ## timing audit); the previous ordering applied eps_t to period t+1 and
     ## so returned a shock-free first row.
-    eps_t <- rnorm(n_exo, mean = 0, sd = shock_sds)
+    eps_t <- drop(object$shock_root %*% rnorm(n_exo))
     names(eps_t) <- exo
     feed <- object$compute_next_lag(state_lag, eps_t)
 
@@ -268,25 +277,6 @@ euler_errors <- function(x, ...) UseMethod("euler_errors")
 }
 
 
-## Tensor-product Gauss-Hermite rule over `n_exo` independent shocks with
-## standard deviations `sds`.  Identical construction (and therefore identical
-## node/weight ORDER) to solve_global()'s `expected_residual()`.
-#' @noRd
-.acc_quad <- function(n_quad, sds) {
-  gh    <- gauss_hermite(n_quad)
-  n_exo <- length(sds)
-  if (n_exo == 1L)
-    return(list(nodes = matrix(gh$nodes * sds[1L], ncol = 1L),
-                weights = gh$weights))
-  qn <- lapply(seq_len(n_exo), function(k) gh$nodes * sds[k])
-  nodes <- as.matrix(expand.grid(qn))
-  wm    <- as.matrix(expand.grid(replicate(n_exo, gh$weights,
-                                           simplify = FALSE)))
-  w     <- apply(wm, 1L, prod)
-  list(nodes = nodes, weights = w / sum(w))
-}
-
-
 ## ---- Policy adapters -----------------------------------------------------
 ## Both adapters expose the SAME two primitives, so the accuracy engine below
 ## never branches on the solution type:
@@ -308,6 +298,7 @@ euler_errors <- function(x, ...) UseMethod("euler_errors")
     exo          = g$shock_names,
     ss_vals      = g$ss_vals,
     shock_sds    = g$shock_sds[g$shock_names],
+    shock_root   = g$shock_root,
     state_domain = g$state_domain,
     y_at = function(state_lag, eps) {
       lag <- if (any(eps != 0)) g$compute_next_lag(state_lag, eps) else
@@ -351,8 +342,21 @@ euler_errors <- function(x, ...) UseMethod("euler_errors")
 }
 
 
+## The shock covariance of a perturbation rule: caller's `params` > dr$Sigma_e
+## > model (.resolve_sigma_e()), the computed parameters filled in.
 #' @noRd
-.acc_policy_dr <- function(dr, model, params, shock_sds = NULL) {
+.acc_sigma_e <- function(dr, model, params) {
+  if (!is.null(params))
+    params <- .params_at_ss(model, params, solved = params)
+  else if (is.null(dr$Sigma_e))
+    params <- .params_at_ss(model, model$param_values,
+                            solved = model$param_values)
+  .resolve_sigma_e(dr, model, params)
+}
+
+#' @noRd
+.acc_policy_dr <- function(dr, model, params, shock_sds = NULL,
+                           Sigma_e = NULL) {
   order <- if (inherits(dr, "DecisionRules3")) 3L else
            if (inherits(dr, "DecisionRules2")) 2L else 1L
   sn    <- dr$state_vars
@@ -360,14 +364,27 @@ euler_errors <- function(x, ...) UseMethod("euler_errors")
   exo   <- dr$exo_names
   ss    <- dr$ys
   ss_s  <- ss[sn]
-  if (is.null(shock_sds)) shock_sds <- .get_shock_sds(model, params)[exo]
+  ## `Sigma_e` (from .resolve_sigma_e()) is the covariance of the solution;
+  ## without it the model's own law at `params`
+  law    <- if (is.null(Sigma_e)) {
+    .global_shock_law(model, exo, params, sds = shock_sds)
+  } else {
+    root <- .global_shock_root(Sigma_e)
+    if (is.null(root))
+      .dynhr_abort("euler_errors / den_haan_marcet: the shock covariance is ",
+                   "not positive semidefinite.",
+                   class = "dynhr_error_shocks_spec")
+    list(sds = stats::setNames(sqrt(diag(as.matrix(Sigma_e))), exo),
+         root = root)
+  }
 
   list(
     state_names  = sn,
     endo         = endo,
     exo          = exo,
     ss_vals      = ss,
-    shock_sds    = shock_sds,
+    shock_sds    = law$sds,
+    shock_root   = law$root,
     state_domain = NULL,
     y_at = function(state_lag, eps) {
       x <- as.numeric(state_lag[sn] - ss_s)
@@ -385,9 +402,10 @@ euler_errors <- function(x, ...) UseMethod("euler_errors")
 ## GlobalSolution) uses that instead, so the perturbation and projection
 ## batteries can be pointed at the SAME box.
 #' @noRd
-.acc_state_domain_dr <- function(dr, model, params, n_sd = 2) {
+.acc_state_domain_dr <- function(dr, model, params, n_sd = 2,
+                                 Sigma_e = NULL) {
   sn <- dr$state_vars
-  s  <- .dr_state_sd(dr, model, params)
+  s  <- .dr_state_sd(dr, model, params, Sigma_e = Sigma_e)
   sd_s <- if (is.null(s)) rep(0.1, length(sn)) else unname(s[sn])
   dom <- vector("list", length(sn)); names(dom) <- sn
   for (j in seq_along(sn)) {
@@ -436,7 +454,7 @@ euler_errors <- function(x, ...) UseMethod("euler_errors")
          paste(setdiff(map$m1$name, sn), collapse = ", "),
          ") that are not states of the supplied solution.", call. = FALSE)
 
-  quad    <- .acc_quad(n_quad, pol$shock_sds[exo])
+  quad    <- .global_quad(n_quad, pol$shock_root)
   n_combo <- nrow(quad$nodes)
   zero_e  <- setNames(numeric(length(exo)), exo)
 
@@ -667,9 +685,14 @@ euler_errors.DecisionRules <- function(x, compiled, params = NULL,
     stop("euler_errors: a `compiled` model is required for a perturbation ",
          "decision rule (the residuals are the model's own).", call. = FALSE)
   model  <- model  %||% compiled$model
+  ## the caller's `params` argument decides the covariance: resolve it before
+  ## defaulting, or the model would beat dr$Sigma_e
+  Sigma_e <- .acc_sigma_e(x, model, params)
   params <- params %||% model$param_values
-  pol    <- .acc_policy_dr(x, model, params)
-  dom    <- state_domain %||% .acc_state_domain_dr(x, model, params, n_sd)
+  params <- .params_at_ss(model, params, solved = params)
+  pol    <- .acc_policy_dr(x, model, params, Sigma_e = Sigma_e)
+  dom    <- state_domain %||%
+    .acc_state_domain_dr(x, model, params, n_sd, Sigma_e = Sigma_e)
   grid   <- .acc_grid(dom, pol$state_names, n_grid)
   res    <- .acc_residual_grid(pol, compiled, params, grid, n_quad,
                                normalize_by)
@@ -723,7 +746,6 @@ den_haan_marcet <- function(x, ...) UseMethod("den_haan_marcet")
   sn   <- pol$state_names
   exo  <- map$exo
   ssv  <- pol$ss_vals
-  sds  <- pol$shock_sds[exo]
 
   if (!all(map$m1$name %in% sn))
     stop("den_haan_marcet: the model has lagged variables that are not ",
@@ -740,9 +762,9 @@ den_haan_marcet <- function(x, ...) UseMethod("den_haan_marcet")
   e_m   <- matrix(NA_real_, total, length(exo), dimnames = list(NULL, exo))
 
   lag <- if (is.null(init_state)) setNames(ssv[sn], sn) else
-           setNames(init_state[sn], sn)
+           .global_match_state(init_state, sn, "den_haan_marcet")
   for (t in seq_len(total)) {
-    eps <- setNames(stats::rnorm(length(exo), 0, sds), exo)
+    eps <- setNames(drop(pol$shock_root %*% stats::rnorm(length(exo))), exo)
     y_t <- pol$y_at(lag, eps)
     if (!all(is.finite(y_t)))
       stop("den_haan_marcet: the simulated policy left the finite domain at ",
@@ -859,8 +881,10 @@ den_haan_marcet.DecisionRules <- function(x, compiled, params = NULL,
     stop("den_haan_marcet: a `compiled` model is required for a perturbation ",
          "decision rule.", call. = FALSE)
   model  <- model  %||% compiled$model
+  Sigma_e <- .acc_sigma_e(x, model, params)
   params <- params %||% model$param_values
-  pol    <- .acc_policy_dr(x, model, params)
+  params <- .params_at_ss(model, params, solved = params)
+  pol    <- .acc_policy_dr(x, model, params, Sigma_e = Sigma_e)
   eqi    <- equations %||% which(.acc_lead_equations(compiled, params, x$ys))
   .with_local_seed(seed,
     .acc_dhm(pol, compiled, params, n_sim, burn_in, instruments,

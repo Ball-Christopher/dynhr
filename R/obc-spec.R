@@ -56,6 +56,61 @@ obc_assert_linear <- function(model) {
 # Tag parsing
 # =============================================================================
 
+## `[mcp = 'VAR OP BOUND']`, shared by obc_parse_tags() and mcp_parse_tags() so
+## that both accept the same tags.  Groups: VAR, OP, BOUND (a number or an
+## expression in the parameters).
+## @noRd
+.mcp_tag_regex <-
+  "mcp\\s*=\\s*['\"]\\s*(\\w+)\\s*([<>]=?)\\s*([^'\"<>=]+?)\\s*['\"]"
+
+## list(bound_expr = text, bound_at = value) for a bound that names a
+## parameter, else list(): only such a bound has to be evaluated again at each
+## parameter vector. `value` is the number the text gave, so that a bound the
+## caller has set by hand can be told from it.
+## @noRd
+.obc_bound_expr <- function(text, model, value) {
+  words <- regmatches(text, gregexpr("[A-Za-z_][A-Za-z0-9_]*", text))[[1L]]
+  if (any(words %in% names(model$param_values)))
+    list(bound_expr = text, bound_at = value)
+  else list()
+}
+
+## The text of a bound that must be evaluated at the parameters in force, or
+## NULL: a number, or a bound the caller has replaced since the text was read
+## (NA counts as not set).
+## @noRd
+.obc_bound_text <- function(spec) {
+  expr <- spec[["bound_expr"]]
+  if (is.null(expr) || is.na(expr)) return(NULL)
+  at <- spec[["bound_at"]]
+  now <- as.numeric(spec[["bound"]])
+  if (!is.null(at) && length(now) && !is.na(now) &&
+      !identical(now, as.numeric(at)))
+    return(NULL)
+  expr
+}
+
+## The specs with their parameter-dependent bounds evaluated at `params`. A
+## bound without a finite value there gives NULL, or an error from `caller`.
+## @noRd
+.obc_specs_at <- function(specs, params, caller = NULL) {
+  for (j in seq_along(specs)) {
+    expr <- .obc_bound_text(specs[[j]])
+    if (is.null(expr)) next
+    v <- .mcp_eval_bound(expr, params)
+    if (!is.finite(v)) {
+      if (is.null(caller)) return(NULL)
+      .dynhr_abort(caller, "(): the bound `", expr, "` of ",
+                   specs[[j]]$var_name, " has no finite value at the ",
+                   "parameters.", class = "dynhr_error_input")
+    }
+    specs[[j]]$bound <- v
+    specs[[j]]$bound_at <- v
+  }
+  specs
+}
+
+
 #' Parse MCP equation tags from a dynhr_mod object
 #'
 #' Reads \code{model$equations[[i]]$tag}, which the parser already populates from
@@ -65,6 +120,8 @@ obc_assert_linear <- function(model) {
 #' Tag format (from Dynare): mcp = 'VAR OP BOUND'
 #'   e.g. "mcp = 'r > -0.00401606'"  (ZLB lower bound on r)
 #'        "mcp = 'y < 0.01'"         (capacity upper bound on y)
+#'        "mcp = 'r > -rbar'"        (an expression in the parameters,
+#'                                   evaluated at model$param_values)
 #'
 #' Note: the constrained variable (VAR) is the one that gets the box constraint
 #' in PATH. It is NOT necessarily the LHS variable of the tagged equation.
@@ -103,13 +160,13 @@ obc_parse_tags <- function(model) {
           stop(sprintf(paste0(
             "Complementarity bound '%s' on equation %d could not be ",
             "evaluated from the model's parameter values.\n"), bexpr, i))
-        specs <- c(specs, list(list(
+        specs <- c(specs, list(c(list(
           eq_idx   = i,
           var_idx  = var_idx,
           var_name = cc$variable,
           op       = if (side == "lower") ">" else "<",
           bound    = bound
-        )))
+        ), .obc_bound_expr(bexpr, model, bound))))
       }
       next
     }
@@ -123,32 +180,29 @@ obc_parse_tags <- function(model) {
     # Match:  mcp = 'VAR OP BOUND'  (single or double quotes, flexible spacing)
     # VAR:    word characters (alphanumeric + underscore)
     # OP:     > >= < <=
-    # BOUND:  numeric literal  (e.g. -0.004)  OR  parameter name  (e.g. zlb_floor)
-    m <- regmatches(tag, regexec(
-      paste0("mcp\\s*=\\s*['\"]\\s*(\\w+)\\s*([<>]=?)\\s*",
-             "([+-]?(?:[0-9]*\\.?[0-9]+(?:[eE][+-]?[0-9]+)?|\\w+))\\s*['\"]"),
-      tag, perl = TRUE
-    ))[[1]]
+    # BOUND:  numeric literal or an expression in the parameters
+    #         (-0.004, zlb_floor, -rbar, rbar - 0.01)
+    if (!grepl("mcp\\s*=", tag, perl = TRUE)) next   # tag present, not an mcp tag
+    m <- regmatches(tag, regexec(.mcp_tag_regex, tag, perl = TRUE))[[1]]
 
-    if (length(m) < 4) next   # tag present but not an mcp tag
+    if (length(m) < 4) {
+      stop(sprintf(
+        "MCP tag on equation %d is not of the form mcp = 'var > bound' or 'var < bound': %s\n",
+        i, tag))
+    }
 
     var_name  <- m[2]
     op_raw    <- m[3]
     bound_str <- m[4]
 
-    # Evaluate bound: literal number or parameter name
     bound <- suppressWarnings(as.numeric(bound_str))
-    if (is.na(bound)) {
-      # Try to look up as a parameter name
-      pv <- model$param_values[[bound_str]]
-      if (!is.null(pv) && is.finite(pv)) {
-        bound <- as.numeric(pv)
-      } else {
-        stop(sprintf(
-          "MCP bound '%s' on equation %d is neither a numeric literal nor a known parameter.\n",
-          bound_str, i
-        ))
-      }
+    if (is.na(bound)) bound <- .mcp_eval_bound(bound_str, model$param_values)
+    if (!is.finite(bound)) {
+      stop(sprintf(paste0(
+        "MCP bound '%s' on equation %d could not be evaluated: it must be a ",
+        "numeric literal or an expression in parameters with finite values.\n"),
+        bound_str, i
+      ))
     }
 
     op <- if (startsWith(op_raw, ">")) ">" else "<"
@@ -161,13 +215,13 @@ obc_parse_tags <- function(model) {
       ))
     }
 
-    specs <- c(specs, list(list(
+    specs <- c(specs, list(c(list(
       eq_idx   = i,
       var_idx  = var_idx,
       var_name = var_name,
       op       = op,
       bound    = bound
-    )))
+    ), .obc_bound_expr(bound_str, model, bound))))
   }
 
   if (length(specs) == 0L) {
@@ -191,18 +245,15 @@ obc_parse_tags <- function(model) {
 #' eq_idx resolution: finds the equation whose LHS (as an AST string) matches
 #' var_name. For linear models the LHS is always a bare variable name.
 #'
-#' When \code{ss} and \code{params} are supplied (both non-NULL), expression
-#' bounds such as \code{PHI*steady_state(iv)} are evaluated: each
-#' \code{steady_state(X)} is replaced with the numeric value \code{ss[X]},
-#' then the resulting expression is eval'd in an environment containing all
-#' model parameters.  This mirrors the resolution logic in
-#' \code{.occbin_eval_bind_condition} and is required for the
-#' \code{method="pwlinear"} OccBin path.
+#' Bounds that are expressions are evaluated at \code{params}; with \code{ss},
+#' each \code{steady_state(X)} in them is replaced with \code{ss[X]} (as in
+#' \code{.occbin_eval_bind_condition}; the \code{method="pwlinear"} OccBin path
+#' needs it).
 #'
 #' @param raw_specs  List from parse_occbin_constraints_block()
 #' @param model      dynhr_mod (already parsed, with equations and var_names)
-#' @param ss         Named numeric SS vector (optional; needed for expression bounds)
-#' @param params     Named numeric parameter vector (optional; needed for expression bounds)
+#' @param ss         Named numeric SS vector (optional; needed for steady_state(X))
+#' @param params     Named numeric parameter vector (default: the calibration)
 #' @return List of resolved OBC specs, same shape as obc_parse_tags() output
 #'   plus extra fields: $name, $bind_eqs, $relax_str, $source = "occbin_block"
 #' @noRd
@@ -244,66 +295,43 @@ obc_resolve_block_specs <- function(raw_specs, model, ss = NULL, params = NULL) 
       ))
     }
 
-    # Resolve bound value: numeric literal, parameter reference, or full expression
+    # Resolve the bound: a number, or an expression in the parameters and
+    # steady_state(X), at `params` (default: the calibration). A-SEC: the text
+    # is evaluated in the .mod allowlist sandbox by .mcp_eval_bound().
     bound_val <- rs$bound
+    from_text <- list()
     if (is.na(bound_val) && is.character(rs$bound_expr) && nzchar(rs$bound_expr)) {
       expr <- rs$bound_expr
-
-      # Try 1: bare parameter name (fast path, no eval needed)
-      param_val <- model$param_values[expr]
-      if (!is.na(param_val)) {
-        bound_val <- as.numeric(param_val)
-      } else if (!is.null(model$params) && expr %in% names(model$params)) {
-        bound_val <- as.numeric(model$params[[expr]])
-      }
-
-      # Try 2: full expression with steady_state(X) calls (needs ss + params)
-      if (is.na(bound_val) && !is.null(ss) && !is.null(params)) {
-        # Build evaluation environment: all model parameters
-        eval_env <- as.list(params)
-
-        # Substitute steady_state(X) → numeric value from ss
-        caps <- regmatches(expr,
-                           gregexpr("steady_state\\s*\\(\\s*(\\w+)\\s*\\)",
-                                    expr, perl = TRUE))[[1]]
-        for (cap in caps) {
-          vname  <- sub("steady_state\\s*\\(\\s*(\\w+)\\s*\\)", "\\1", cap, perl = TRUE)
-          vi_ss  <- match(vname, names(ss))
-          if (is.na(vi_ss)) vi_ss <- match(vname, var_names)
-          ss_val <- if (!is.na(vi_ss)) ss[vi_ss] else NA_real_
-          if (is.na(ss_val)) {
-            .dynhr_warn(sprintf(
-              "obc_resolve_block_specs: steady_state(%s) not found in ss; ",
-              vname), "bound expression may be NA.")
-          }
-          expr <- gsub(cap, as.character(ss_val), expr, fixed = TRUE)
+      caps <- regmatches(expr,
+                         gregexpr("steady_state\\s*\\(\\s*(\\w+)\\s*\\)",
+                                  expr, perl = TRUE))[[1]]
+      if (!is.null(ss)) for (cap in caps) {
+        vname  <- sub("steady_state\\s*\\(\\s*(\\w+)\\s*\\)", "\\1", cap, perl = TRUE)
+        vi_ss  <- match(vname, names(ss))
+        if (is.na(vi_ss)) vi_ss <- match(vname, var_names)
+        ss_val <- if (!is.na(vi_ss)) ss[[vi_ss]] else NA_real_
+        if (is.na(ss_val)) {
+          .dynhr_warn(sprintf(
+            "obc_resolve_block_specs: steady_state(%s) not found in ss; ",
+            vname), "bound expression may be NA.")
         }
-
-        # Evaluate the expression -- A-SEC: inside the .mod allowlist sandbox
-        # (params-seeded), never the function frame; a disallowed call aborts
-        # with dynhr_error_unsafe_mod_expression (re-raised past the NA
-        # fallback) instead of executing.
-        bound_val <- tryCatch({
-          v <- .dynhr_sandbox_eval(expr, .dynhr_param_eval_env(eval_env),
-                                   .dynhr_safe_fn_names,
-                                   context = "the occbin_constraints bound")
-          if (is.null(v)) NA_real_ else as.numeric(v)
-        },
-          error = function(e) .dynhr_reraise_unsafe(e, NA_real_)
-        )
+        expr <- gsub(cap, paste0("(", format(ss_val, digits = 17), ")"), expr,
+                     fixed = TRUE)
       }
-
+      bound_val <- .mcp_eval_bound(expr, params %||% model$param_values)
       if (is.na(bound_val)) {
         stop(sprintf(
           paste0("occbin_constraints: cannot resolve bound expression '%s' for ",
                  "constraint '%s'. Bound must be a numeric literal, a parameter name, ",
                  "or an expression involving parameters and steady_state(X) calls. ",
-                 "For expression bounds, supply ss and params to obc_resolve_block_specs."),
+                 "For steady_state(X), supply ss to obc_resolve_block_specs."),
           rs$bound_expr, rs$name))
       }
+      if (length(caps) == 0L)
+        from_text <- .obc_bound_expr(expr, model, bound_val)
     }
 
-    specs <- c(specs, list(list(
+    specs <- c(specs, list(c(list(
       eq_idx    = eq_idx,
       var_idx   = var_idx,
       var_name  = rs$var_name,
@@ -313,7 +341,7 @@ obc_resolve_block_specs <- function(raw_specs, model, ss = NULL, params = NULL) 
       bind_eqs  = rs$bind_eqs,
       relax_str = rs$relax_str,
       source    = "occbin_block"
-    )))
+    ), from_text)))
   }
 
   specs
@@ -335,10 +363,7 @@ obc_resolve_block_specs <- function(raw_specs, model, ss = NULL, params = NULL) 
 #' @return List of OBC spec lists (same shape as obc_parse_tags() output)
 #' @noRd
 obc_collect_specs <- function(model) {
-  has_tags <- any(vapply(model$equations,
-                         function(e) (!is.na(e$tag) && nzchar(trimws(e$tag))) ||
-                           !is.null(e$complementarity),
-                         logical(1)))
+  has_tags <- .model_has_obc_tags(model)
   has_block <- length(model$occbin_constraints) > 0L
 
   if (!has_tags && !has_block) {

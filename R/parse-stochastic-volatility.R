@@ -18,11 +18,12 @@
 #'
 #' @param body Body text of the stochastic_volatility block (between
 #'   \code{stochastic_volatility;} and \code{end;}).
+#' @param param_names Declared parameters; a name not among them is refused.
 #' @return A list with one element \code{sv}: a data.frame with column
 #'   \code{shock} (character) and list columns \code{mu}, \code{rho},
 #'   \code{sigma_eta} (each element a length-1 numeric or character).
 #' @noRd
-parse_stochastic_volatility_block <- function(body) {
+parse_stochastic_volatility_block <- function(body, param_names = NULL) {
   entries <- list()
 
   stmts <- strsplit(body, ";")[[1]]
@@ -37,7 +38,14 @@ parse_stochastic_volatility_block <- function(body) {
     rhs <- trimws(rhs)
     num <- suppressWarnings(as.numeric(rhs))
     if (!is.na(num)) return(num)
-    if (grepl("^[A-Za-z_][A-Za-z0-9_]*$", rhs)) return(rhs)
+    if (grepl("^[A-Za-z_][A-Za-z0-9_]*$", rhs)) {
+      if (!is.null(param_names) && !(rhs %in% param_names))
+        stop(sprintf(
+          paste0("stochastic_volatility: %s for shock '%s' names '%s', which ",
+                 "is not a declared parameter."), key, shock, rhs),
+          call. = FALSE)
+      return(rhs)
+    }
     stop(sprintf(
       paste0("stochastic_volatility: %s for shock '%s' must be a number or a ",
              "parameter name (got '%s')."), key, shock, rhs), call. = FALSE)

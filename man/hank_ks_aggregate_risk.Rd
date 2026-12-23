@@ -28,9 +28,10 @@ household calibration (\code{a_grid}, \code{Pi}, \code{e}, \code{beta},
 \code{eis}, \code{amin}), the firm calibration (\code{alpha},
 \code{delta}) and the deterministic reference point \code{K_ss}.}
 
-\item{Z_grid}{Numeric length-\code{n_z} aggregate TFP levels, or a list as
-returned by \code{\link{hank_tfp_chain}} (in which case \code{Pi_Z} is
-taken from it). \code{Z_grid = 1} with \code{Pi_Z = matrix(1)} is the
+\item{Z_grid}{Numeric length-\code{n_z} aggregate TFP levels (their range
+must contain \code{ks$Z}), or a list as returned by
+\code{\link{hank_tfp_chain}} (in which case \code{Pi_Z} is taken from it
+and its levels are multiplied by \code{ks$Z}). \code{Z_grid = 1} with \code{Pi_Z = matrix(1)} is the
 degenerate (no aggregate risk) chain.}
 
 \item{Pi_Z}{Row-stochastic \code{n_z x n_z} aggregate transition matrix.}

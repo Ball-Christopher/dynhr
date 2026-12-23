@@ -13,14 +13,19 @@ solve_lyapunov(A, B, max_iter = 500L, tol = 1e-14)
 
 \item{max_iter}{Maximum iterations}
 
-\item{tol}{Convergence tolerance, RELATIVE to \code{max(abs(X))}: the
-doubling iteration stops once the largest change in \code{X} is at most
-\code{tol * max(abs(X))}, so the solution is scale-equivariant
-(\code{solve_lyapunov(A, c * B) = c * solve_lyapunov(A, B)} to round-off
-for any \code{c > 0}).}
+\item{tol}{Convergence tolerance, relative to each entry's own scale: the
+doubling iteration stops once the change in \code{X[i, j]} is at most
+\code{tol * sqrt(X[i, i] * X[j, j])}, so the solution is
+scale-equivariant (\code{solve_lyapunov(A, c * B) = c *
+solve_lyapunov(A, B)} to round-off for any \code{c > 0}) and states
+measured in small units are solved as accurately as the others.}
 }
 \value{
-Solution matrix X
+Solution matrix X, or a matrix of \code{NaN} when there is none:
+  \code{B} drives a root of \code{A} on or outside the unit circle. A root
+  within \code{1e-10} of the circle counts as being on it, because a unit
+  root computed in floating point can come out just below one. A unit root
+  that \code{B} does not drive leaves a finite solution.
 }
 \description{
 Uses the doubling algorithm for efficiency.

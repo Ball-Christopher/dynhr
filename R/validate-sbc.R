@@ -290,17 +290,26 @@ sbc_ranks <- function(theta_tilde, draws_mat, thin = 1L) {
 #' \strong{Diagnostics (per parameter).}
 #' \describe{
 #'   \item{\code{mean_rank_z}}{\code{z = (mean(rank)/L - 0.5) *
-#'     sqrt(12 * n_repl)}. Under uniformity, \code{rank/L} has mean 0.5 and
-#'     variance \code{1/12}, so this is (asymptotically) a standard normal
+#'     sqrt(12 * L * n_repl / (L + 2))}. Under uniformity the rank is
+#'     discrete uniform on \code{0:L}, so \code{rank/L} has mean 0.5 and
+#'     variance \code{(L + 2) / (12 L)} (\code{1/12} only as
+#'     \code{L -> Inf}), and this is (asymptotically) a standard normal
 #'     statistic sensitive to a SHIFTED posterior (elevated or depressed mean
 #'     rank) -- a signature the chi-squared statistic, which only sees
 #'     squared per-bin deviations, is not targeted at.}
-#'   \item{\code{tail_asym_z}}{With \code{n_top} / \code{n_bottom} the counts
-#'     in the last/first bin, \code{z = (n_top - n_bottom) /
-#'     sqrt(n_top + n_bottom)} (0 if \code{n_top + n_bottom == 0}). Large
-#'     \code{|z|} indicates a ONE-SIDED tail excess (consistent with a shift);
-#'     a symmetric U-shape (both tails inflated) gives \code{z ~ 0} even
-#'     though the chi-squared statistic flags it.}
+#'   \item{\code{tail_asym_z}}{Tails are the \code{w} lowest and \code{w}
+#'     highest INTEGER ranks, \code{w = max(1, floor((L + 1) / n_bins))}:
+#'     equal-size, nonempty, and independent of the histogram binning (with
+#'     \code{L = 18} and 20 bins the last bin is empty, but rank 18 is still
+#'     a tail). With \code{n_top} / \code{n_bottom} the tail counts, the
+#'     reported \code{z = (n_top - n_bottom) / sqrt(n_top + n_bottom)} (0 if
+#'     both are 0) is descriptive; its p-value \code{p_tail_asym} is EXACT:
+#'     conditional on the total tail count, \code{n_top ~ Binomial(m, 1/2)}
+#'     under uniformity (two-sided \code{binom.test}). It is reflection
+#'     symmetric (\code{r -> L - r}) and valid for sparse counts. Large
+#'     \code{|z|} indicates a ONE-SIDED tail excess (consistent with a
+#'     shift); a symmetric U-shape gives \code{z ~ 0} even though the
+#'     chi-squared statistic flags it.}
 #'   \item{\code{extreme_frac}}{Fraction of ranks exactly equal to 0 or
 #'     \code{L} -- saturated ranks, a symptom of chain ESS much smaller than
 #'     \code{L} (ESS << L collapses the rank distribution onto the
@@ -308,17 +317,22 @@ sbc_ranks <- function(theta_tilde, draws_mat, thin = 1L) {
 #' }
 #'
 #' \strong{Verdict logic (family-wise).} Each parameter contributes up to
-#' three statistics: the chi-squared p-value and two-sided normal p-values
-#' for \code{mean_rank_z} and \code{tail_asym_z} (table columns
+#' three statistics: the chi-squared p-value, a two-sided normal p-value for
+#' \code{mean_rank_z}, and the EXACT conditional-binomial tail p-value (table columns
 #' \code{p_mean_rank}, \code{p_tail_asym}). The headline \code{verdict}
 #' applies a Bonferroni correction over ALL \code{n_tests} (up to
 #' \code{3 * d}) statistics: \code{"miscalibrated"} if any p-value is at or
 #' below \code{alpha / n_tests} (\code{alpha = 0.05}), \code{"suspect"} if
 #' none is but one is at or below \code{alpha_suspect / n_tests}
-#' (\code{alpha_suspect = 0.20}), else \code{"calibrated"}. A calibrated
-#' sampler is therefore called \code{"miscalibrated"} about 5\% of the time
-#' and \code{"suspect"} or worse about 20\%, whatever the number of
-#' parameters. The table's \code{flag} column marks the parameters
+#' (\code{alpha_suspect = 0.20}), else \code{"calibrated"}. By the Bonferroni
+#' inequality the false-\code{"miscalibrated"} probability on a calibrated
+#' sampler is AT MOST \code{alpha} (and \code{"suspect"} or worse at most
+#' \code{alpha_suspect}) only insofar as each p-value is valid: the tail
+#' p-value is exact (conservative, since discrete), but the chi-squared and
+#' mean-rank p-values are asymptotic, so with few replications (small
+#' expected bin counts) or small \code{L} the nominal levels are
+#' approximate, not guaranteed, and the actual rates are typically below
+#' nominal because of Bonferroni and discreteness. The table's \code{flag} column marks the parameters
 #' responsible.
 #'
 #' \strong{Unadjusted screen.} \code{verdict_unadjusted} is the rule used up
@@ -526,36 +540,41 @@ sbc_uniformity_test <- function(ranks_mat, L = NULL, n_bins = NULL, draws = NULL
       stats::pchisq(chisq_val, df = df, lower.tail = FALSE)
 
     ## mean_rank_z: detects a SHIFTED posterior (elevated/depressed mean rank).
-    ## rank/L' ~ Uniform[0,1] under calibration => mean 0.5, sd 1/sqrt(12).
-    mean_rank_z <- (mean(ranks_j) / L_eff - 0.5) * sqrt(12 * n_repl)
+    ## Under calibration the rank is DISCRETE uniform on 0:L', so rank/L' has
+    ## mean 0.5 and variance (L'+2)/(12 L'), not the continuous 1/12: the
+    ## continuous value understates the variance by a factor L'/(L'+2) and
+    ## inflates |z| (L' = 1: by sqrt(3), enough for a false "miscalibrated"
+    ## from 43/57 ranks, whose exact two-sided binomial p is 0.193).
+    mean_rank_z <- (mean(ranks_j) / L_eff - 0.5) *
+      sqrt(12 * L_eff * n_repl / (L_eff + 2))
 
-    ## tail_asym_z: one-sided tail excess (large |z|) vs. a symmetric
-    ## U-shape (z ~ 0, caught by chisq instead). The first/last bins need
-    ## NOT hold the same number of integer ranks (floor-binning of L'+1
-    ## ranks into n_bins), so the raw difference n_top - n_bottom has a
-    ## NONZERO null mean whenever the edge bin widths differ -- with
-    ## thin_L = 25 and n_bins = 20 the null mean is approx -1.6 z-units,
-    ## enough to flip perfectly uniform ranks to "suspect"/"miscalibrated"
-    ## (caught 2026-08-04 by an exact-likelihood SBC design oracle; the
-    ## chisq path was always width-exact via expected_exact). Center by the
-    ## exact expected counts and scale by the binomial-difference sd.
-    n_bottom <- counts[1L]
-    n_top    <- counts[n_bins]
-    e_bottom <- expected_exact[1L]
-    e_top    <- expected_exact[n_bins]
-    p_bottom <- bin_widths[1L] / L_plus1
-    p_top    <- bin_widths[n_bins] / L_plus1
-    var_diff <- n_repl * (p_top * (1 - p_top) + p_bottom * (1 - p_bottom) +
-                            2 * p_top * p_bottom)
-    tail_asym_z <- if (var_diff <= 0) 0 else
-      ((n_top - e_top) - (n_bottom - e_bottom)) / sqrt(var_diff)
+    ## tail_asym: one-sided tail excess (large |z|) vs. a symmetric U-shape
+    ## (z ~ 0, caught by chisq instead). The tails are defined on INTEGER
+    ## RANKS, independent of the binning: the w lowest and the w highest
+    ## integer ranks (equal size w, nonempty, w = max(1, floor((L'+1) /
+    ## n_bins)) so the tails are never larger than a histogram bin). Under
+    ## uniformity both tails have probability w/(L'+1), so CONDITIONAL on the
+    ## total tail count m the top count is Binomial(m, 1/2): an exact test
+    ## (no normal approximation, valid for sparse counts, reflection
+    ## symmetric r -> L' - r). The old floor-binned last bin could contain no
+    ## possible rank (L' = 18, 20 bins), leaving a test of the zero count
+    ## alone with an anti-conservative normal approximation. The reported
+    ## tail_asym_z is the descriptive (n_top - n_bottom)/sqrt(m).
+    w_tail   <- max(1L, as.integer(floor(L_plus1 / n_bins)))
+    n_bottom <- sum(ranks_j < w_tail)
+    n_top    <- sum(ranks_j >= L_plus1 - w_tail)
+    m_tail   <- n_top + n_bottom
+    tail_asym_z <- if (m_tail == 0L) 0 else (n_top - n_bottom) / sqrt(m_tail)
+    p_tail <- if (m_tail == 0L) 1 else
+      stats::binom.test(n_top, m_tail, 0.5)$p.value
 
     ## extreme_frac: saturated ranks (rank == 0 or L'), symptom of ESS << L'.
     extreme_frac <- mean(ranks_j == 0L | ranks_j == L_eff)
 
     data.frame(parameter = par_names[j], chisq = chisq_val, df = df,
                p_value = p_val, mean_rank_z = mean_rank_z,
-               tail_asym_z = tail_asym_z, extreme_frac = extreme_frac,
+               tail_asym_z = tail_asym_z, p_tail_asym = p_tail,
+               extreme_frac = extreme_frac,
                stringsAsFactors = FALSE)
   })
   tab <- do.call(rbind, rows)
@@ -568,7 +587,7 @@ sbc_uniformity_test <- function(ranks_mat, L = NULL, n_bins = NULL, draws = NULL
   ## Two-sided normal p-values for the two z diagnostics, so all three
   ## per-parameter statistics sit on one scale for the family-wise rule.
   tab$p_mean_rank <- 2 * stats::pnorm(-abs(tab$mean_rank_z))
-  tab$p_tail_asym <- 2 * stats::pnorm(-abs(tab$tail_asym_z))
+  ## p_tail_asym: exact conditional binomial p-value (see above).
 
   ## HEADLINE verdict: Bonferroni over EVERY statistic examined (chisq,
   ## mean-rank z and tail z for each parameter: up to 3 * d tests), so the
@@ -883,9 +902,13 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
                                             conditionMessage(ss))))
   if (is.null(ss) || !isTRUE(ss$converged))
     return(list(ok = FALSE, reason = "steady state did not converge"))
+  ## Parameters assigned in steady_state_model take their value at this theta,
+  ## as in the likelihood: the DGP's Sigma_e, skewness and order-2 rule read
+  ## them.
+  params <- .params_at_ss(model, params, ss$params)
 
   dr <- tryCatch(
-    solve_perturbation(model, compiled, ss$values, params, verbose = FALSE),
+    solve_perturbation(model, compiled, ss, params, verbose = FALSE),
     error = function(e) e
   )
   if (inherits(dr, "error"))
@@ -948,7 +971,12 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
   ## likelihood are at the same approximation order.
   Y <- matrix(NA_real_, nrow = n_obs, ncol = T_obs)
 
-  if (as.integer(order) >= 2L) {
+  if (likelihood == "student_t") {
+    ## The likelihood's own law, measurement error included.
+    Y <- .sbc_student_t_panel(dr, TT, RR, ZZ, DD, d_obs, Sigma_e, T_obs,
+                              list(...)$student_df, me_variance, lik_init)
+
+  } else if (as.integer(order) >= 2L) {
     ## Order-2 DGP: solve second-order and simulate via simulate_model_order2()
     dr2 <- tryCatch(
       solve_perturbation_order2(model, compiled, ss$values, params,
@@ -1047,7 +1075,7 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
   ## Ireland (2004) NK model the shock-sd ranks had mean-rank z = +6
   ## (posterior below the truth, the signature of variance attributed to
   ## measurement error that the data never contained).
-  Y <- .sbc_add_me(Y, me_variance)
+  if (likelihood != "student_t") Y <- .sbc_add_me(Y, me_variance)
   ## Simulated n_obs x T above; every consumer below takes the package-wide
   ## T x n_obs (rows = periods), columns named so a short square sample
   ## (T == n_obs) is never ambiguous.
@@ -1140,18 +1168,16 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
     ## NOTE: any future multi-obs Whittle battery cell must use obs_vars with
     ## >= 2 entries AND correlated shocks to exercise the complex Hermitian path.
     nuts_grad_fn <- if (identical(likelihood, "whittle")) {
-      make_posterior_grad(
-        model       = model,
-        data        = Y,
-        prior_spec  = prior_spec,
-        obs_vars    = obs_vars,
-        compiled    = compiled,
-        me_variance = me_variance,
-        likelihood  = "whittle",
-        freq_band   = list(...)$freq_band %||% c(0, pi),
-        ## the debias log_post_fn was built with (was: always the default)
-        debias      = .whittle_debias_resolve(log_post_fn)
-      )
+      do.call(make_posterior_grad, c(
+        list(model       = model,
+             data        = Y,
+             prior_spec  = prior_spec,
+             obs_vars    = obs_vars,
+             compiled    = compiled,
+             me_variance = me_variance,
+             likelihood  = "whittle",
+             freq_band   = list(...)$freq_band %||% c(0, pi)),
+        .grad_args_of(log_post_fn)))
     } else NULL
 
     mcmc <- dynhr_nuts(
@@ -1221,16 +1247,18 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
     ## grad_fn is always available on the reachable paths. n_draws / n_burn map
     ## to post-warmup draws / warmup, as for nuts.
     grad_fn <- if (likelihood %in% c("gaussian", "whittle", "cumulant")) {
-      make_posterior_grad(
-        model      = model, data = Y, prior_spec = prior_spec,
-        obs_vars   = obs_vars, compiled = compiled, me_variance = me_variance,
-        likelihood = likelihood,
-        freq_band  = list(...)$freq_band %||% c(0, pi),
-        ## the init of log_post_fn above: without it the sampler moved on the
-        ## gradient of the "auto" likelihood under lik_init = "diffuse"/"kappa"
-        lik_init   = lik_init,
-        ## the Whittle debias log_post_fn was built with
-        debias     = .whittle_debias_resolve(log_post_fn))
+      do.call(make_posterior_grad, c(
+        list(model      = model, data = Y, prior_spec = prior_spec,
+             obs_vars   = obs_vars, compiled = compiled,
+             me_variance = me_variance,
+             likelihood = likelihood,
+             freq_band  = list(...)$freq_band %||% c(0, pi),
+             ## the init of log_post_fn above: without it the sampler moved on
+             ## the gradient of the "auto" likelihood under lik_init =
+             ## "diffuse"/"kappa"
+             lik_init   = lik_init),
+        ## the settings log_post_fn itself was built with
+        .grad_args_of(log_post_fn)))
     } else NULL
 
     mcmc <- if (sampler == "hmc") {
@@ -1255,6 +1283,76 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
 
   list(ok = TRUE, ranks = ranks, L_effective = L_effective,
        innovation_diagnostics = innovation_diagnostics)
+}
+
+
+## Data from the law that likelihood = "student_t" evaluates.  The filter
+## (R/kalman-filter-student.R) runs the Gaussian recursion (same gain, same
+## F_t) and scores each innovation v_t = y_t - d - Z s_t by a multivariate t_nu
+## with scale (nu - 2)/nu F_t.  y -> v is a triangular map with unit Jacobian,
+## so the product of those densities is the joint density of
+##   y_t = d + Z s_t + v_t,   s_{t+1} = T s_t + K_t v_t,
+## v_t independent over t, one chi-square mixing variable per period shared by
+## all observables, E[v_t v_t'] = F_t.  Measurement error is part of F_t and
+## K_t and is not drawn separately.  It is NOT the model with t-distributed
+## shocks.  Returns n_obs x T_obs.
+## @noRd
+.sbc_student_t_panel <- function(dr, TT, RR, ZZ, DD, d_obs, Sigma_e, T_obs,
+                                 nu, me_variance, lik_init) {
+  QQ <- tcrossprod(RR %*% Sigma_e, RR)
+  ## P0 as kalman_filter_student_t()
+  P <- switch(lik_init,
+    auto = .kf_stationary_P0(TT, QQ, dr) %||% .build_P0(TT, QQ),
+    stationary = solve_lyapunov(TT, QQ),
+    kappa = .build_P0(TT, QQ),
+    .dynhr_abort("dynhr_sbc: lik_init = \"", lik_init, "\" is not supported ",
+                 "by likelihood = \"student_t\".",
+                 class = "dynhr_error_bad_argument"))
+  n_obs <- nrow(ZZ)
+  me <- rep_len(me_variance, n_obs)
+  s <- numeric(nrow(TT))
+  Y <- matrix(0, n_obs, T_obs)
+  for (t in seq_len(T_obs)) {
+    ## F_t does not depend on the innovation passed in
+    F_t <- .kf_step_core(s, P, numeric(n_obs), TT, ZZ, RR, DD, Sigma_e,
+                         me_vec = me)$F
+    v <- drop(crossprod(chol(F_t), stats::rnorm(n_obs))) *
+      sqrt((nu - 2) / stats::rchisq(1L, nu))
+    Y[, t] <- d_obs + drop(ZZ %*% s) + v
+    st <- .kf_step_core(s, P, v, TT, ZZ, RR, DD, Sigma_e, me_vec = me)
+    s <- st$s
+    P <- st$P
+  }
+  Y
+}
+
+
+## The `...` / ctx arguments of dynhr_sbc(), checked before any replication
+## runs.  They reach make_log_posterior() (and, for freq_band, the gradient);
+## the data generator does not apply the excluded ones.
+## @noRd
+.sbc_extra_args <- function(extra, likelihood) {
+  if (!length(extra)) return(extra)
+  nm <- names(extra) %||% rep("", length(extra))
+  set_by_sbc <- c("model", "data", "prior_spec", "obs_vars", "compiled",
+                  "me_variance", "likelihood", "lik_init", "ctx", "...")
+  not_simulated <- c("me_extra", "shock_scale", "system_priors")
+  allowed <- setdiff(c(names(formals(make_log_posterior)),
+                       unlist(.mlp_dots_by_likelihood(), use.names = FALSE),
+                       .tpf_preflight_keys),
+                     c(set_by_sbc, not_simulated))
+  bad <- nm[!nm %in% allowed]
+  if (length(bad))
+    .dynhr_abort("dynhr_sbc: argument", if (length(bad) > 1L) "s", " ",
+                 paste0("`", ifelse(nzchar(bad), bad, "<unnamed>"), "`",
+                        collapse = ", "),
+                 " in `...` / `ctx` ",
+                 if (any(bad %in% not_simulated))
+                   "cannot be used: the data generator does not apply it."
+                 else paste0("is not known to make_log_posterior() for ",
+                             "likelihood = \"", likelihood, "\"."),
+                 class = "dynhr_error_unknown_argument")
+  extra
 }
 
 
@@ -1360,6 +1458,10 @@ print.dynhr_sbc_uniformity <- function(x, ...) {
 #'   \code{make_log_posterior}: \code{"gaussian"} (default), \code{"cumulant"},
 #'   \code{"whittle"}, \code{"tpf"}, \code{"pskf"}, or \code{"student_t"}
 #'   (\code{"student_t"} also needs \code{student_df} supplied via \code{...}).
+#'   For \code{"student_t"} the data are drawn from the law that likelihood
+#'   evaluates: independent multivariate-t one-step innovations of the Gaussian
+#'   Kalman recursion (one mixing variable per period), not t-distributed
+#'   structural shocks; it requires \code{order = 1}.
 #' @param order            Perturbation order used when simulating the data
 #'   generating process (default \code{1L}).  Pass \code{2L} when
 #'   \code{likelihood = "tpf"} so the DGP and likelihood are at the same
@@ -1441,25 +1543,37 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
                       ctx = NULL,
                       innovation_check = FALSE,
                       ...) {
+  .sbc_t0 <- proc.time()[["elapsed"]]
   ## Own the message epoch for this run: repeat-suppressed warnings
   ## (`.dynhr_warn(once = TRUE)`) are keyed within it and re-arm for the
   ## next run, and the close reports what it suppressed. A nested call
   ## inherits this epoch rather than opening a second one.
   .dynhr_run_epoch <- .dynhr_epoch("dynhr_sbc")
   on.exit(.dynhr_close_epoch(.dynhr_run_epoch), add = TRUE)
-  ## Unpack ctx when provided -- overrides individual args.
-  ## tpf_options from ctx are merged into ... for the .sbc_one_replication call.
+  ## Unpack ctx when provided -- overrides individual args. Its likelihood
+  ## options are merged under `...` (explicit arguments win).
+  extra <- list(...)
   if (!is.null(ctx) && inherits(ctx, "dynhr_estimation_context")) {
     me_variance <- ctx$me_variance
     lik_init    <- ctx$lik_init
     likelihood  <- ctx$likelihood
-    ## tpf_options: merge into dots (ctx entries first, ... can override)
-    if (length(ctx$tpf_options) > 0L) {
-      existing_dots <- list(...)
-      merged_tpf <- modifyList(ctx$tpf_options, existing_dots)
-      ## We can't modify ... directly; store for later use
-      .ctx_tpf_extra <- merged_tpf
-    }
+    ignored <- c("me_extra", "shock_scale", "system_priors", "ms_spec",
+                 "ms_struct_spec")
+    ignored <- ignored[!vapply(ignored, function(f) is.null(ctx[[f]]), logical(1))]
+    if (length(ignored))
+      .dynhr_abort("dynhr_sbc: `ctx` carries ",
+                   paste0("`", ignored, "`", collapse = ", "),
+                   ", which the data generator does not apply.",
+                   class = "dynhr_error_inapplicable_argument")
+    ## settings away from their defaults
+    from_ctx <- list(
+      student_df    = ctx$student_df,
+      freq_band     = if (!isTRUE(all.equal(ctx$freq_band, c(0, pi)))) ctx$freq_band,
+      pruned_order  = if (isTRUE(ctx$pruned_order != 2L)) ctx$pruned_order,
+      filter_method = if (!identical(ctx$filter_method, "auto")) ctx$filter_method,
+      singular_obs  = if (!identical(ctx$singular_obs, "reject")) ctx$singular_obs)
+    from_ctx <- from_ctx[!vapply(from_ctx, is.null, logical(1))]
+    extra <- modifyList(modifyList(from_ctx, as.list(ctx$tpf_options)), extra)
   }
   likelihood <- match.arg(likelihood)
 
@@ -1477,6 +1591,14 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
          likelihood, "'. Gradient-based samplers (nuts/hmc/mala/chees) require an ",
          "analytic gradient; '", likelihood, "' exposes none (noisy/fragile finite ",
          "differences). Use a gradient-free sampler (rwmh, smc, or dime).")
+
+  extra <- .sbc_extra_args(extra, likelihood)
+  if (likelihood == "student_t") {
+    .student_t_validate(extra$student_df, model, caller = "dynhr_sbc")
+    if (as.integer(order) != 1L)
+      .dynhr_abort("dynhr_sbc: likelihood = \"student_t\" is a linear filter; ",
+                   "it requires order = 1.", class = "dynhr_error_bad_argument")
+  }
 
   if (is.null(model$estimated_params) || nrow(model$estimated_params) == 0)
     stop("dynhr_sbc: 'model' has no estimated_params block. ",
@@ -1521,7 +1643,8 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
       n_cores          = as.integer(n_cores),
       verbose          = verbose,
       likelihood       = likelihood,
-      order            = order
+      order            = order,
+      extra            = extra
     )
     ranks_list  <- vector("list", n_replications)
     n_failed    <- 0L
@@ -1558,13 +1681,6 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
     fail_reason <- character(0)
     innov_list  <- if (isTRUE(innovation_check)) vector("list", n_replications) else NULL
 
-    ## Merge ctx$tpf_options (if set) into the dots for .sbc_one_replication.
-    .sbc_extra_args <- if (exists(".ctx_tpf_extra", inherits = FALSE)) {
-      modifyList(.ctx_tpf_extra, list(...))
-    } else {
-      list(...)
-    }
-
     ## .sbc_one_replication() re-seeds (replication i's child seed) in this
     ## process; restore the caller's RNG stream when dynhr_sbc() exits.
     .local_seed(seed)
@@ -1582,7 +1698,7 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
           seed = rep_seed, verbose = verbose,
           innovation_check = isTRUE(innovation_check)
         ),
-        .sbc_extra_args
+        extra
       ))
       res <- .sbc_normalise_result(res)
 
@@ -1610,6 +1726,11 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
   failures <- data.frame(rep = as.integer(fail_rep),
                          reason = as.character(fail_reason),
                          stringsAsFactors = FALSE)
+  if (nzchar(Sys.getenv("DYNHR_SBC_RUN_ARTIFACT")) &&
+      NROW(failures) >= n_replications)
+    .sbc_append_run_artifact(.sbc_run_row(
+      sampler, likelihood, seed, n_replications, 0L, failures,
+      "all_failed", NA_real_, proc.time()[["elapsed"]] - .sbc_t0, T_obs, order))
   .sbc_report_failures(failures, n_replications)
 
   ok <- !vapply(ranks_list, is.null, logical(1))
@@ -1667,7 +1788,65 @@ dynhr_sbc <- function(model, obs_vars, T_obs = 100L, n_replications = 50L,
     )
   }
 
+  if (nzchar(Sys.getenv("DYNHR_SBC_RUN_ARTIFACT")))
+    .sbc_append_run_artifact(.sbc_run_row(
+      sampler, likelihood, seed, n_replications, nrow(ranks), failures,
+      if (is.null(uniformity)) "insufficient" else uniformity$verdict,
+      if (is.null(uniformity)) NA_real_ else
+        suppressWarnings(min(uniformity$table$p_value, uniformity$table$p_mean_rank,
+                             uniformity$table$p_tail_asym, na.rm = TRUE)),
+      proc.time()[["elapsed"]] - .sbc_t0, T_obs, order))
+
   structure(out, class = "dynhr_sbc")
+}
+
+
+## ---- Run-specific battery artifact --------------------------
+## The tracked inst/extdata/sbc_matrix.rds is a STATIC catalog. When
+## DYNHR_SBC_RUN_ARTIFACT names a file, every dynhr_sbc() call appends one row
+## here (sampler x likelihood cell, seed, attempted/valid reps, exclusion
+## reasons, verdict, p_min, elapsed, commit, package version). A write failure
+## is an ERROR (never a message): a green job must mean the record exists.
+#' @noRd
+.sbc_run_commit <- function() {
+  e <- Sys.getenv("GITHUB_SHA")
+  if (nzchar(e)) return(e)
+  f <- system.file("GIT_COMMIT", package = "dynhr")
+  if (nzchar(f) && file.exists(f)) return(trimws(readLines(f, n = 1L, warn = FALSE)))
+  NA_character_
+}
+
+#' @noRd
+.sbc_run_row <- function(sampler, likelihood, seed, attempted, valid, failures,
+                         verdict, p_min, elapsed, T_obs = NA_integer_,
+                         order = 1L) {
+  reasons <- if (NROW(failures) == 0L) "" else
+    paste(trimws(.sbc_failure_summary(failures)), collapse = " | ")
+  data.frame(
+    sampler = sampler, likelihood = likelihood, order = as.integer(order),
+    T_obs = as.integer(T_obs), seed = as.integer(seed),
+    attempted = as.integer(attempted), valid = as.integer(valid),
+    n_excluded = as.integer(NROW(failures)), exclusion_reasons = reasons,
+    partial_failure = NROW(failures) > 0L,
+    verdict = as.character(verdict), p_min = as.numeric(p_min),
+    elapsed_sec = as.numeric(elapsed),
+    commit = .sbc_run_commit(),
+    package_version = as.character(utils::packageVersion("dynhr")),
+    stringsAsFactors = FALSE)
+}
+
+#' @noRd
+.sbc_append_run_artifact <- function(row, path = Sys.getenv("DYNHR_SBC_RUN_ARTIFACT")) {
+  if (!nzchar(path))
+    stop(".sbc_append_run_artifact: no path (DYNHR_SBC_RUN_ARTIFACT unset).",
+         call. = FALSE)
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  old <- if (file.exists(path)) readRDS(path) else NULL
+  new <- if (is.null(old)) row else rbind(old, row)
+  saveRDS(new, path)
+  if (!file.exists(path))
+    stop(".sbc_append_run_artifact: could not write ", path, call. = FALSE)
+  invisible(path)
 }
 
 

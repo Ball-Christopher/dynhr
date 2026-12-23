@@ -533,7 +533,7 @@ Prior distributions for Bayesian estimation follow standard Dynare
 syntax.  Five prior families are supported: `beta`, `gamma`,
 `inv_gamma`, `normal`, `uniform`.
 
-```{r est-params, eval = FALSE}
+```
 # (Not evaluated: requires a more complete model with data)
 estimated_params;
   rho,  beta_pdf,     0.5, 0.2;
@@ -693,7 +693,7 @@ resolved relative to the including file's directory.  Nested includes
 (up to depth 32) are supported.  Definitions made inside the included
 file are visible after the `@#include`.
 
-```{r macro-include, eval = FALSE}
+```
 # In parent.mod:
 @#include "helper_equations.inc"
 ```

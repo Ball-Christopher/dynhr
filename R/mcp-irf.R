@@ -64,9 +64,11 @@
 #'   deviation (default 1: one-standard-deviation impulse)
 #' @param ...         Additional arguments passed to \code{\link{mcp_solve_path}}
 #' @return An object of class \code{IRFCollection}: a named list (one entry
-#'   per exogenous shock).  Each entry is an \code{n_periods x n_endo} matrix.
+#'   per exogenous shock).  Each entry is an \code{n_periods x n_endo} matrix
+#'   of DEVIATIONS from \code{y_ss}, as in \code{\link{compute_irfs}}.
 #'   Attributes: \code{n_periods}, \code{endo_names}, \code{exo_names},
-#'   \code{mcp_specs}.
+#'   \code{mcp_specs}, \code{converged} (logical, named by shock; a FALSE
+#'   entry also warns).
 #' @export
 #'
 #' @examples
@@ -98,13 +100,11 @@ compute_irfs_mcp <- function(compiled,
   n_exo <- length(exo)
 
   # Parse MCP specs if not provided
-  if (is.null(mcp_specs)) {
-    mcp_specs <- mcp_parse_tags(model, verbose = FALSE)
-    if (length(mcp_specs) > 0L) {
-      mcp_specs <- mcp_resolve_bounds(mcp_specs, model, params)
-      mcp_validate_specs(model, mcp_specs, verbose = FALSE)
-    }
-  }
+  own_specs <- is.null(mcp_specs)
+  if (own_specs) mcp_specs <- mcp_parse_tags(model, verbose = FALSE)
+  mcp_specs <- .mcp_specs_checked(mcp_specs, model, params, "compute_irfs_mcp")
+  if (own_specs && length(mcp_specs) > 0L)
+    mcp_validate_specs(model, mcp_specs, verbose = FALSE)
 
   n_spec <- length(mcp_specs)
 
@@ -114,9 +114,10 @@ compute_irfs_mcp <- function(compiled,
   irfs <- vector("list", n_exo)
   names(irfs) <- exo
   n_solve <- .pf_irf_horizon(n_periods)
+  converged <- stats::setNames(logical(n_exo), exo)
+  max_res   <- 0
 
-  y0_num <- as.numeric(y_ss[endo])
-  names(y0_num) <- endo
+  y0_num <- .pf_match_state(y_ss, endo, exo, "y_ss", "compute_irfs_mcp")
 
   for (k in seq_along(exo)) {
     # Build unit impulse: shock hits at t=1, zero thereafter
@@ -125,7 +126,7 @@ compute_irfs_mcp <- function(compiled,
     shock_seq[1L, ] <- E_imp[, k]
 
     # Run MCP solver
-    res <- mcp_solve_path(
+    res <- .pf_quiet_noconv(mcp_solve_path(
       compiled   = compiled,
       y0         = y0_num,
       y_ss       = y0_num,
@@ -133,16 +134,25 @@ compute_irfs_mcp <- function(compiled,
       params     = params,
       mcp_specs  = mcp_specs,
       ...
-    )
+    ))
+    converged[[k]] <- isTRUE(res$converged)
+    if (!converged[[k]]) max_res <- max(max_res, res$max_res)
 
-    # Extract IRF matrix
-    irf_mat <- res$Y[seq_len(n_periods), , drop = FALSE]
+    # Deviations from the steady state, as compute_irfs()
+    irf_mat <- res$irf[seq_len(n_periods), , drop = FALSE]
     colnames(irf_mat) <- endo
     rownames(irf_mat) <- paste0("t", seq_len(n_periods))
     irfs[[k]] <- irf_mat
   }
 
+  if (!all(converged))
+    .pf_warn_noconv("compute_irfs_mcp", max_res,
+                    paste0(" Shock(s): ",
+                           paste(exo[!converged], collapse = ", "),
+                           "; see attr(., \"converged\")."))
+
   class(irfs) <- "IRFCollection"
+  attr(irfs, "converged")  <- converged
   attr(irfs, "n_periods")  <- n_periods
   attr(irfs, "endo_names") <- endo
   attr(irfs, "exo_names")  <- exo

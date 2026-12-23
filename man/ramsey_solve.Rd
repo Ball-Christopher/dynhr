@@ -36,7 +36,11 @@ is compiled internally.}
 \value{
 An object of class \code{dynhr_ramsey_dr} containing:
   \item{augmented_dr}{Full decision rules for the augmented system.}
-  \item{ramsey_dr}{Decision rules restricted to original variables.}
+  \item{ramsey_dr}{Decision rules of the original variables, followed by
+    the rows of the states that are not among them (lagged multipliers
+    \code{MULT_*}, auxiliary variables), so that it can be used with
+    \code{compute_irfs()} and the simulation functions.  These start at
+    their steady state there.}
   \item{ramsey_steady}{Augmented steady state.}
   \item{bk_condition}{Blanchard–Kahn condition check result.}
   \item{n_forward_aug}{Number of forward-looking variables in augmented system.}

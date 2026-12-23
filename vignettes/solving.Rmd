@@ -429,7 +429,7 @@ Key options can be passed via arguments or set globally:
 | Measurement error        | `me_variance = 0` in `kalman_filter()` |
 | Perturbation order       | `order = 1` in `solve_perturbation()` |
 | Numerical FD step        | `h` in `solve_perturbation()`: `NULL` picks 1e-4 (order 2), 1e-2 (order 4), 5e-2 (order 5) |
-| Log-deviation output     | `loglinear = FALSE` in `solve_perturbation()` (order 1) |
+| Log-deviation output     | `loglinear = FALSE` in `solve_perturbation()` (orders 1 to 3) |
 | Rcpp backend             | `options(dynhr.use_rcpp = TRUE)`   |
 
 Set `options(dynhr.use_rcpp = FALSE)` to force the pure-R fallbacks of the
@@ -512,18 +512,23 @@ not log-deviations.
 
 ### 12.3  Models with a `loglinear;` statement in the `.mod` file
 
-At first order, `solve_perturbation(..., loglinear = TRUE)` applies the
-conversion above for you: every variable with a strictly positive steady
-state is reported in log-deviations, the rest stay in levels. Beyond first
-order, or to compare by hand with a Dynare `loglinear` run:
+`solve_perturbation(..., loglinear = TRUE)`, or
+`solve_model(..., perturbation_options = list(loglinear = TRUE))`, returns the
+rule of the model in logs at orders 1 to 3: the same rule as writing every
+variable `y` as `exp(ly)` by hand. The result is in logs throughout:
 
-1. Solve the model in dynhr (levels, as usual).
-2. Apply the `G_log` / `H_log` conversion above to dynhr's `ghx` / `ghu`
-   matrices before comparing.
-3. Divide simulation paths by `dr$ys` to convert to log-deviations.
+- `ghx`, `ghu` and the higher-order matrices give log-deviations, and so do
+  simulations and impulse responses;
+- `dr$ys` holds the **log** of the steady state (`dr$ys_levels` keeps the
+  levels), so data passed to a filter must be in logs too.
 
-This workflow recovers numerical agreement with Dynare's `loglinear` results
-to machine precision for the standard linearised models.
+As in Dynare, every endogenous variable needs a strictly positive steady state;
+otherwise the call is an error.
+
+At first order you can also convert by hand with the `G_log` / `H_log` formulas
+above. Beyond first order those formulas are **not** enough: the change of
+variables adds terms from the lower orders (for example, `y = k^2` has a zero
+second derivative in logs but not in levels).
 
 ---
 
@@ -556,7 +561,7 @@ This is the recommended approach when:
 
 ```{r ss-seeding-example, eval = FALSE}
 ## Example: re-solve after seeding from a known steady state
-dynare_ys <- c(Y = 1.099, C = 0.741, k = 14.36, ...)   # from Dynare's oo_.steady_state
+dynare_ys <- c(y = 2.78, c = 2.16, k = 24.7)   # e.g. from Dynare's oo_.steady_state
 ss_seeded <- solve_steady(compiled, params,
                           endo_names = model$var_names,
                           exo_names  = model$varexo_names,
@@ -573,8 +578,31 @@ large shocks, strong curvature, an occasionally binding constraint you do
 not want to treat piecewise — `solve_global()` solves the model on a
 Chebyshev collocation grid instead:
 
+`solve_global()` requires every shock to drive one process that is linear
+in its own lag, `z = rho*z(-1) + psi*e`. The shipped `rbc.mod` writes
+technology as `log(a) = rho_a*log(a(-1)) + eps_a` and is refused, so the
+example uses the same growth model with the process in logs:
+
 ```{r global, eval = FALSE}
-gsol <- solve_global(compiled, steady$values, params,
+grow <- parse_mod("
+var c k z; varexo eps_z; parameters beta alpha delta rho_z;
+beta = 0.99; alpha = 0.33; delta = 0.025; rho_z = 0.9;
+model;
+  1/c = beta/c(+1)*(alpha*exp(z(+1))*k^(alpha-1) + 1 - delta);
+  c + k = exp(z)*k(-1)^alpha + (1-delta)*k(-1);
+  z = rho_z*z(-1) + eps_z;
+end;
+steady_state_model;
+  z = 0;
+  k = (alpha/(1/beta - 1 + delta))^(1/(1-alpha));
+  c = k^alpha - delta*k;
+end;
+shocks; var eps_z; stderr 0.01; end;
+", verbose = FALSE)
+grow_cm <- compile_model(grow, verbose = FALSE)
+grow_ss <- solve_steady(grow_cm, grow$param_values, verbose = FALSE)
+
+gsol <- solve_global(grow_cm, grow_ss$values, grow$param_values,
                      poly_degree = 3L,   # Chebyshev degree per state
                      n_quad      = 5L,   # quadrature nodes for E_t
                      n_nodes     = 7L)   # collocation nodes per state
@@ -619,10 +647,22 @@ For models whose parameters switch across regimes according to a Markov
 chain, the filtering, smoothing and IRF stack is regime-aware:
 
 ```{r ms, eval = FALSE}
-# ms_spec declares the regimes, their parameter values and the transition
-# matrix; see ?ms_kim_filter for its structure. Y is T x n_obs (rows =
-# periods, columns named by obs_vars); filt$regime_probs and the smoother's
-# probabilities / states come back T x n (rows = periods) as well.
+# ms_spec declares the transition matrix and the per-regime scales of the
+# shock standard deviations (see ?ms_dsge_spec).
+ms_spec <- ms_dsge_spec(
+  n_regimes    = 2L,
+  transition   = matrix(c(0.95, 0.05,
+                          0.10, 0.90), 2, byrow = TRUE),
+  shock_scales = list(calm = c(eps_a = 1), volatile = c(eps_a = 3))
+)
+# Y is T x n_obs (rows = periods, columns named by obs_vars);
+# filt$regime_probs and the smoother's probabilities / states come back
+# T x n (rows = periods) as well. Here: simulated output in levels.
+obs_vars <- "y"
+sim <- simulate_model(dr, n_periods = 100L, model = model)
+Y <- matrix(sim[, "y"] + steady$values[["y"]], ncol = 1,
+            dimnames = list(NULL, obs_vars))
+
 filt <- ms_kim_filter(data = Y, dr = dr, model = model, params = params,
                       obs_vars = obs_vars, ms_spec = ms_spec,
                       return_regime_probs = TRUE)

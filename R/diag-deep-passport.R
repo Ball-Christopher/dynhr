@@ -18,22 +18,30 @@
 
 # ---- per-axis extractors (best-effort, NA when unavailable) ---------------
 
-# Identified (Q1): a parameter is flagged weak if a *reliable* local-ID
-# diagnostic names it. We deliberately exclude D24 (global KL) until its
-# theta-re-solve bug is fixed, since in its current form it flags everything.
+# Identified (Q1): TRUE only for a parameter a local-ID diagnostic actually
+# TESTED and did not flag; FALSE when flagged; NA (not assessed) otherwise.
+# D20's |s_i| < 1 list counts only when s_i is a t-ratio (sampling weighting):
+# under unit moment weights s_i carries the moments' units. D24 (global KL) is
+# deliberately excluded until its theta-re-solve bug is fixed.
 .axis_identified <- function(suite, params) {
   out <- stats::setNames(rep(NA, length(params)), params)
   if (is.null(suite)) return(out)
-  weak <- character(0); assessed <- FALSE
-  for (nm in c("d1", "d20")) {
-    d <- suite[[nm]]
-    wp <- d$result$weak_params
-    if (!is.null(wp)) { weak <- c(weak, as.character(wp)); assessed <- TRUE }
+  tested <- character(0); weak <- character(0)
+
+  d1 <- suite$d1$result
+  if (!is.null(d1) && !isTRUE(d1$numerical_degenerate)) {
+    tested <- c(tested, colnames(d1$jacobian))
+    weak   <- c(weak, as.character(d1$weak_params))
   }
-  if (assessed) {
-    out[] <- TRUE
-    out[params %in% unique(weak)] <- FALSE
+  d20 <- suite$d20$result
+  if (!is.null(d20) && !isTRUE(d20$numerical_degenerate)) {
+    tested <- c(tested, as.character(d20$strength_table$parameter))
+    weak   <- c(weak, as.character(d20$unidentified_params),
+                if (!isFALSE(d20$strength_gates_badge)) as.character(d20$weak_params))
   }
+
+  out[params %in% tested] <- TRUE
+  out[params %in% weak] <- FALSE
   out
 }
 
@@ -280,6 +288,7 @@ identical_false <- function(v) !is.na(v) & (v == FALSE)
     passport[!passport$is_deep, , drop = FALSE]
   )
   n_unassessed_dropped <- sum(!assessed_mask)
+  if (nrow(passport_plot) == 0L) return(NULL)   # nothing assessed: no tile grid
 
   long <- do.call(rbind, lapply(axes, function(a) {
     v <- passport_plot[[a]]

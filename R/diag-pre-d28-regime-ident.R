@@ -161,6 +161,15 @@ d28_regime_switching_identification <- function(regime_defs,
       if (is.null(names(rd$params)) || any(!nzchar(names(rd$params)))) {
         .dynhr_abort("D28: regime_defs[[.]]$params must be a named numeric vector.")
       }
+      ## A misspelt name would add an entry nothing reads and leave the
+      ## regimes identical.
+      declared <- union(names(params), model$param_names)
+      unknown <- setdiff(names(rd$params), declared)
+      if (length(declared) && length(unknown)) {
+        .dynhr_abort("D28: regime_defs[[.]]$params names unknown parameter(s): ",
+                     paste(unknown, collapse = ", "), ".",
+                     class = "dynhr_error_names")
+      }
       th[names(rd$params)] <- rd$params
     }
     th
@@ -681,17 +690,21 @@ d28_regime_switching_identification <- function(regime_defs,
 .make_regime_solve_fn <- function(model, dr, params, regime_params, regime_name) {
   if (is.null(model)) return(NULL)
 
-  theta_base <- params
+  ## `params` and `regime_params` may be partial: lay them over the model's own
+  theta_base <- .diag_full_params(model, params)
   if (!is.null(regime_params)) {
     theta_base[names(regime_params)] <- regime_params
   }
+  compiled <- compile_model(model, verbose = FALSE)
 
   function(theta) {
     theta_full <- theta_base
     theta_full[names(theta)] <- theta
-    dr_new <- .stoch_simul_internal_diag(model, theta_full, dr_order = 1L)
+    dr_new <- .stoch_simul_internal_diag(model, theta_full, dr_order = 1L,
+                                         compiled = compiled)
     if (is.null(dr_new) || is.null(dr_new$ghx)) return(NULL)
-    moments <- .moments_from_dr(dr_new, model = model, params = theta_full)
+    moments <- .moments_from_dr(dr_new, model = model,
+                                params = attr(dr_new, "params"))
     if (is.null(moments) || is.null(moments$acf_y)) return(NULL)
     sig <- as.matrix(moments$sigma_y)
     ac <- moments$acf_y

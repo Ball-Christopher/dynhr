@@ -64,7 +64,8 @@
 #'   this thin diagnostic; use a burn-in and stick with \code{"stationary"}
 #'   on near-unit-root models, or pre-filter with \code{\link{kalman_filter}}
 #'   and inspect its residuals directly.
-#' @param me_variance scalar measurement-error variance: true i.i.d.
+#' @param me_variance measurement-error variance, a scalar or one per
+#'   observable (matched by name, else in \code{obs_vars} order): true i.i.d.
 #'   observation noise, entering both the innovation covariance and the
 #'   state-covariance update, matching \code{\link{kalman_filter}}'s
 #'   \code{me_variance} convention (default \code{0}).
@@ -136,6 +137,7 @@ kf_innovation_diagnostics <- function(data, dr, model, params, obs_vars,
                                       me_variance = 0) {
   lik_init <- match.arg(lik_init)
   .refuse_obs_trends(model, "kf_innovation_diagnostics()", dr = dr)
+  .refuse_obs_aggregation(model, "kf_innovation_diagnostics()")
   if (identical(lik_init, "diffuse"))
     stop("kf_innovation_diagnostics: lik_init = \"diffuse\" is not ",
          "supported by this thin diagnostic (no exact-diffuse phase is ",
@@ -148,6 +150,13 @@ kf_innovation_diagnostics <- function(data, dr, model, params, obs_vars,
   exo       <- dr$exo_names
   n_state   <- length(state_idx)
   n_obs     <- length(obs_vars)
+
+  if (n_obs == 0L)
+    .dynhr_abort("kf_innovation_diagnostics: `obs_vars` is empty.",
+                 class = "dynhr_error_invalid_argument")
+  ## A scalar or one variance per observable, matched by name.
+  me_vec <- rep_len(.kf_me_variance(me_variance, obs_vars,
+                                    "kf_innovation_diagnostics"), n_obs)
 
   obs_idx <- match(obs_vars, endo)
   if (any(is.na(obs_idx)))
@@ -203,7 +212,7 @@ kf_innovation_diagnostics <- function(data, dr, model, params, obs_vars,
     ## Shared measurement/prediction update (R/kf-step.R).
     st <- .kf_step_core(s, P, v_o, TT, ZZ[obs_ok, , drop = FALSE], RR,
                         DD[obs_ok, , drop = FALSE], Sigma_e,
-                        me_vec = rep(me_variance, length(obs_ok)))
+                        me_vec = me_vec[obs_ok])
     if (is.null(st))
       stop("kf_innovation_diagnostics: non-positive-definite innovation ",
            "covariance at period ", t, "; cannot standardize innovations.",

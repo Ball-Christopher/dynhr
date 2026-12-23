@@ -10,7 +10,11 @@ chain_diagnostics(draws, split = TRUE)
 \item{draws}{One of: a numeric vector (one chain, one parameter); a matrix
 (iterations x parameters, one chain); a 3-D array \code{[iterations,
 chains, parameters]}; or a list of per-chain matrices (each iterations x
-parameters, identical column names). Column names become parameter names.}
+parameters, identical column names). Column names become parameter names.
+A DIME draw matrix (\code{$chain} of \code{\link{dime}}, thinned or not)
+is split into one chain per walker. The walkers interact, so they are not
+independent runs: \code{rhat} compares walkers, and the ESS is an
+approximation.}
 
 \item{split}{Logical (default \code{TRUE}); if \code{TRUE} each chain is
 split in half before the Rhat/ESS computation (split-Rhat, which also

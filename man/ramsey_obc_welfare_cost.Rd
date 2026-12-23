@@ -35,6 +35,8 @@ path-welfare leg under the same shock is not currently available).}
 }
 \value{
 List with welfare comparison and both result objects.
+  \code{welfare$obc_constrained} is the discounted value of the 40-period
+  path plus the steady-state continuation value.
 }
 \description{
 Runs both unconstrained Ramsey and OBC-constrained Ramsey, then reports

@@ -89,9 +89,15 @@
 ## R/pskf-likelihood.R): a difference across a selection switch would
 ## otherwise return jump / delta. Objectives that run no PSKF filter are
 ## unaffected.
-.csminwel_numgrad <- function(fcn, x, ...) {
+## `delta` is the step, one value or one per coordinate. Where the forward
+## point is outside the region where fcn is defined (a prior bound, a
+## Blanchard-Kahn wall) the backward difference is used: a zero there, with
+## the BFGS update suspended, left csminwel creeping along the wall with its
+## starting matrix for thousands of iterations. A backward slope that points
+## outward has no room and is set to zero.
+.csminwel_numgrad <- function(fcn, x, ..., delta = 1e-6) {
   n     <- length(x)
-  delta <- 1e-6
+  delta <- rep_len(delta, n)
   g     <- numeric(n)
   badg  <- FALSE
   fr    <- .pskf_freeze_open()
@@ -100,10 +106,15 @@
   f0    <- fcn(x, ...)
   for (i in seq_len(n)) {
     xi      <- x
-    xi[i]   <- xi[i] + delta
+    xi[i]   <- xi[i] + delta[i]
     fi      <- fcn(xi, ...)
-    gi      <- (fi - f0) / delta
-    if (is.finite(gi) && abs(gi) < 1e15) {
+    gi      <- (fi - f0) / delta[i]
+    if (!.csminwel_slope_ok(gi)) {
+      xi    <- x
+      xi[i] <- xi[i] - delta[i]
+      gi    <- max((f0 - fcn(xi, ...)) / delta[i], 0)
+    }
+    if (.csminwel_slope_ok(gi)) {
       g[i] <- gi
     } else {
       g[i]  <- 0
@@ -111,6 +122,48 @@
     }
   }
   list(g = g, badg = badg)
+}
+
+
+.csminwel_slope_ok <- function(g) is.finite(g) && abs(g) < 1e15
+
+
+## --------------------------------------------------------------------------
+## Internal: a typical step size for each coordinate at x, 1 / sqrt(curvature)
+## from a central second difference. The step h is widened until the second
+## difference stands clear of round-off, and narrowed where a side leaves the
+## region where fcn is defined. Sims's 1e-2 (sqrt of his 1e-4 starting
+## inverse Hessian) where no curvature can be measured.
+## --------------------------------------------------------------------------
+.csminwel_scales <- function(fcn, x) {
+  fr <- .pskf_freeze_open()
+  on.exit(.pskf_freeze_close(fr), add = TRUE)
+  fcn <- .pskf_freeze_wrap(fcn)
+  f0 <- fcn(x)   # first evaluation of the scope: at the centre
+  noise <- 1e-9 * max(1, abs(f0))
+  vapply(seq_along(x), function(i) {
+    size <- max(abs(x[i]), 1)
+    h    <- 1e-4 * max(abs(x[i]), 1e-2)
+    for (k in seq_len(8L)) {
+      at <- function(d) {
+        z <- x
+        z[i] <- z[i] + d
+        fcn(z)
+      }
+      fp <- at(h)
+      fm <- at(-h)
+      ## callers mark an undefined point with Inf or a huge penalty
+      if (!all(is.finite(c(fp, fm))) || max(fp, fm) - f0 > 1e8) {
+        h <- h / 10
+        next
+      }
+      d2 <- abs(fp - 2 * f0 + fm)
+      if (d2 > noise) return(min(max(h / sqrt(d2), 1e-8), 1e3 * size))
+      if (h >= size) break
+      h <- h * 10
+    }
+    1e-2
+  }, numeric(1))
 }
 
 
@@ -260,7 +313,12 @@
 #' @param x0 Numeric starting vector (names are preserved on the result).
 #' @param ... Extra arguments passed through to \code{fcn} (and \code{grad}).
 #' @param H0 Initial inverse-Hessian estimate (\code{n x n}).  \code{NULL}
-#'   (default) uses \code{1e-4 * I}, Sims's default scaling.
+#'   (default): diagonal, from the curvature of \code{fcn} at \code{x0} in
+#'   each coordinate (about \code{2 * n} extra evaluations).  Either way the
+#'   search runs on the variables divided by the square roots of the diagonal
+#'   of the starting matrix, so that parameters of very different magnitudes
+#'   do not stall it (Sims's original starts at \code{1e-4 * I} whatever the
+#'   units).
 #' @param grad Optional analytic gradient \code{grad(x, ...)} returning a
 #'   length-\code{n} numeric vector.  \code{NULL} (default) uses forward
 #'   differences.
@@ -320,27 +378,38 @@ csminwel <- function(fcn, x0, ..., H0 = NULL, grad = NULL,
   nx <- length(x0)
   if (nx == 0L) stop("csminwel: `x0` must be non-empty.")
 
-  if (is.null(H0)) {
-    H0 <- diag(1e-4, nx)
-  } else {
+  if (!is.null(H0)) {
     H0 <- as.matrix(H0)
     if (!all(dim(H0) == c(nx, nx)))
       stop(sprintf("csminwel: `H0` must be %d x %d.", nx, nx))
-  }
-
-  ## Gradient helper: analytic (grad) or numerical.  Returns list(g, badg).
-  get_grad <- function(x) {
-    if (is.null(grad)) {
-      .csminwel_numgrad(fcn, x, ...)
-    } else {
-      g <- as.numeric(grad(x, ...))
-      list(g = g, badg = any(!is.finite(g)))
-    }
+    if (any(!is.finite(diag(H0))) || any(diag(H0) <= 0))
+      stop("csminwel: the diagonal of `H0` must be finite and positive.")
   }
 
   f0 <- fcn(x0, ...)
   if (!is.finite(f0))
     stop("csminwel: objective is not finite at the starting value.")
+
+  ## The search runs on y = x / dv, in which the starting inverse Hessian has
+  ## a unit diagonal. Sims's line search (and its angle correction) is not
+  ## invariant to the units of the parameters.
+  probe <- is.null(H0)
+  dv <- if (probe) .csminwel_scales(function(x) fcn(x, ...), x0)
+        else sqrt(diag(H0))
+  H0 <- if (probe) diag(1, nx) else H0 / tcrossprod(dv)
+  fy <- function(y) fcn(y * dv, ...)
+  ## Sims's absolute difference step, shortened for a small-scale parameter.
+  delta <- 1e-6 * pmin(1, dv) / dv
+
+  ## Gradient helper: analytic (grad) or numerical.  Returns list(g, badg).
+  get_grad <- function(y) {
+    if (is.null(grad)) {
+      .csminwel_numgrad(fy, y, delta = delta)
+    } else {
+      g <- as.numeric(grad(y * dv, ...)) * dv
+      list(g = g, badg = any(!is.finite(g)))
+    }
+  }
 
   fcount  <- 1L
   itct    <- 0L
@@ -349,7 +418,7 @@ csminwel <- function(fcn, x0, ..., H0 = NULL, grad = NULL,
   ## (plateau) stopping rule below.
   recent_impr <- numeric(0)
   H       <- H0
-  x       <- x0
+  x       <- x0 / dv
   f       <- f0
   gg      <- get_grad(x)
   g       <- gg$g; badg <- gg$badg
@@ -360,7 +429,7 @@ csminwel <- function(fcn, x0, ..., H0 = NULL, grad = NULL,
     f1 <- f; x1 <- x; g1 <- g
 
     ## --- Line search from the current point. ---
-    ls <- .csminwel_csminit(fcn, x, f, g, badg, H, verbose, ...)
+    ls <- .csminwel_csminit(fy, x, f, g, badg, H, verbose)
     fcount  <- fcount + ls$fcount
     fh      <- ls$fhat
     xh      <- ls$xhat
@@ -380,8 +449,8 @@ csminwel <- function(fcn, x0, ..., H0 = NULL, grad = NULL,
       done <- TRUE; retcode <- retcode1
     } else if (retcode1 %in% c(2L, 4L) || badg) {
       ## Stuck (back/forward marginal) or bad gradient: reset H and retry.
-      Hreset <- diag(1e-4, nx)
-      ls2 <- .csminwel_csminit(fcn, x, f, g, badg, Hreset, verbose, ...)
+      Hreset <- diag(1, nx)
+      ls2 <- .csminwel_csminit(fy, x, f, g, badg, Hreset, verbose)
       fcount <- fcount + ls2$fcount
       if (ls2$fhat < fh) {
         fh <- ls2$fhat; xh <- ls2$xhat; retcode1 <- ls2$retcodeh
@@ -431,7 +500,10 @@ csminwel <- function(fcn, x0, ..., H0 = NULL, grad = NULL,
                   itct, f, improvement, retcode1))
   }
 
-  xh_out <- x
+  ## back to the caller's units
+  xh_out <- x * dv
+  g      <- g / dv
+  H      <- H * tcrossprod(dv)
   if (!is.null(x0_names)) names(xh_out) <- x0_names
 
   list(

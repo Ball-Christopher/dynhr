@@ -77,7 +77,9 @@
 #'   can be longer and rejection is geometrically more expensive).
 #' @param chees_lr     Learning rate for ChEES T-adaptation stochastic gradient.
 #'   Default 0.05.  Smaller = more stable but slower convergence of T.
-#' @param adapt_mass   Adapt diagonal mass matrix during warmup.  Default TRUE.
+#' @param adapt_mass   Adapt diagonal mass matrix during warmup, at the end of
+#'   each of the expanding warmup windows \code{\link{dynhr_nuts}} uses.
+#'   Default TRUE.
 #'   Stan's convention: the INVERSE mass is set to the warmup posterior
 #'   variance, i.e. the mass is 1 / variance (before 0.9.3.50 the mass itself
 #'   was set to the variance, which squared the conditioning).
@@ -94,7 +96,9 @@
 #'   to eta via to_unconstrained(); the Jacobian is included in the target;
 #'   draws are mapped back to theta-space before being returned.
 #' @param M_inv        Dense inverse-mass matrix (d x d).  NULL = diagonal.
-#' @param chol_M       Upper Cholesky of M = solve(M_inv) (dense path).
+#' @param chol_M       Upper Cholesky of M = solve(M_inv) (dense path). Either
+#'   of \code{M_inv} / \code{chol_M} may be given alone; a contradictory pair
+#'   is an error.
 #'
 #' @return Named list (same shape as dynhr_hmc / dynhr_nuts):
 #'   \describe{
@@ -147,6 +151,10 @@ dynhr_chees <- function(
          mass_diag = mass_diag, M_inv = M_inv, chol_M = chol_M),
     n_par = d))
   n_total   <- n_draws + n_warmup
+  ## One of M_inv / chol_M determines the other (checked consistent above).
+  pair   <- .dense_metric_pair(M_inv, chol_M)
+  M_inv  <- pair$M_inv
+  chol_M <- pair$chol_M
 
   # ---- Checkpoint / streaming (opt-in). When `checkpoint` is a list carrying a
   # `dir`, draws are streamed to per-chain files in flush_every-row chunks (RAM
@@ -243,6 +251,7 @@ dynhr_chees <- function(
   kappa_da <- 0.75
   eps_m    <- eps0
   da_m     <- 0L
+  slow_win <- .slow_mass_windows(n_warmup)
 
   # --- Storage ---
   # In checkpoint mode only a flush-sized buffer lives in RAM; the full chain is
@@ -283,6 +292,7 @@ dynhr_chees <- function(
 
   n_accept <- 0L   # total accepted draws (post-draw-1)
   m_start  <- 2L   # loop start (overridden on resume)
+  stored_only <- FALSE   # resume that asks for no new iterations
 
   if (ckpt_resume) {
     # ---- Continue a saved run. Restore position, lp, RNG, step_size, T_adapt /
@@ -333,9 +343,20 @@ dynhr_chees <- function(
     }
     n_grad_evals  <- st$n_grad_evals %||% 0L
     n_warmup      <- st$n_warmup    # original warmup count fixes the retained set
+    n_total       <- n_draws + n_warmup
+    length(divergences) <- length(accepted) <- n_total
+    length(T_trace) <- length(T_max_trace) <- n_total
+    ## the per-iteration history up to n_done (NA where the checkpoint was
+    ## written without it), so the diagnostics cover the whole run
+    done <- seq_len(min(st$n_done, n_total))
+    accepted[done]    <- .ckpt_saved_trace(st$accepted, done)
+    divergences[done] <- .ckpt_saved_trace(st$divergences, done)
+    T_trace[done]     <- .ckpt_saved_trace(st$T_trace, done)
+    T_max_trace[done] <- .ckpt_saved_trace(st$T_max_trace, done)
     n_accept      <- st$n_accept
     m_start       <- st$n_done + 1L  # resume from next draw (st$n_done is already on disk)
-    .ckpt_truncate(ckpt_paths, st$n_done, d)  # drop any post-state partial flush
+    # drop any post-state partial flush (nothing to run: files left untouched)
+    stored_only   <- .ckpt_resume_history(ckpt_paths, st$n_done, n_total, d)
     assign(".Random.seed", st$rng, envir = .GlobalEnv)
     # Reconstruct state_chain rows 1..n_done from disk (needed for mass adapt
     # during warmup extensions, but post-warmup resumes won't reach that code).
@@ -515,11 +536,16 @@ dynhr_chees <- function(
         T_max <- exp(log_T)
       }
 
-      # -- Diagonal mass adaptation at 70% of warmup (mirrors dynhr_hmc) --
-      if (!use_dense && adapt_mass && da_m == floor(n_warmup * 0.7) && da_m > 50L) {
-        idx  <- max(1L, as.integer(floor(n_warmup * 0.2))):m
-        vars <- apply(state_chain[idx, , drop = FALSE], 2, var)
-        vars[vars < 1e-12 | !is.finite(vars)] <- 1
+      # -- Diagonal mass adaptation at the end of each slow warmup window --
+      ## The expanding windows of dynhr_nuts(), each using its own draws only.
+      ## One update at 70% of warmup (before 0.9.4.89) cannot correct a badly
+      ## scaled start: with standard deviations 1e-3 and 10 the wide parameter
+      ## hardly moves under the unit mass, so its variance came out ~1e4 times
+      ## too small and the sampler never explored it.
+      win <- if (!use_dense && adapt_mass) which(slow_win$end == m)
+      if (length(win) == 1L) {
+        idx  <- slow_win$start[win]:m
+        vars <- .window_variances(state_chain[idx, , drop = FALSE], M_inv_diag)
         ## Stan's rule: the INVERSE mass is the posterior variance. This used
         ## to set the MASS to the variance (inverted), squaring the problem's
         ## conditioning instead of removing it.
@@ -577,6 +603,10 @@ dynhr_chees <- function(
         n_done        = m,
         n_warmup      = n_warmup,
         n_accept      = n_accept,
+        accepted      = accepted[seq_len(m)],
+        divergences   = divergences[seq_len(m)],
+        T_trace       = T_trace[seq_len(m)],
+        T_max_trace   = T_max_trace[seq_len(m)],
         n_grad_evals  = n_grad_evals,
         n_draws_target = n_total,
         rng           = get(".Random.seed", envir = .GlobalEnv)))
@@ -606,9 +636,10 @@ dynhr_chees <- function(
 
   if (ckpt) {
     # Materialize the full chain from the streamed files for the return value.
-    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp)
+    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp, n_total, head = stored_only)
     chain <- if (isFALSE(checkpoint$return_chain)) NULL else
-      .ckpt_read_draws(ckpt_paths$draws, d, par_names)
+      .ckpt_read_draws(ckpt_paths$draws, d, par_names, n_total,
+                       head = stored_only)
   }
 
   post_chain   <- if (is.null(chain)) NULL else
@@ -616,20 +647,21 @@ dynhr_chees <- function(
   post_logpost <- logpost_trace[(n_warmup + 1):n_total]
   post_divs    <- divergences[(n_warmup + 1):n_total]
   post_accept  <- accepted[(n_warmup + 1):n_total]
+  .ckpt_warn_partial_history("ChEES", post_divs)
 
   list(
     chain           = post_chain,
     full_chain      = chain,
     logpost_trace   = logpost_trace,
     post_logpost    = post_logpost,
-    acceptance_rate = mean(post_accept),
+    acceptance_rate = .ckpt_known(post_accept, mean),
     step_size       = eps_m,
     T_adapt         = T_max,
     T_trace         = T_trace,         # full trace (warmup + sampling)
     T_max_trace     = T_max_trace,     # T_max at each iteration
     mass_matrix     = M_diag,
     divergences     = post_divs,
-    n_divergent     = sum(post_divs),
+    n_divergent     = .ckpt_known(post_divs, sum),
     n_draws         = as.integer(n_draws),
     n_burn          = as.integer(n_warmup),
     n_grad_evals    = n_grad_evals,

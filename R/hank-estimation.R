@@ -63,7 +63,8 @@ hank_autocov <- function(Theta, sigma_eps, n_lags) {
   T_h <- nrow(Theta); n_obs <- ncol(Theta)
   v <- sigma_eps^2
   G <- array(0, dim = c(n_obs, n_obs, n_lags + 1L))
-  for (k in 0:n_lags) {
+  ## Theta is an MA(T_h - 1): autocovariances at longer lags are zero.
+  for (k in 0:min(n_lags, T_h - 1L)) {
     s_idx <- seq_len(T_h - k)
     ## sum_s Theta_{s+k} Theta_s'
     G[, , k + 1L] <- v * crossprod(Theta[s_idx + k, , drop = FALSE],
@@ -96,7 +97,8 @@ hank_autocov <- function(Theta, sigma_eps, n_lags) {
     S[((t - 1L) * n_obs + 1L):(t * n_obs),
       ((s - 1L) * n_obs + 1L):(s * n_obs)] <- blk
   }
-  if (me_variance > 0) diag(S) <- diag(S) + me_variance
+  ## time-major stacking: one period's n_obs variances, repeated over periods
+  diag(S) <- diag(S) + rep_len(me_variance, N)
   (S + t(S)) / 2   # symmetrize against round-off
 }
 
@@ -168,6 +170,8 @@ hank_loglik_aggregate <- function(data, Theta, sigma_eps, me_variance = 0) {
                  "which treats NA as a missing observation.",
                  class = "dynhr_error_missing_data")
   T_data <- nrow(data); n_obs <- ncol(data)
+  me_variance <- .hank_me_variance(me_variance, "hank_loglik_aggregate",
+                                   colnames(Theta) %||% colnames(data), n_obs)
   G <- hank_autocov(Theta, sigma_eps, n_lags = T_data - 1L)
   S <- .hank_stacked_cov(G, T_data, me_variance = me_variance)
   yv <- as.numeric(t(data))                       # time-major stacking
@@ -251,6 +255,9 @@ hank_loglik_ss <- function(data, Theta, sigma_eps, me_variance = 0, q = NULL,
   singular_obs <- match.arg(singular_obs)
   Theta <- as.matrix(Theta)
   data  <- .hank_orient_data(data, Theta, "hank_loglik_ss")
+  me_variance <- .hank_me_variance(me_variance, "hank_loglik_ss",
+                                   colnames(Theta) %||% colnames(data),
+                                   ncol(Theta))
   ss <- hank_ma_state_space(Theta, sigma_eps, q = q)
   n_state <- ss$n_state
   out <- .kf_univariate_dispatch(
@@ -280,15 +287,18 @@ hank_loglik_ss <- function(data, Theta, sigma_eps, me_variance = 0, q = NULL,
 #' @export
 hank_simulate_aggregate <- function(Theta, sigma_eps, T_data, me_variance = 0,
                                     eps = NULL) {
-  me_sd <- .hank_me_sd(me_variance, "hank_simulate_aggregate")
   T_h <- nrow(Theta); n_obs <- ncol(Theta)
+  me_sd <- .hank_me_sd(me_variance, "hank_simulate_aggregate",
+                       colnames(Theta), n_obs)
   if (is.null(eps)) eps <- stats::rnorm(T_data, 0, sigma_eps)
   Y <- matrix(0, T_data, n_obs)
   for (t in seq_len(T_data)) {
     s <- 0:min(t - 1L, T_h - 1L)               # Theta_s eps_{t-s}
     Y[t, ] <- colSums(Theta[s + 1L, , drop = FALSE] * eps[t - s])
   }
-  if (me_sd > 0) Y <- Y + matrix(stats::rnorm(T_data * n_obs, 0, me_sd),
-                                 T_data, n_obs)
+  if (any(me_sd > 0))
+    Y <- Y + matrix(stats::rnorm(T_data * n_obs, 0,
+                                 rep(rep_len(me_sd, n_obs), each = T_data)),
+                    T_data, n_obs)
   Y
 }

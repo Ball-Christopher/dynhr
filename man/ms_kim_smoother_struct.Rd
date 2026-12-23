@@ -33,7 +33,8 @@ named by \code{obs_vars}; see \code{\link{ms_kim_filter}}).  May contain
 \item{obs_vars}{Character vector of observed variable names.}
 
 \item{Sigma_e_by_regime}{Optional length-h list of per-regime shock
-covariance matrices; \code{NULL} uses one common \eqn{\Sigma_e}.}
+covariance matrices; \code{NULL} builds each regime's as
+\code{\link{ms_kim_filter_struct}} does.}
 
 \item{me_variance}{Scalar variance of TRUE i.i.d. measurement error
 (default \code{0}), forwarded to \code{\link{ms_kim_filter_struct}}: it

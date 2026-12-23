@@ -31,8 +31,9 @@ this trajectory's likelihood is evaluated under.}
 checked for consistency).}
 
 \item{aggregate_path}{\code{NULL} for the steady-state path, or a list
-\code{list(r_path, w_path)} of length-\code{T} level paths for a
-time-varying path (see Details).}
+\code{list(r_path, w_path)} of level paths for a time-varying path (see
+Details), of length at least \code{T}; period 1 of the path is the
+household's first period.}
 
 \item{me_variance}{Measurement-error variance: a scalar (recycled across
 \code{obs_spec}) or a named numeric vector keyed by \code{obs_spec}.}

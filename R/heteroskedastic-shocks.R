@@ -144,6 +144,9 @@ shock_scale_entry <- function(var, periods, scales) {
     stop("shock_scale_entry: 'var' must be a non-empty character scalar.",
          call. = FALSE)
 
+  if (is.numeric(periods) && any(periods != round(periods), na.rm = TRUE))
+    stop(sprintf("shock_scale_entry: var '%s' periods must be whole numbers.",
+                 var), call. = FALSE)
   periods <- as.integer(periods)
   if (length(periods) == 0L)
     stop(sprintf("shock_scale_entry: var '%s' has zero periods.", var),
@@ -235,9 +238,9 @@ shock_scale_entry <- function(var, periods, scales) {
     sc <- df$scales[[i]]
     ri <- match(v, exo_names)
     if (is.na(ri))
-      stop(sprintf(
-        ".build_shock_scale_matrix: shock '%s' in heteroskedastic_shocks is not ",
-        "in dr$exo_names (%s).",
+      stop(sprintf(paste0(
+        ".build_shock_scale_matrix: shock '%s' in heteroskedastic_shocks is ",
+        "not in dr$exo_names (%s)."),
         v, paste(exo_names, collapse = ", ")), call. = FALSE)
     ## Clamp periods to [1, n_T] with a warning on out-of-range.
     bad <- pr < 1L | pr > n_T

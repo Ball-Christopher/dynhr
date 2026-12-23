@@ -105,10 +105,19 @@
   env
 }
 
-solve_steady_state_analytical <- function(model, params) {
+## In the block a shock's name is the shock's steady level (zero, or `exo_init`).
+## In `params` it is the shock's standard deviation, so neither may stand in for
+## the other: `e = 0;` used to set the variance of e to zero.
+solve_steady_state_analytical <- function(model, params, exo_init = NULL) {
   ssm <- model$steady_state_model
   if (is.null(ssm) || length(ssm) == 0) return(NULL)
   env <- .ssm_eval_env(params)
+  exo <- c(model$varexo_names, model$varexo_det_names)
+  for (nm in exo) assign(nm, 0, envir = env)
+  if (length(exo_init)) {
+    level <- .resolve_exo_init(exo_init, model$varexo_names)
+    for (nm in names(level)) assign(nm, level[[nm]], envir = env)
+  }
   for (assignment in ssm) {
     val <- eval(.cached_parse(assignment$text), envir = env)
     if (is.numeric(val) && length(val) == 1)
@@ -144,17 +153,159 @@ solve_steady_state_analytical <- function(model, params) {
   # the residual function returns NaN.
   updated_params <- params
   ssm_names <- unique(vapply(ssm, `[[`, character(1), "name"))
-  all_param_names <- union(names(params),
-    c(model$param_names %||% character(0), ssm_names))
+  declared <- union(names(params), model$param_names %||% character(0))
+  all_param_names <- setdiff(union(declared, ssm_names), exo)
   for (nm in all_param_names) {
     if (exists(nm, envir = env, inherits = FALSE)) {
       val <- get(nm, envir = env, inherits = FALSE)
-      if (is.numeric(val) && length(val) == 1 && is.finite(val))
+      ## A PARAMETER the block computes as NaN/Inf is passed on as such, so
+      ## that the solve refuses it; keeping the calibrated value would solve
+      ## a different model without a word.
+      if (is.numeric(val) && length(val) == 1 &&
+          (is.finite(val) || (nm %in% ssm_names && nm %in% declared)))
         updated_params[[nm]] <- val
+    }
+  }
+  ## Auxiliary variables that hold a lifted nonlinear expression (long leads,
+  ## .lift_nonlinear_leads()): their steady value is that expression at the
+  ## steady state with the shocks at zero. Chains AUX_LEAD_AUX_NL_LEAD_* copy it.
+  nl <- Filter(function(eq) identical(eq$lhs$type, "variable") &&
+                 startsWith(eq$lhs$name, "AUX_NL_LEAD_"), model$equations)
+  if (length(nl) > 0L) {
+    keys <- c("__0", "__p1", "__m1")
+    vv <- c(unlist(lapply(keys, function(k) setNames(ss, paste0(names(ss), k)))),
+            setNames(numeric(length(model$varexo_names) * 3L),
+                     unlist(lapply(keys, function(k)
+                       paste0(model$varexo_names, k)))))
+    for (eq in nl) {
+      nm <- eq$lhs$name
+      ss[[nm]] <- ast_eval(eq$rhs, vv, updated_params)
+      vv[paste0(nm, keys)] <- ss[[nm]]
+      ss[startsWith(names(ss), paste0("AUX_LEAD_", nm, "_"))] <- ss[[nm]]
     }
   }
   list(ss = ss, params = updated_params)
 }
+
+#' The parameters in force at the steady state
+#'
+#' A `steady_state_model` block may assign parameters (`kap = (1-th)^2/th;`).
+#' The dynamic model, the shock covariance and everything computed from the
+#' solution must see those values, not the calibrated placeholders. Every site
+#' that solves (or is handed) a steady state and passes parameters on gets them
+#' from here.
+#'
+#' The block is re-evaluated at `params`, so a steady state supplied as a bare
+#' numeric vector, or one solved at other parameters, cannot leave stale values
+#' behind. A block that redefines a parameter in terms of itself (`a = 2*a;`)
+#' is not idempotent: `params` may or may not have been through it already, so
+#' the values recorded by the steady-state solve (`solved`) are used, and
+#' without them the call is refused.
+#'
+#' @param model  A `dynhr_mod`.
+#' @param params Named numeric parameter vector.
+#' @param solved The `$params` of the steady-state result, if there is one.
+#' @return `params` with the block-assigned parameters updated.
+#' @noRd
+.params_at_ss <- function(model, params, solved = NULL) {
+  ssm <- model$steady_state_model
+  if (length(ssm) == 0L || is.null(names(params))) return(params)
+  derived <- setdiff(unique(vapply(ssm, `[[`, character(1), "name")),
+                     c(model$var_names, model$varexo_names,
+                       model$varexo_det_names))
+  if (length(derived) == 0L) return(params)
+
+  ## A Ramsey model (free instrument) may write the block conditional on the
+  ## instrument: it then reads the instrument's initval value
+  given <- .ssm_free_values(model)
+  given <- given[setdiff(names(given), names(params))]
+  eval_block <- function(p) {
+    out <- solve_steady_state_analytical(model, c(p, given))$params
+    out[setdiff(names(out), names(given))]
+  }
+  once  <- eval_block(params)
+  derived <- intersect(derived, names(once))
+  ## `params` have been through the block already
+  if (!is.null(solved) && all(derived %in% names(params)) &&
+      identical(unlist(once[derived]), unlist(params[derived])))
+    return(params)
+  twice <- eval_block(once)
+  src <- once
+  if (!isTRUE(all.equal(unlist(once[derived]), unlist(twice[derived]),
+                        tolerance = 1e-10))) {
+    if (is.null(solved))
+      .dynhr_abort(
+        "the steady_state_model block redefines a parameter in terms of ",
+        "itself, so the parameter values at this steady state cannot be ",
+        "recomputed from `params`. Pass the solve_steady() result as `ss` ",
+        "(not its numeric values), or rewrite the block so that it computes ",
+        "the parameter from other parameters.",
+        class = "dynhr_error_steady_params_unrecoverable")
+    src <- solved
+    derived <- intersect(derived, names(solved))
+  }
+  for (nm in derived) params[[nm]] <- src[[nm]]
+  params
+}
+
+#' Endogenous variables a Ramsey model's steady_state_model may read
+#'
+#' With fewer equations than variables the block can be written conditional on
+#' the free instrument (`initval; r = 0;`).  Returns the initval value (else
+#' zero) of each variable the block does not assign; empty for a square model.
+#' @noRd
+.ssm_free_values <- function(model) {
+  if (length(model$equations) >= length(model$var_names))
+    return(list())
+  free <- setdiff(model$var_names,
+                  vapply(model$steady_state_model, `[[`, character(1), "name"))
+  lapply(stats::setNames(free, free), function(nm)
+    if (nm %in% names(model$initval)) as.numeric(model$initval[[nm]]) else 0)
+}
+
+#' `params` as a block of the model file must read them
+#'
+#' A parameter that steady_state_model computes has a placeholder in the
+#' calibration. A block that reads it (`shocks`, `observation_trends`) needs the
+#' computed value, whether or not the caller's `params` have been through the
+#' steady state already. Free (returned unchanged) unless one of the block's
+#' `symbols` is such a parameter; a block that redefines a parameter in terms of
+#' itself cannot be recomputed, and `params` are then taken as they are.
+#' @noRd
+.block_params <- function(model, params, symbols) {
+  if (length(model$steady_state_model) == 0L || is.null(names(params)))
+    return(params)
+  ssm <- model$steady_state_model
+  assigned <- vapply(ssm, `[[`, character(1), "name")
+  if (!any(assigned %in% symbols)) return(params)
+  ## one likelihood draw asks several times with the same parameters
+  last <- .block_params_memo$last
+  if (identical(last$params, params) && identical(last$ssm, ssm) &&
+      identical(last$initval, model$initval))
+    return(last$out)
+  out <- .params_at_ss(model, params, solved = params)
+  .block_params_memo$last <- list(ssm = ssm, initval = model$initval,
+                                  params = params, out = out)
+  out
+}
+
+.block_params_memo <- new.env(parent = emptyenv())
+
+#' The same for the shocks block (memoised on the block)
+#' @noRd
+.shock_params <- function(model, params) {
+  if (length(model$steady_state_model) == 0L) return(params)
+  for (e in .shock_symbols_memo$entries)
+    if (identical(e$shocks, model$shocks))
+      return(.block_params(model, params, e$symbols))
+  sym <- .shock_block_symbols(model)
+  .shock_symbols_memo$entries <- c(
+    list(list(shocks = model$shocks, symbols = sym)),
+    utils::head(.shock_symbols_memo$entries, 3L))
+  .block_params(model, params, sym)
+}
+
+.shock_symbols_memo <- new.env(parent = emptyenv())
 
 # ============================================================================
 # 2. NEWTON-RAPHSON WITH LINE SEARCH
@@ -217,24 +368,13 @@ solve_steady <- function(compiled, params, y0 = NULL,
 
 ## Build the exogenous vector used by static evaluators.
 ## When exo_init is NULL, returns a zero vector (Dynare convention).
-## When exo_init is a named numeric, values are matched by name; unmapped
-## names stay zero.  When exo_init is an unnamed numeric of length n_exo,
-## values are matched in declaration order.
+## When exo_init is a named numeric, values are matched by name; shocks left out
+## stay zero and an unknown name is an error.  An unnamed one needs one value
+## per shock, in declaration order.
 .resolve_exo_init <- function(exo_init, exo_names) {
-  x <- setNames(rep(0, length(exo_names)), exo_names)
-  if (is.null(exo_init) || length(exo_init) == 0) return(x)
-  exo_init <- as.numeric(exo_init)
-  nms <- names(exo_init)
-  if (!is.null(nms) && length(nms) > 0 && any(nzchar(nms))) {
-    # Named: match by name
-    common <- intersect(nms, exo_names)
-    x[common] <- exo_init[common]
-  } else {
-    # Unnamed: match in declaration order
-    n_fill <- min(length(exo_init), length(exo_names))
-    x[seq_len(n_fill)] <- exo_init[seq_len(n_fill)]
-  }
-  x
+  if (length(exo_init) == 0L)
+    return(setNames(rep(0, length(exo_names)), exo_names))
+  .match_by_name(exo_init, exo_names, "exo_init", "solve_steady", fill = 0)
 }
 
 solve_ss_nleqslv <- function(compiled, params, y0 = NULL,
@@ -352,8 +492,9 @@ solve_ss_optim <- function(compiled, params, y0 = NULL,
 #'   \code{"analytical"}, \code{"Newton"}, \code{"nleqslv"} or \code{"optim"}.
 #'   Anything other than \code{"auto"} pins the solver to that method.
 #' @param exo_init Optional starting values for the EXOGENOUS variables,
-#'   defaulting to all zero. A NAMED vector is matched by name; an UNNAMED one
-#'   is matched in declaration order.
+#'   defaulting to all zero. A NAMED vector is matched by name (shocks left out
+#'   stay at zero, an unknown name is an error); an UNNAMED one needs one value
+#'   per shock, in declaration order.
 #' @param max_iter Maximum iterations for the iterative methods.
 #' @param tol Convergence tolerance on the static residuals.
 #' @param verbose Logical: print the method cascade's progress.
@@ -419,8 +560,11 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
       "balanced-growth path needs a detrended (stationarised) model.",
       class = "dynhr_error_growth_unsupported")
   if (is.null(params)) params <- model$param_values
-  if (length(params) == 0)
-    stop("No parameter values available. Supply params argument.")
+  if (length(params) == 0) {
+    if (length(model$param_names) > 0L)
+      stop("No parameter values available. Supply params argument.")
+    params <- stats::setNames(numeric(0), character(0))
+  }
   n_na <- sum(is.na(params))
   if (n_na > 0 && verbose) {
     .dynhr_cat("WARNING:", n_na, "of", length(params), "parameters have NA values.\n")
@@ -481,10 +625,10 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
     has_ssm <- length(model$steady_state_model) > 0
     if (has_ssm) {
       if (verbose) .dynhr_cat("  steady_state_model block found - running analytical SS for obs constants.\n")
-      ss_a_result <- solve_steady_state_analytical(model, params)
+      ss_a_result <- solve_steady_state_analytical(model, params, exo_init)
+      if (!is.null(ss_a_result)) ss_params <- ss_a_result$params
       if (!is.null(ss_a_result) && all(is.finite(ss_a_result$ss))) {
         ss        <- ss_a_result$ss
-        ss_params <- ss_a_result$params
       } else if (verbose) {
         .dynhr_cat("  Analytical SS did not return finite values; falling back to zero.\n")
       }
@@ -607,6 +751,14 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
     if (!is.null(inconsistent_msg))
       .dynhr_warn(inconsistent_msg,
                   class = "dynhr_warning_steady_state_inconsistent")
+    ## A linear model has no numerical fallback: a wrong steady_state_model
+    ## used to come back converged = FALSE without a word.
+    if (has_ssm && !conv && is.finite(max_r) && max_r > 1e-6)
+      .dynhr_warn(
+        "solve_steady_state: the steady_state_model block does not solve the ",
+        "static model.\n",
+        .ss_residual_lines(model, r, order(-abs(r))[seq_len(sum(abs(r) > 1e-6))]),
+        class = "dynhr_warning_steady_state_model")
 
     if (!conv && verbose)
       .dynhr_cat(sprintf("  Linear SS: max|r| = %.3e > tol; unconverged.\n", max_r))
@@ -646,24 +798,30 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
     }
   }
   
+  # The steady_state_model block runs whatever the method: the numerical
+  # solvers need the parameters it assigns, and so does the caller
+  # (result$params).
+  ssm_res <- solve_steady_state_analytical(model, params, exo_init)
+  if (!is.null(ssm_res)) params <- ssm_res$params
+  with_params <- function(res) {
+    if (!is.null(ssm_res)) res$params <- params
+    .as_dynhr_steady(res)
+  }
+
   # Method cascade with safety max_attempts guard.
   # The cascade runs sequentially once (analytical -> Newton -> nleqslv -> optim).
   # max_attempts protects against theoretical edge cases where method dispatch
   # could retry; each attempt tries all remaining methods in order.
+  ## Set when the steady_state_model block's values fail verification.
+  ssm_fail <- NULL
   for (.attempt in seq_len(max_attempts)) {
   result <- NULL
   
   # Analytical
   if (method %in% c("auto", "analytical")) {
     if (verbose) .dynhr_cat("Trying analytical steady state...\n")
-    ss_a_result <- solve_steady_state_analytical(model, params)
-    if (!is.null(ss_a_result)) {
-      ss_a <- ss_a_result$ss
-      # Update params with any parameter values computed in the
-      # steady_state_model block (e.g. gammax, delta, beta).
-      params <- ss_a_result$params
-    }
-    if (!is.null(ss_a_result) && all(is.finite(ss_a))) {
+    if (!is.null(ssm_res)) ss_a <- ssm_res$ss
+    if (!is.null(ssm_res) && all(is.finite(ss_a))) {
       x0 <- .resolve_exo_init(exo_init, exo_names)
       r <- compiled$static$residuals_fn(ss_a, x0, params, ss_a)
       max_r <- max(abs(r))
@@ -671,11 +829,11 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
         if (verbose) .dynhr_cat(sprintf("Analytical SS verified: max|r| = %.3e\n", max_r))
         result <- list(ss = ss_a, values = ss_a, residuals = r,
                        converged = TRUE, iterations = 0L,
-                       max_residual = max_r, method_used = "analytical",
-                       params = ss_a_result$params)
+                       max_residual = max_r, method_used = "analytical")
       } else {
         if (verbose) .dynhr_cat(sprintf("Analytical failed verification: max|r| = %.3e\n", max_r))
         y0 <- ss_a
+        ssm_fail <- list(ss = ss_a, residuals = r)
       }
     } else if (method == "analytical") {
       stop("No steady_state_model block or evaluation failed")
@@ -698,7 +856,7 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
       }
       if (method == "Newton") {
         if (!is.null(result))
-          return(.as_dynhr_steady(c(result, list(ss = result$values, method_used = "Newton"))))
+          return(with_params(c(result, list(ss = result$values, method_used = "Newton"))))
         result <- NULL
       } else {
         result <- NULL
@@ -717,7 +875,7 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
       result$method_used <- "nleqslv"; result$ss <- result$values
     } else {
       if (method == "nleqslv" && !is.null(result))
-        return(.as_dynhr_steady(c(result, list(ss = result$values, method_used = "nleqslv"))))
+        return(with_params(c(result, list(ss = result$values, method_used = "nleqslv"))))
       result <- NULL
     }
   }
@@ -738,7 +896,52 @@ solve_steady_state <- function(model, compiled = NULL, params = NULL,
   } # end attempt loop
   
   if (is.null(result)) stop("All steady state methods failed after ", max_attempts, " attempts")
-  .as_dynhr_steady(result)
+  if (!is.null(ssm_res) && method == "auto") {
+    bad <- names(ssm_res$ss)[!is.finite(ssm_res$ss)]
+    if (length(bad) > 0L)
+      .dynhr_warn(
+        "solve_steady_state: the steady_state_model block gives a non-finite ",
+        "value for ", paste(bad, collapse = ", "), "; it was replaced by a ",
+        "numerical solution.",
+        class = "dynhr_warning_steady_state_model")
+    else if (!is.null(ssm_fail))
+      .warn_wrong_ssm(if (is.null(relax_rows)) model else
+                        list(equations = model$equations[relax_rows]),
+                      ssm_fail, result$ss)
+  }
+  with_params(result)
+}
+
+## Warn that the steady_state_model block does not solve the static model
+## (Dynare stops here) and was replaced by the numerical answer. Silent for
+## round-off: every residual tiny, or the solver returning the block's values.
+.warn_wrong_ssm <- function(model, fail, ss_num) {
+  r <- fail$residuals
+  moved <- max(abs(ss_num[names(fail$ss)] - fail$ss) / (1 + abs(fail$ss)))
+  bad <- which(!is.finite(r) | abs(r) > 1e-6)
+  if (length(bad) == 0L || (is.finite(moved) && moved <= 1e-8 &&
+                            all(is.finite(r))))
+    return(invisible())
+  bad <- bad[order(-abs(r[bad]))]
+  .dynhr_warn(
+    "solve_steady_state: the steady_state_model block does not solve the ",
+    "static model (Dynare stops here); its values were replaced by a ",
+    "numerical solution.\n", .ss_residual_lines(model, r, bad),
+    class = "dynhr_warning_steady_state_model")
+}
+
+## "  equation 3 (`y = ...`): residual 1.2e+00", worst first, at most five.
+.ss_residual_lines <- function(model, r, idx) {
+  lines <- vapply(head(idx, 5L), function(i) {
+    eq <- if (i <= length(model$equations)) model$equations[[i]]
+    sprintf("  equation %d%s: residual %.3e", i,
+            if (is.null(eq)) "" else
+              paste0(" (`", ast_to_string(eq$lhs), " = ",
+                     ast_to_string(eq$rhs), "`)"),
+            r[[i]])
+  }, character(1))
+  paste(c(lines, if (length(idx) > 5L)
+    sprintf("  ... and %d more", length(idx) - 5L)), collapse = "\n")
 }
 
 .as_dynhr_steady <- function(x) {

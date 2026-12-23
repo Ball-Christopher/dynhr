@@ -21,6 +21,9 @@ hank_ks_steady(a_grid, Pi, e, beta, eis, alpha, delta, Z = 1, r_bracket = NULL)
 A list of class \code{hank_ks} with \code{r}, \code{w}, \code{K},
   \code{Z}, the calibration, and the steady-state \code{block}
   (\code{\link{hank_het_block}}).
+  The list also carries \code{goods_gap}, \code{(Y - C - delta K) / Y}: it
+  is nonzero when households save beyond the top of the asset grid, and
+  above 1 percent in size a warning is raised.
 }
 \description{
 Solves for the equilibrium interest rate \eqn{r^*} at which household
@@ -32,7 +35,7 @@ doubles as an Aiyagari-style external check on the household block.
 ## Small grids keep the example quick; production calibrations use
 ## n = 7 income states and 500+ asset points.
 inc    <- hank_income_rouwenhorst(rho = 0.95, sigma = 0.5, n = 3)
-a_grid <- hank_asset_grid(amax = 50, n = 100, amin = 0)
+a_grid <- hank_asset_grid(amax = 200, n = 100, amin = 0)
 
 ks <- hank_ks_steady(a_grid, inc$Pi, inc$e, beta = 0.98, eis = 1,
                      alpha = 0.36, delta = 0.025)

@@ -731,7 +731,8 @@ summary.dynhr_mod <- function(object, ...) {
   parsed <- parse_model_block(body_T, var_names, c(param_names, tv$name))
   ok_fns <- c("exp", "log", "ln", "sqrt", "abs", "sign", "sin", "cos", "tan",
               "asin", "acos", "atan", "sinh", "cosh", "tanh", "normcdf",
-              "normpdf", "erf", "cbrt", "max", "min", "STEADY_STATE",
+              "normpdf", "erf", "erfc", "cbrt", "log10", "log2", "max", "min",
+              "STEADY_STATE",
               "steady_state")
   walk <- function(node, what) {
     if (is.null(node)) return(character(0))
@@ -792,6 +793,21 @@ summary.dynhr_mod <- function(object, ...) {
       "Check the deflator of every trending variable in these equations.",
       class = c("dynhr_error_unbalanced_growth", "dynhr_error_mod_syntax"))
   invisible(TRUE)
+}
+
+
+## Replace each helper constant named in `text` by its value, in parentheses,
+## with enough digits to read back exactly. NA entries are kept.
+.mod_write_constants <- function(text, constants) {
+  for (nm in names(constants)) {
+    value <- sprintf("%.15g", constants[[nm]])
+    if (!identical(suppressWarnings(as.numeric(value)), constants[[nm]]))
+      value <- sprintf("%.17g", constants[[nm]])
+    text[!is.na(text)] <- gsub(
+      paste0("(?<![A-Za-z0-9_.])", nm, "(?![A-Za-z0-9_])"),
+      paste0("(", value, ")"), text[!is.na(text)], perl = TRUE)
+  }
+  text
 }
 
 
@@ -1048,7 +1064,7 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   if (verbose) .dynhr_cat("Expanded Dynare macro directives\n")
 
   # ---- 3. Strip comments and macros ------------------------------------
-  txt <- strip_comments_and_macros(txt)
+  txt <- .dynhr_mask_tags(strip_comments_and_macros(txt))
   if (verbose) .dynhr_cat("Stripped comments and macros\n")
   ## An empty .mod FILE (or one holding only comments) used to parse to a
   ## valid but empty dynhr_mod that then failed downstream with a dimnames
@@ -1325,6 +1341,9 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
 
   # ---- 5. Calibration (top-level param assignments) --------------------
   remaining_txt <- remove_blocks(txt)
+  ## Helper constants (`c0 = 1/3;`, `c1 = 2*a;`): top-level assignments to
+  ## names that are not declared, evaluated in file order like calibration.
+  constants_env <- new.env(parent = emptyenv())
   # Pre-evaluate verbatim; blocks (which remove_blocks strips) so derived
   # scalar params and their matrix intermediates are available.  We do a quick
   # first calibration pass to seed the verbatim env with base param values
@@ -1336,7 +1355,8 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
     base_vals    <- parse_calibration(remaining_txt, param_names, quiet = TRUE)
     verbatim_env <- eval_verbatim_blocks(txt, base_vals)
     param_values <- parse_calibration(remaining_txt, param_names,
-                                      seed_env = verbatim_env, quiet = TRUE)
+                                      seed_env = verbatim_env, quiet = TRUE,
+                                      constants_env = constants_env)
     # Also harvest scalar params that were assigned ONLY inside the verbatim
     # block (e.g. P0_z_bar0) and never re-stated at top level.
     for (pn in setdiff(param_names, names(param_values))) {
@@ -1347,8 +1367,13 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
       }
     }
   } else {
-    param_values <- parse_calibration(remaining_txt, param_names)
+    param_values <- parse_calibration(remaining_txt, param_names,
+                                      constants_env = constants_env)
   }
+  ## A model without parameters still has a NAMED (empty) parameter vector,
+  ## which the solvers require.
+  if (length(param_values) == 0L)
+    param_values <- stats::setNames(numeric(0), character(0))
   if (verbose && length(param_values) > 0)
     .dynhr_cat("Calibrated", length(param_values), "parameters\n")
 
@@ -1396,19 +1421,49 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   }
 
   # ---- 6. Initval / Endval ---------------------------------------------
-  # Create an evaluation environment with known parameter values so that
-  # initval/endval expressions can reference parameter names directly.
+  # Helper constants may be used by initval / endval / histval / shocks /
+  # steady_state_model / estimated_params expressions, like parameters.
+  const_env <- .dynhr_sandbox_env(param_values, .dynhr_safe_matrix_fn_names)
+  local_consts <- unlist(as.list(constants_env))
+  local_consts <- local_consts[setdiff(
+    names(local_consts),
+    c(param_names, all_var_names, nonstationary$trend_vars$name, "pi"))]
+  for (.lc in names(local_consts))
+    assign(.lc, local_consts[[.lc]], envir = const_env)
+  if (is.null(local_consts)) local_consts <- numeric(0)
+  .declared_vars <- c(all_var_names, nonstationary$trend_vars$name)
+  .unvalued <- union(setdiff(param_names, names(param_values)),
+                     names(param_values)[is.na(param_values)])
+  .seed <- c(param_values[!is.na(param_values)], local_consts)
+  ## Every block of a kind, in file order (only the first used to be read).
+  .block_body <- function(kw) {
+    blks <- extract_all_paired_blocks(txt, kw)
+    if (any(vapply(blks, function(b) grepl("learnt_in", b$options_str,
+                                           fixed = TRUE), logical(1))))
+      .dynhr_abort("parse_mod: `", kw, "(learnt_in=)` (expectation errors) is ",
+                   "not implemented.", class = "dynhr_error_mod_syntax")
+    list(found = length(blks) > 0L,
+         body  = paste(vapply(blks, `[[`, "", "body"), collapse = "\n"))
+  }
+
+  # initval/endval expressions can reference parameters and earlier entries.
   ## Allowlist sandbox, not a child of baseenv() -- see
   ## `.dynhr_sandbox_env()` in parse-blocks.R.
-  initval_env <- .dynhr_sandbox_env(param_values, .dynhr_safe_matrix_fn_names)
-  initval_block <- extract_paired_block(txt, "initval")
+  initval_env <- .dynhr_sandbox_env(.seed, .dynhr_safe_matrix_fn_names)
+  ## Dynare's default for an exogenous variable is 0.
+  for (.x in c(varexo_names, varexo_det_names))
+    assign(.x, 0, envir = initval_env)
+  initval_block <- .block_body("initval")
   initval <- if (initval_block$found)
-    parse_initval_block(initval_block$body, env = initval_env)
+    parse_initval_block(initval_block$body, env = initval_env,
+                        declared = .declared_vars, unvalued = .unvalued)
   else numeric(0)
 
-  endval_block <- extract_paired_block(txt, "endval")
+  endval_block <- .block_body("endval")
   endval <- if (endval_block$found)
-    parse_initval_block(endval_block$body, env = initval_env)
+    parse_initval_block(endval_block$body, env = initval_env,
+                        declared = .declared_vars, unvalued = .unvalued,
+                        block = "endval")
   else numeric(0)
   ## var(log): a starting value for x is a starting value for LOG_x = log(x).
   initval <- .mod_log_carry(initval, log_map)
@@ -1417,10 +1472,11 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   # ---- 6b. Histval (pre-sample history) --------------------------------
   # A separate env so that histval assignments do not leak into initval/endval
   # resolution (histval names ARE variables, not parameters).
-  histval_env <- .dynhr_sandbox_env(param_values, .dynhr_safe_matrix_fn_names)
-  histval_block <- extract_paired_block(txt, "histval")
+  histval_env <- .dynhr_sandbox_env(.seed, .dynhr_safe_matrix_fn_names)
+  histval_block <- .block_body("histval")
   histval <- if (histval_block$found)
-    parse_histval_block(histval_block$body, env = histval_env)
+    parse_histval_block(histval_block$body, env = histval_env,
+                        declared = .declared_vars, unvalued = .unvalued)
   else list()
   for (.lv in names(log_map)) {
     if (!is.null(histval[[.lv]]) && is.null(histval[[log_map[[.lv]]]]) &&
@@ -1445,6 +1501,14 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
       ssm_block$body <- paste0(ssm_block$body, "\n",
                                paste0(log_map[.add], " = log(", .add, ");",
                                       collapse = "\n"))
+  }
+  ## A helper constant the block uses (and does not assign itself) is written
+  ## into it: the block is evaluated at solve time, without the .mod constants.
+  if (ssm_block$found) {
+    .ssm_own <- regmatches(ssm_block$body, gregexpr(
+      "[A-Za-z_][A-Za-z0-9_]*(?=\\s*=(?!=))", ssm_block$body, perl = TRUE))[[1]]
+    ssm_block$body <- .mod_write_constants(
+      ssm_block$body, local_consts[setdiff(names(local_consts), .ssm_own)])
   }
   ssm <- if (ssm_block$found)
     parse_steady_state_model(ssm_block$body, all_var_names,
@@ -1520,21 +1584,10 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   }
 
   # ---- 8. Shocks -------------------------------------------------------
-  # Build an augmented eval environment that includes BOTH declared parameter
-  # values AND any model-local numeric constants (e.g. `phi = 0.1;` not in
-  # `parameters`).  This lets shocks-block expressions like
-  # `var e_a, e_b = phi*sig_a*sig_b;` resolve correctly.
-  local_const_env <- .dynhr_sandbox_env(param_values, .dynhr_safe_matrix_fn_names)
-  .lc_pat <- "([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([0-9][0-9.eE+\\-]*)\\s*;"
-  .lc_ms  <- regmatches(remaining_txt,
-                         gregexpr(.lc_pat, remaining_txt, perl = TRUE))[[1]]
-  for (.lc_m in .lc_ms) {
-    .lc_parts <- regmatches(.lc_m, regexec(.lc_pat, .lc_m, perl = TRUE))[[1]]
-    .lc_val   <- suppressWarnings(as.numeric(.lc_parts[3]))
-    if (!is.na(.lc_val) && !exists(.lc_parts[2], envir = local_const_env,
-                                    inherits = FALSE))
-      assign(.lc_parts[2], .lc_val, envir = local_const_env)
-  }
+  # Shocks-block expressions see the parameters and the model-local constants,
+  # so `var e_a, e_b = phi*sig_a*sig_b;` resolves.
+  local_const_env <- const_env
+
   ## A declared parameter with no value yet (estimated, or set after parsing)
   ## is bound to NA so a shocks-block value naming it parses (it is re-read
   ## against the parameter vector at the draw); only an UNDECLARED symbol is
@@ -1620,6 +1673,10 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   }
 
   shocks_blocks <- extract_all_paired_blocks(txt, "shocks")
+  if (any(vapply(shocks_blocks, function(b)
+        grepl("learnt_in", b$options_str, fixed = TRUE), logical(1))))
+    .dynhr_abort("parse_mod: `shocks(learnt_in=)` (expectation errors) is not ",
+                 "implemented.", class = "dynhr_error_mod_syntax")
   .empty_det <- data.frame(name = character(0), period = integer(0),
                             value = numeric(0), stringsAsFactors = FALSE)
   shocks <- list(variances = .empty_variances,
@@ -1655,6 +1712,18 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
       deterministic = .parsed$deterministic
     )
   }
+  ## The shocks expressions are re-evaluated at each parameter draw, where the
+  ## helper constants are not known: store them with the values written in.
+  ## (Without this the parse-time value was silently kept at every draw, and
+  ## write_mod() refused the model.)
+  for (.col in c("stderr_expr", "variance_expr", "skew_expr"))
+    if (!is.null(shocks$variances[[.col]]))
+      shocks$variances[[.col]] <-
+        .mod_write_constants(shocks$variances[[.col]], local_consts)
+  for (.col in c("corr_expr", "cov_expr"))
+    if (!is.null(shocks$correlations[[.col]]))
+      shocks$correlations[[.col]] <-
+        .mod_write_constants(shocks$correlations[[.col]], local_consts)
   if (length(shocks_blocks) > 1L) {
     # M5 (fail-loud): the union is merged with later-block-wins / overwrite
     # semantics, but dynhr does not yet scope shocks to individual
@@ -1677,7 +1746,8 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
     fo_ft <- .estimation_first_obs(txt)
     if (!is.null(fo_ft) && !is.null(.parse_dynare_date(fo_ft)))
       sample_start <- fo_ft
-    parse_filter_tunes_block(ft_block$body, sample_start = sample_start)
+    parse_filter_tunes_block(ft_block$body, sample_start = sample_start,
+                             param_env = local_const_env)
   } else {
     empty <- data.frame(var = character(0), stringsAsFactors = FALSE)
     empty$periods <- list()
@@ -1711,7 +1781,8 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
     }
     parse_heteroskedastic_shocks_block(hs_block$body,
                                        sample_start = sample_start_hs,
-                                       first_obs = first_obs_hs)
+                                       first_obs = first_obs_hs,
+                                       param_env = local_const_env)
   } else {
     empty_hs <- data.frame(var = character(0), stringsAsFactors = FALSE)
     empty_hs$periods <- list()
@@ -1722,7 +1793,8 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   # ---- 8d. stochastic_volatility block ------------------------------------
   sv_block <- extract_paired_block(txt, "stochastic_volatility")
   stochastic_volatility_parsed <- if (sv_block$found) {
-    out_sv <- parse_stochastic_volatility_block(sv_block$body)
+    out_sv <- parse_stochastic_volatility_block(sv_block$body,
+                                                param_names = param_names)
     class(out_sv) <- "sv_spec"
     out_sv
   } else {
@@ -1828,9 +1900,10 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   }
 
   # ---- 9. Estimated params ---------------------------------------------
-  ep_block <- extract_paired_block(txt, "estimated_params")
+  ep_block <- .block_body("estimated_params")
   estimated_params <- if (ep_block$found)
-    parse_estimated_params_block(ep_block$body)
+    parse_estimated_params_block(ep_block$body, values = c(param_values[!is.na(param_values)],
+                                                   local_consts))
   else data.frame(type = character(0),
                   name = character(0),
                   name2 = character(0),
@@ -1857,9 +1930,15 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   }
 
   ep_init_block <- extract_paired_block(txt, "estimated_params_init")
+  for (.kw in c("mshocks", "estimated_params_bounds",
+                "estimated_params_remove"))
+    if (extract_paired_block(txt, .kw)$found)
+      .dynhr_warn("parse_mod: the `", .kw, "` block is not supported and is ",
+                  "ignored.", call. = FALSE)
   ep_init <- if (ep_init_block$found) {
     use_cal <- grepl("use_calibration", ep_init_block$options_str, ignore.case = TRUE)
-    df <- parse_estimated_params_block(ep_init_block$body)
+    df <- parse_estimated_params_block(ep_init_block$body, values = c(param_values[!is.na(param_values)],
+                                                   local_consts))
     # When use_calibration is set, seed any estimated param that has a
     # calibrated value but no explicit init row.  This ensures the optimizer
     # starts from the calibration rather than from prior means.
@@ -1999,6 +2078,21 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
     controlled_paths <- .dynhr_check_controlled(.ctl, .n_per_c, det_shocks)
   }
 
+  ## Deterministic shock paths only drive the perfect-foresight solvers; say so
+  ## for a model that is not (only) a deterministic one.
+  if (nrow(det_shocks) > 0L) {
+    .cmd <- vapply(commands, function(cm) cm$name, character(1))
+    .det_cmd <- c("perfect_foresight_setup", "perfect_foresight_solver",
+                  "simul")
+    if (!any(.cmd %in% .det_cmd) ||
+        any(.cmd %in% c("stoch_simul", "estimation")))
+      .dynhr_warn("parse_mod: the model has deterministic shock paths (shocks ",
+                  "`periods`/`values`). Only perfect_foresight_solve(), ",
+                  "pf_newton_solve(), mcp_solve_path() and occbin_solve_path() ",
+                  "use them; the stochastic solution, IRFs, simulation and ",
+                  "estimation ignore them.", call. = FALSE)
+  }
+
   # ---- 10b. planner_objective -----------------------------------------
   po <- extract_planner_objective(txt)
   planner_objective <- list(text = "", ast = NULL)
@@ -2056,7 +2150,7 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
     param_names          = param_names,
     predetermined_vars   = predet_vars,
     param_values         = param_values,
-    equations            = equations,
+    equations            = .dynhr_unmask_tags(equations),
     local_variables      = local_vars,
     model_options        = model_opts,
     initval              = initval,
@@ -2981,6 +3075,11 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
       bad("the shocks block sets `", nm, "`, which is ", what_is(nm),
           " (not a declared shock, varexo).")
 
+  for (nm in unique(model$det_shocks$name))
+    if (!(nm %in% exo))
+      bad("the shocks block gives periods/values for `", nm, "`, which is ",
+          what_is(nm), " (not a declared shock, varexo).")
+
   ep <- model$estimated_params
   if (is.data.frame(ep) && nrow(ep) > 0L && "type" %in% names(ep)) {
     for (k in seq_len(nrow(ep))) {
@@ -3017,8 +3116,9 @@ parse_mod <- function(file_or_text, verbose = FALSE) {
   ## on a parameter without a value is checked at the draw instead). An
   ## eigenvalue test with a relative tolerance, not chol(): a singular but
   ## PSD Sigma_e (perfectly correlated shocks) is legitimate.
+  ## (not when steady_state_model computes an entry: it has no value yet)
   if (is.data.frame(sc) && nrow(sc) > 0L && length(model$varexo_names) > 0L &&
-      !anyNA(sv$stderr) &&
+      !.ssm_feeds_sigma_e(model) && !anyNA(sv$stderr) &&
       all(!is.na(ifelse(is.na(sc$cov), sc$corr, sc$cov)))) {
     S <- .get_shock_cov(model, model$varexo_names, model$param_values)
     if (all(is.finite(S))) {

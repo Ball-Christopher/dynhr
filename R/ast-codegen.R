@@ -144,12 +144,14 @@ ast_eval <- function(node, var_values = numeric(0),
                            ss_values = ss_values)
             fn <- switch(node$name,
                 "exp" = exp, "log" = log, "ln" = log,
+                "log10" = log10, "log2" = log2,
                 "sqrt" = sqrt, "abs" = abs, "sign" = sign,
                 "sin" = sin, "cos" = cos, "tan" = tan,
                 "asin" = asin, "acos" = acos, "atan" = atan,
                 "sinh" = sinh, "cosh" = cosh, "tanh" = tanh,
                 "normcdf" = pnorm, "normpdf" = dnorm,
-                "erf" = function(x) 2*pnorm(x*sqrt(2)) - 1,
+                "erf" = function(x) sign(x) * stats::pgamma(x^2, 0.5),
+                "erfc" = function(x) 2 * pnorm(x * sqrt(2), lower.tail = FALSE),
                 "cbrt" = function(x) sign(x) * abs(x)^(1/3),
                 "max" = max, "min" = min,
                 # Active-regime indicator helpers (used by max/min derivatives).
@@ -235,6 +237,43 @@ ast_shift_timing <- function(node, shift) {
 }
 
 
+#' Numeric literal as R source
+#'
+#' A negative literal is parenthesised: emitted bare, `(-2)^p` became
+#' `-2 ^ p`, which R reads as `-(2^p)`.  The integer test uses round(), not
+#' as.integer(), which is NA above 2^31.
+#' @noRd
+.ast_num_str <- function(v) {
+    s <- if (is.finite(v) && v == round(v) && abs(v) < 1e15)
+        sprintf("%.0f", v)
+    else
+        format(v, digits = 15, scientific = FALSE)
+    if (isTRUE(v < 0)) paste0("(", s, ")") else s
+}
+
+#' R function (name or self-contained lambda) for a model function name
+#'
+#' One table for every code emitter.  erf/erfc have no base R function; the
+#' pgamma()/upper-tail forms keep relative accuracy near 0 and in the tail.
+#' @noRd
+.ast_r_fname <- function(name) {
+    switch(name,
+        "ln"       = "log",
+        "normcdf"  = "pnorm",
+        "normpdf"  = "dnorm",
+        "erf"      = "((function(x) sign(x)*pgamma(x^2, 0.5)))",
+        "erfc"     = "((function(x) 2*pnorm(x*sqrt(2), lower.tail=FALSE)))",
+        "cbrt"     = "((function(x) sign(x)*abs(x)^(1/3)))",
+        # Active-regime indicator helpers (from max/min derivatives).
+        ".ind_ge" = "((function(x,y) as.numeric(x>=y)))",
+        ".ind_gt" = "((function(x,y) as.numeric(x>y)))",
+        ".ind_le" = "((function(x,y) as.numeric(x<=y)))",
+        ".ind_lt" = "((function(x,y) as.numeric(x<y)))",
+        name
+    )
+}
+
+
 #' Convert an AST to an R expression string with all variables replaced by SS
 #'
 #' Used to lower \code{steady_state(EXPR)} when EXPR is a compound expression:
@@ -249,12 +288,7 @@ ast_shift_timing <- function(node, shift) {
 ast_ss_subst_str <- function(node) {
     if (is.null(node)) return("0")
     switch(node$type,
-        "number" = {
-            if (node$value == as.integer(node$value) && abs(node$value) < 1e15)
-                as.character(as.integer(node$value))
-            else
-                format(node$value, digits = 15, scientific = FALSE)
-        },
+        "number" = .ast_num_str(node$value),
         "variable"  = paste0("ss[\"", node$name, "\"]"),
         "parameter" = paste0("params[\"", node$name, "\"]"),
         "local_variable" = paste0("LOCAL_", node$name),
@@ -271,27 +305,15 @@ ast_ss_subst_str <- function(node) {
             paste0("(", node$op, inner, ")")
         },
         "funcall" = {
-            rname <- switch(node$name,
-                "ln"       = "log",
-                "normcdf"  = "pnorm",
-                "normpdf"  = "dnorm",
-                "cbrt"     = "((function(x) sign(x)*abs(x)^(1/3)))",
-                # Active-regime indicator helpers.
-                ".ind_ge" = "((function(x,y) as.numeric(x>=y)))",
-                ".ind_gt" = "((function(x,y) as.numeric(x>y)))",
-                ".ind_le" = "((function(x,y) as.numeric(x<=y)))",
-                ".ind_lt" = "((function(x,y) as.numeric(x<y)))",
-                # nested steady_state(...) inside: distribute again
-                "STEADY_STATE" =,
-                "steady_state" = {
-                    if (length(node$args) == 1 &&
-                        node$args[[1]]$type == "variable")
-                        return(paste0("ss[\"", node$args[[1]]$name, "\"]"))
-                    # compound nested: recurse into argument
-                    return(ast_ss_subst_str(node$args[[1]]))
-                },
-                node$name
-            )
+            ## nested steady_state(...) inside: distribute again
+            if (node$name %in% c("STEADY_STATE", "steady_state")) {
+                if (length(node$args) == 1 &&
+                    node$args[[1]]$type == "variable")
+                    return(paste0("ss[\"", node$args[[1]]$name, "\"]"))
+                # compound nested: recurse into argument
+                return(ast_ss_subst_str(node$args[[1]]))
+            }
+            rname <- .ast_r_fname(node$name)
             args_str <- paste(vapply(node$args, ast_ss_subst_str, character(1)),
                               collapse = ", ")
             paste0(rname, "(", args_str, ")")
@@ -326,12 +348,7 @@ ast_to_fn_body <- function(node, endo_names = character(0),
     if (is.null(node)) return("0")
 
     switch(node$type,
-        "number" = {
-            if (node$value == as.integer(node$value) && abs(node$value) < 1e15)
-                as.character(as.integer(node$value))
-            else
-                format(node$value, digits = 15, scientific = FALSE)
-        },
+        "number" = .ast_num_str(node$value),
         "variable" = {
             if (use_timing) {
                 suffix <- if (node$lead_lag == 0L) "__0"
@@ -370,25 +387,13 @@ ast_to_fn_body <- function(node, endo_names = character(0),
             paste0("(", node$op, inner, ")")
         },
         "funcall" = {
-            rname <- switch(node$name,
-                "ln"           = "log",
-                "normcdf"      = "pnorm",
-                "normpdf"      = "dnorm",
-                "cbrt"         = "((function(x) sign(x)*abs(x)^(1/3)))",
-                # Active-regime indicator helpers: emit as.numeric(x >= y) etc.
-                ".ind_ge" = "((function(x,y) as.numeric(x>=y)))",
-                ".ind_gt" = "((function(x,y) as.numeric(x>y)))",
-                ".ind_le" = "((function(x,y) as.numeric(x<=y)))",
-                ".ind_lt" = "((function(x,y) as.numeric(x<y)))",
-                "STEADY_STATE" =,
-                "steady_state" = {
-                    # Distribute SS substitution over the argument expression:
-                    # bare var -> ss["var"], compound -> recurse replacing each
-                    # variable node with its SS value (timing-collapsed).
-                    return(ast_ss_subst_str(node$args[[1]]))
-                },
-                node$name
-            )
+            if (node$name %in% c("STEADY_STATE", "steady_state")) {
+                # Distribute SS substitution over the argument expression:
+                # bare var -> ss["var"], compound -> recurse replacing each
+                # variable node with its SS value (timing-collapsed).
+                return(ast_ss_subst_str(node$args[[1]]))
+            }
+            rname <- .ast_r_fname(node$name)
             args_str <- paste(
                 vapply(node$args, ast_to_fn_body, character(1),
                        endo_names = endo_names, exo_names = exo_names,
@@ -449,12 +454,7 @@ ast_cse_emit <- function(asts, endo_names = character(0),
     }
     leaf <- function(node) {
         switch(node$type,
-            "number" = {
-                if (node$value == as.integer(node$value) && abs(node$value) < 1e15)
-                    as.character(as.integer(node$value))
-                else
-                    format(node$value, digits = 15, scientific = FALSE)
-            },
+            "number" = .ast_num_str(node$value),
             "variable" = {
                 if (use_timing) {
                     suffix <- if (node$lead_lag == 0L) "__0"
@@ -491,31 +491,19 @@ ast_cse_emit <- function(asts, endo_names = character(0),
             m <- memo[[key]]; if (!is.null(m)) return(m)
             rhs <- paste0("(", node$op, x, ")")
         } else if (node$type == "funcall") {
-            rname <- switch(node$name,
-                "ln"           = "log",
-                "normcdf"      = "pnorm",
-                "normpdf"      = "dnorm",
-                "cbrt"         = "((function(x) sign(x)*abs(x)^(1/3)))",
-                # Active-regime indicator helpers (from max/min derivatives).
-                ".ind_ge" = "((function(x,y) as.numeric(x>=y)))",
-                ".ind_gt" = "((function(x,y) as.numeric(x>y)))",
-                ".ind_le" = "((function(x,y) as.numeric(x<=y)))",
-                ".ind_lt" = "((function(x,y) as.numeric(x<y)))",
-                "STEADY_STATE" =,
-                "steady_state" = {
-                    # Distribute SS substitution: replace every variable in the
-                    # argument expression with ss["varname"] and emit a temp.
-                    expr <- ast_ss_subst_str(node$args[[1]])
-                    key  <- paste0("ss_subst:", expr)
-                    m    <- memo[[key]]; if (!is.null(m)) return(m)
-                    tc <<- tc + 1L
-                    nm  <- paste0(".t", tc)
-                    push(paste0(nm, " <- ", expr))
-                    memo[[key]] <- nm
-                    return(nm)
-                },
-                node$name
-            )
+            if (node$name %in% c("STEADY_STATE", "steady_state")) {
+                # Distribute SS substitution: replace every variable in the
+                # argument expression with ss["varname"] and emit a temp.
+                expr <- ast_ss_subst_str(node$args[[1]])
+                key  <- paste0("ss_subst:", expr)
+                m    <- memo[[key]]; if (!is.null(m)) return(m)
+                tc <<- tc + 1L
+                nm  <- paste0(".t", tc)
+                push(paste0(nm, " <- ", expr))
+                memo[[key]] <- nm
+                return(nm)
+            }
+            rname <- .ast_r_fname(node$name)
             args <- vapply(node$args, go, character(1))
             key <- paste0("f", rname, "", paste(args, collapse = ""))
             m <- memo[[key]]; if (!is.null(m)) return(m)

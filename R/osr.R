@@ -74,8 +74,8 @@
 #' second-order welfare are omitted.
 #'
 #' @param model             A \code{dynhr_mod} object.
-#' @param compiled          Optional pre-compiled model (will be recompiled
-#'   each iteration if \code{recompile = TRUE}).
+#' @param compiled          Optional pre-compiled model (ignored if
+#'   \code{recompile = TRUE}).
 #' @param params            Named parameter vector. Defaults to
 #'   \code{model$param_values}.
 #' @param free_params       Named numeric vector of initial values for the
@@ -99,9 +99,9 @@
 #'   (overriding only the named parameters). Parameters not bounded here take
 #'   the \code{.mod}'s \code{osr_params_bounds}, and are otherwise unbounded
 #'   (\code{-Inf}, \code{Inf}), as in Dynare.
-#' @param recompile         If \code{TRUE} (default), recompiles the model
-#'   at each candidate vector. Set to \code{FALSE} if the free parameters
-#'   do not affect the Jacobian structure (only parameter values change).
+#' @param recompile         If \code{TRUE}, recompiles the model at each
+#'   candidate vector.  The compiled derivatives are functions of the
+#'   parameters, so the default \code{FALSE} gives the same loss, faster.
 #' @param max_iter          CMA-ES generation budget.
 #' @param sigma0            Initial CMA-ES step size. \code{NULL} = auto.
 #' @param ramsey_result     Optional \code{dynhr_ramsey_result2} for welfare
@@ -139,7 +139,9 @@
 #'     \item{discount}{Planner discount of the \code{"planner_objective"} loss
 #'       (\code{NA} otherwise).}
 #'     \item{free_params}{Character: names of optimised parameters.}
-#'     \item{loss_vars}{Loss variables.}
+#'     \item{loss_vars}{Loss variables; with lags in the model's
+#'       \code{planner_objective}, also terms such as \code{i(-1)}, whose
+#'       entries of \eqn{V} are autocovariances.}
 #'     \item{loss_weights}{The symmetric weight matrix \eqn{W} over
 #'       \code{loss_vars} (the loss is \code{sum(W * V)}).}
 #'     \item{loss_offset}{Constant added to \code{sum(W * V)} (nonzero only
@@ -170,7 +172,7 @@ osr <- function(model,
                 loss_weights = NULL,
                 lower = NULL,
                 upper = NULL,
-                recompile = TRUE,
+                recompile = FALSE,
                 max_iter = 10000L,
                 sigma0 = NULL,
                 ramsey_result = NULL,
@@ -201,7 +203,26 @@ osr <- function(model,
             "variance loss (it is order-invariant). Supply 'planner_objective' ",
             "for a second-order welfare objective.", call. = FALSE)
   if (is.null(params)) params <- model$param_values
+  bad_dots <- if (...length()) {
+    nms <- ...names() %||% rep("", ...length())
+    nms[is.na(nms) | !nms %in% c("lambda", "mu", "tol_f", "tol_x", "progress")]
+  }
+  if (length(bad_dots))
+    .dynhr_abort("osr(): unknown argument(s): ",
+                 paste(ifelse(is.na(bad_dots) | !nzchar(bad_dots), "(unnamed)",
+                              bad_dots), collapse = ", "), ".",
+                 class = "dynhr_error_bad_argument")
+  ## weights, bounds and the start at the steady_state_model values; `params`
+  ## itself stays as supplied, the block is re-evaluated at every candidate
+  params_ss <- .params_at_ss(model, params)
   spec <- model$osr
+  ## the welfare objective discounts: resolve the factor once, up front
+  if (use_welfare) {
+    pd <- .mod_command_options(model, "osr")$planner_discount
+    if (is.null(discount) && !is.null(pd))
+      discount <- .eval_mod_scalar_option(pd, params, "osr(planner_discount)")
+    discount <- .ramsey_discount(discount, model, params, "osr")$value
+  }
 
   # Free parameters: explicit, else the .mod's osr_params.
   if (is.null(free_params)) {
@@ -238,9 +259,10 @@ osr <- function(model,
   mod_objective <- .spec_planner_objective(model)
   use_lq_planner <- FALSE
   loss_offset <- 0
+  loss_timed <- NULL   # (variable, timing) pairs, for an objective with lags
   if (is.null(loss_vars) && is.null(loss_weights)) {
     if (has_parsed_w) {
-      loss_W <- .osr_parsed_weight_matrix(spec$weights, params)
+      loss_W <- .osr_parsed_weight_matrix(spec$weights, params_ss)
       loss_vars <- rownames(loss_W)
     } else if (use_welfare) {
       loss_vars <- character(0)
@@ -276,8 +298,14 @@ osr <- function(model,
   # Bounds: explicit lower/upper, else the .mod's osr_params_bounds, else
   # unbounded (Dynare: M_.osr.param_bounds defaults to [-Inf, Inf]).
   n_free <- length(free_params)
+  computed <- intersect(names(free_params),
+                        vapply(model$steady_state_model, `[[`, "", "name"))
+  if (length(computed))
+    .dynhr_abort("osr(): free parameter(s) ", paste(computed, collapse = ", "),
+                 " are computed in the steady_state_model block, so the ",
+                 "optimiser cannot move them.", class = "dynhr_error_osr_spec")
   bnd <- .osr_resolve_bounds(names(free_params), lower, upper, spec$bounds,
-                             params)
+                             params_ss)
   lower <- bnd$lower
   upper <- bnd$upper
   # A calibrated start outside its bounds (e.g. a .mod whose calibration
@@ -313,6 +341,7 @@ osr <- function(model,
     loss_W <- lq$W
     loss_vars <- rownames(loss_W)
     loss_offset <- lq$offset
+    loss_timed <- lq$timed
   }
 
   # ---- 3. Build the loss function for CMA-ES ----
@@ -323,9 +352,11 @@ osr <- function(model,
     free_names    = names(free_params),
     loss_W        = loss_W,
     loss_offset   = loss_offset,
+    loss_timed    = loss_timed,
     recompile     = recompile,
     order         = order,
     planner_objective = planner_objective,
+    discount          = discount,
     welfare_n_periods = welfare_n_periods,
     welfare_burn_in   = welfare_burn_in,
     welfare_seed      = welfare_seed,
@@ -365,11 +396,12 @@ osr <- function(model,
     .dynhr_warn("Could not solve model at optimal parameters.")
     opt_moments <- NULL
   } else {
+    opt_params <- .params_at_ss(model, opt_params)
     opt_moments <- compute_moments(opt_dr, model, params = opt_params)
     if (use_welfare) {
       wf <- tryCatch(
         welfare_compute(opt_dr, model, opt_params, planner_objective,
-                        n_periods = welfare_n_periods, burn_in = welfare_burn_in,
+                        discount = discount, n_periods = welfare_n_periods, burn_in = welfare_burn_in,
                         seed = welfare_seed, verbose = FALSE),
         error = function(e) .dynhr_reraise_bug(e, NULL))
       opt_welfare <- if (!is.null(wf)) wf$unconditional %||% NA_real_ else NA_real_
@@ -387,7 +419,8 @@ osr <- function(model,
       osr_moments   = opt_moments,
       ramsey_result = ramsey_result,
       loss_W        = loss_W,
-      loss_offset   = loss_offset
+      loss_offset   = loss_offset,
+      loss_timed    = loss_timed
     )
   }
 
@@ -400,7 +433,7 @@ osr <- function(model,
     objective     = if (use_welfare) "welfare"
                     else if (use_lq_planner) "planner_objective"
                     else "variance",
-    discount      = if (use_lq_planner) discount else NA_real_,
+    discount      = if (use_lq_planner || use_welfare) discount else NA_real_,
     free_params   = names(free_params),
     loss_vars     = loss_vars,
     loss_weights  = loss_W,
@@ -450,11 +483,13 @@ osr <- function(model,
                                free_names, loss_W,
                                recompile, order = 1L,
                                loss_offset = 0,
+                               loss_timed = NULL,
                                planner_objective = NULL,
                                welfare_n_periods = 10000L,
                                welfare_burn_in = 1000L,
                                welfare_seed = 1L,
-                               verbose) {
+                               verbose,
+                               discount = NULL) {
 
   use_welfare <- !is.null(planner_objective)
 
@@ -483,7 +518,7 @@ osr <- function(model,
       ## correction the order-1 variance loss cannot see.
       wf <- tryCatch(
         welfare_compute(dr, model, trial_params, planner_objective,
-                        n_periods = welfare_n_periods, burn_in = welfare_burn_in,
+                        discount = discount, n_periods = welfare_n_periods, burn_in = welfare_burn_in,
                         seed = welfare_seed, verbose = FALSE),
         error = function(e) .dynhr_reraise_bug(e, NULL))
       if (is.null(wf) || !is.finite(wf$unconditional)) return(1e20)
@@ -494,10 +529,13 @@ osr <- function(model,
     # order-invariant). A loss variable with a unit root has a NaN (infinite)
     # variance: the loss is then not finite and the candidate is penalised,
     # never scored as if that variable were absent.
-    moments <- compute_moments(dr, model, params = trial_params)
-    if (is.null(moments)) return(1e20)
+    at_ss <- .params_at_ss(model, trial_params)
+    V <- if (is.null(loss_timed))
+      compute_moments(dr, model, params = at_ss)$var_cov
+    else .timed_cov(dr, model, at_ss, loss_timed)
+    if (is.null(V)) return(1e20)
 
-    loss <- .osr_quadratic_loss(moments$var_cov, loss_W) + loss_offset
+    loss <- .osr_quadratic_loss(V, loss_W) + loss_offset
 
     if (!is.finite(loss)) return(1e20)
     loss
@@ -534,8 +572,12 @@ osr <- function(model,
 #' steady state; otherwise Dynare's full second-order welfare adds
 #' Uy * (second-order policy terms), which this loss omits (warned).
 #'
+#' With lags or leads in the objective, y runs over its (variable, timing)
+#' pairs and Cov holds autocovariances (.timed_cov()).
+#'
 #' @param params Parameters at which the steady state and Hessian are taken.
-#' @return list(W, offset): W over the variables the objective involves.
+#' @return list(W, offset, timed): W over the variables the objective
+#'   involves; `timed` describes them when some are lags / leads, else NULL.
 #' @noRd
 .osr_planner_lq_loss <- function(model, compiled, params, obj_text, discount) {
   if (!is.numeric(discount) || length(discount) != 1L || !is.finite(discount) ||
@@ -550,13 +592,23 @@ osr <- function(model,
                  "converge, so the planner_objective cannot be expanded ",
                  "around it.", class = "dynhr_error_osr_spec")
   ss   <- ss_res$ss
+  params <- .params_at_ss(model, params, ss_res$params)
   endo <- model$var_names
-  x0   <- as.numeric(ss[endo])
-  f    <- .planner_objective_fn(obj_text, model, params, ss, endo,
-                                model$varexo_names)
+  obj  <- .objective_timing(
+    parse_expression(obj_text, var_names = c(endo, model$varexo_names),
+                     param_names = model$param_names))
+  ## every endogenous variable now, plus the lags / leads of the objective;
+  ## shocks (at any timing) are held at zero
+  dated <- obj$timed[obj$timed$lead_lag != 0L, ]
+  lagged <- dated[dated$name %in% endo, ]
+  timed <- rbind(data.frame(name = endo, lead_lag = 0L, key = endo), lagged)
+  keys <- timed$key
+  exo  <- c(model$varexo_names, setdiff(dated$key, lagged$key))
+  x0   <- as.numeric(ss[timed$name])
+  f    <- .planner_objective_fn(obj$ast, model, params, ss, keys, exo)
   U0   <- f(x0)
-  Uyy  <- .planner_objective_hessian(obj_text, model, params, ss, endo,
-                                     model$varexo_names, at = x0)
+  Uyy  <- .planner_objective_hessian(obj$ast, model, params, ss, keys, exo,
+                                     at = x0)
   if (!is.finite(U0) || any(!is.finite(Uyy)))
     .dynhr_abort("osr(): the planner_objective is not finite at the steady ",
                  "state.", class = "dynhr_error_osr_spec")
@@ -568,10 +620,10 @@ osr <- function(model,
                  class = "dynhr_error_osr_spec")
   if (!isTRUE(model$model_options$linear)) {
     h  <- 1e-6
-    Uy <- vapply(seq_along(endo), function(i) {
-      xp <- x0; xp[i] <- xp[i] + h
-      xm <- x0; xm[i] <- xm[i] - h
-      (f(xp) - f(xm)) / (2 * h)
+    ## a variable's mean is the same at every timing: sum over its pairs
+    Uy <- vapply(endo, function(v) {
+      at_v <- timed$name == v
+      (f(x0 + h * at_v) - f(x0 - h * at_v)) / (2 * h)
     }, numeric(1))
     if (any(abs(Uy) > 1e-8 * max(1, abs(U0))))
       .dynhr_warn(
@@ -582,7 +634,8 @@ osr <- function(model,
         "second-order welfare.", class = "dynhr_warning_osr_lq_approx")
   }
   W <- -Uyy[keep, keep, drop = FALSE] / (2 * (1 - discount))
-  list(W = W, offset = -U0 / (1 - discount))
+  list(W = W, offset = -U0 / (1 - discount),
+       timed = if (any(timed$lead_lag[keep] != 0L)) timed[keep, ])
 }
 
 
@@ -614,9 +667,9 @@ osr <- function(model,
       stop("Length of loss_weights must match length of loss_vars.")
     W <- diag(as.numeric(loss_weights), n)
   } else {
-    # Named weights -- subset to loss_vars; unnamed loss vars get weight 0
-    w <- as.numeric(loss_weights[loss_vars])
-    w[is.na(w)] <- 0
+    # Named weights, by name; loss vars without one get weight 0
+    w <- as.numeric(.match_by_name(loss_weights, loss_vars, "loss_weights",
+                                   "osr", fill = 0))
     W <- diag(w, n)
   }
   storage.mode(W) <- "double"
@@ -757,7 +810,8 @@ osr <- function(model,
   if (is.null(dr1) || !isTRUE(dr1$bk_satisfied)) return(dr1)  # caller penalises
 
   # Lift to second order for the welfare objective.
-  Sigma_e <- .get_shock_cov(model, model$varexo_names, params)
+  Sigma_e <- .get_shock_cov(model, model$varexo_names,
+                            .params_at_ss(model, params, ss_result$params))
   dr2 <- tryCatch(
     solve_perturbation_order2(model, comp, ss_result$ss, params, dr1 = dr1,
                               Sigma_e = Sigma_e, verbose = FALSE),
@@ -773,7 +827,8 @@ osr <- function(model,
 #'
 #' @noRd
 .osr_compare_ramsey <- function(osr_loss, osr_moments,
-                                 ramsey_result, loss_W, loss_offset = 0) {
+                                 ramsey_result, loss_W, loss_offset = 0,
+                                 loss_timed = NULL) {
   # Extract Ramsey decision rules (restricted to original variables)
   ramsey_dr <- ramsey_result$ramsey_dr$ramsey_dr
 
@@ -787,13 +842,18 @@ osr <- function(model,
   }
 
   # Compute Ramsey unconditional moments
-  ramsey_moments <- compute_moments(ramsey_dr, ramsey_result$augmented_model,
-                                      params = ramsey_result$meta$params %||%
-                                        ramsey_result$competitive_ss)
+  ## the augmented rule: it carries every state, the multipliers included
+  full_dr <- ramsey_result$ramsey_dr$augmented_dr %||% ramsey_dr
+  ramsey_params <- ramsey_result$meta$params
+  V <- if (is.null(loss_timed))
+    compute_moments(full_dr, ramsey_result$augmented_model,
+                    params = ramsey_params)$var_cov
+  else
+    .timed_cov(full_dr, ramsey_result$augmented_model, ramsey_params,
+               loss_timed)
 
-  ramsey_loss <- if (is.null(ramsey_moments)) NA_real_
-                 else .osr_quadratic_loss(ramsey_moments$var_cov, loss_W) +
-                        loss_offset
+  ramsey_loss <- if (is.null(V)) NA_real_
+                 else .osr_quadratic_loss(V, loss_W) + loss_offset
 
   list(
     ramsey_loss = ramsey_loss,

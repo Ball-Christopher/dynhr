@@ -24,8 +24,10 @@ A list of class \code{"sp_entry"}.
 \description{
 Creates a system-prior entry whose feature value is the angular frequency
 \eqn{\omega^* \in (0, \pi)} (radians per period) at which the marginal
-spectral density of variable \code{var} is maximised.  A flat spectrum
-(typical of white-noise processes) peaks at \eqn{\omega = 0}; a business-
+spectral density of variable \code{var} is maximised.  Frequency zero is not
+on the grid: a persistent series, whose spectrum peaks there, gives the
+lowest grid point.  A flat spectrum (white noise) has no peak, and the value
+returned for one means nothing; a business-
 cycle component peaks somewhere around \eqn{2\pi/32 \approx 0.196}
 radians.
 }

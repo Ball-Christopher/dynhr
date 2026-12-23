@@ -2,12 +2,14 @@
 % Please edit documentation in R/stochastic-ss.R
 \name{stochastic_steady_state}
 \alias{stochastic_steady_state}
-\title{Stochastic (ergodic / risky) steady state for a pruned order-2 DSGE model}
+\title{Stochastic (ergodic / risky) steady state for a pruned order-2 or order-3
+DSGE model}
 \usage{
 stochastic_steady_state(dr, model, params = NULL)
 }
 \arguments{
-\item{dr}{DecisionRules2 object returned by \code{solve_perturbation(order=2)}}
+\item{dr}{DecisionRules2 or DecisionRules3 object returned by
+\code{solve_perturbation(order = 2)} or \code{(order = 3)}}
 
 \item{model}{dynhr_mod object}
 
@@ -40,9 +42,11 @@ where \eqn{T}, \eqn{c}, \eqn{c_u} come from the augmented system
 This equals \code{compute_moments_order2(dr, model)$mean} to machine
 precision (Gate 3 in the test suite verifies this).
 
-Non-Gaussian shocks (PSKF skewness): the Gaussian ergodic mean formula is
-approximate under skewness; a warning is emitted via
-\code{.order2_stationary_moments} in that case (inherited verbatim).
+Order 3: with Gaussian shocks the pruned mean has no third-order term, so it
+equals the order-2 value computed from the same rule.  With skewed shocks
+the third-order term \code{ghs3} and the shocks' third moments enter the
+mean; both are included exactly.  Orders 4 and 5 are refused (no analytic
+pruned mean).
 }
 \seealso{
 \code{\link{compute_moments_order2}} (returns the same mean),

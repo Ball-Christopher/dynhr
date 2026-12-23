@@ -69,3 +69,12 @@ Coleman time iteration and Gauss-Hermite quadrature for expectations.
 Uses the simultaneous-Newton approach: at each collocation node, all
 current-period endogenous variables are found jointly via \code{nleqslv}.
 }
+\details{
+Expectations integrate over \eqn{\epsilon_{t+1} \sim N(0, \Sigma_e)} with
+the correlations (and covariances) of the model's \code{shocks} block:
+the tensor-product Gauss-Hermite nodes are mapped through a Cholesky factor
+of \eqn{\Sigma_e} (an eigendecomposition root when it is singular). A
+\eqn{\Sigma_e} that is not positive semidefinite is an error. The
+solution stores \code{Sigma_e}, which \code{simulate()} and the accuracy
+checks draw from.
+}

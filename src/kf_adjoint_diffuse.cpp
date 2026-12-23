@@ -9,8 +9,8 @@
 //   Stage 1: Forward diffuse Kalman filter (Case A / Case B / stationary tail)
 //            + backward adjoint sweep accumulating G_TT, G_RR, G_ZZ, G_DD,
 //            g_d, G_Sig.
-//   Stage 2: Analytic init-adjoint through the Schur decomposition (Schur-swap
-//            to order unit-roots first, Sylvester + Lyapunov column-by-column
+//   Stage 2: Analytic init-adjoint through the Schur decomposition (ordered by
+//            R's .unit_root_split(), unit roots first, Sylvester + Lyapunov column-by-column
 //            Jacobian build, O(n^2) one-time cost).
 //
 // Calling convention (matches what the R wrapper passes):
@@ -86,42 +86,6 @@ static bool solve_sylvester(const arma::mat& A, const arma::mat& B,
   X_out = arma::reshape(x_vec, ns, nu);
   if (!X_out.is_finite()) return false;
   return true;
-}
-
-// 2×2 Schur swap at position k (0-indexed): swap diagonal blocks k and k+1.
-// Mirrors R .swap_schur_11(T, Q, k) where k is 1-indexed; here k is 0-indexed.
-// Input:  Ts (n×n upper quasi-triangular), U (n×n orthogonal Schur vectors)
-// Output: Ts and U are modified in-place (same as R's list(T,Q) return).
-static void swap_schur_11(arma::mat& Ts, arma::mat& U, arma::uword k) {
-  // k and k+1 are 0-indexed positions (R k and k+1 are 1-indexed, so R k => C++ k-1)
-  double a   = Ts(k, k);
-  double b   = Ts(k + 1, k + 1);
-  double tol = 1e-15;
-  if (std::abs(a - b) < tol) {
-    // eigenvalues equal: just swap the diagonal labels (no rotation needed)
-    Ts(k, k)         = b;
-    Ts(k + 1, k + 1) = a;
-    return;
-  }
-  double t12 = Ts(k, k + 1);
-  double r   = std::sqrt(t12 * t12 + (a - b) * (a - b));
-  double cc  = t12 / r;
-  double ss  = (a - b) / r;
-
-  // Build the full n×n Givens rotation G
-  const arma::uword n = Ts.n_rows;
-  arma::mat G = arma::eye(n, n);
-  G(k,     k)     =  cc;
-  G(k,     k + 1) =  ss;
-  G(k + 1, k)     = -ss;
-  G(k + 1, k + 1) =  cc;
-
-  // Ts <- G' Ts G
-  Ts = G.t() * Ts * G;
-  // U <- U G
-  U = U * G;
-  // Force exact zero in sub-diagonal (numerical cleanup)
-  Ts(k + 1, k) = 0.0;
 }
 
 // Case-tag for the per-step record
@@ -200,26 +164,18 @@ List kf_adjoint_diffuse_cpp(const arma::mat& Y,
   const double ll_min    = -1e300;
 
   // ---- Diffuse initialization via Schur decomposition ----------------------
-  // We replicate .kf_diffuse_P0(TT, QQ, ur_tol) entirely in C++ using
-  // arma::schur + our inline swap_schur_11.
-  arma::mat Ts, U_mat;
-  arma::schur(U_mat, Ts, TT);   // TT = U_mat * Ts * U_mat'
-
-  // Push unit-root blocks to the leading block (same swap logic as R).
-  arma::uword ur_target = 0;
-  for (arma::uword i = 0; i < n_state; ++i) {
-    if (std::abs(std::abs(Ts(i, i)) - 1.0) < ur_tol) {
-      arma::uword j = i;
-      while (j > ur_target) {
-        // C++ k is 0-indexed; swap positions j-1 and j
-        swap_schur_11(Ts, U_mat, j - 1);
-        j--;
-      }
-      ur_target++;
-    }
-  }
-  const arma::uword nunit = ur_target;
-  // U_mat is now the ordered Schur basis.
+  // The split is the forward filter's own, .unit_root_split() (R/
+  // backend-monolith.R, used by .kf_diffuse_P0()): the real Schur form
+  // reordered block by block, so a complex pair (2x2 block) ahead of a unit
+  // root is moved as a whole. A second, element-by-element reordering here
+  // broke such pairs and gave the filter another initial state.
+  Rcpp::Environment ns = Rcpp::Environment::namespace_env("dynhr");
+  Rcpp::Function unit_root_split = ns[".unit_root_split"];
+  const List split = unit_root_split(Rcpp::wrap(TT), ur_tol);
+  const arma::mat Ts    = Rcpp::as<arma::mat>(split["T"]);
+  const arma::mat U_mat = Rcpp::as<arma::mat>(split["U"]);
+  const arma::uword nunit =
+    static_cast<arma::uword>(Rcpp::as<int>(split["nunit"]));
 
   // P_inf_0 = U_u U_u'
   arma::mat P_inf_0 = arma::zeros<arma::mat>(n_state, n_state);

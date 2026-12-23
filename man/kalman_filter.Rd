@@ -436,8 +436,7 @@ the algorithm for that model, not a substitute for it.)
 \code{"stationary"} initialises \code{P0} via the discrete Lyapunov
 equation (\code{solve_lyapunov(TT, QQ)}); this is the historical default
 and is only valid when \code{TT} is stable (spectral radius < 1). On a
-unit-root \code{TT} it returns a \code{NaN} \code{P0} and the filter
-fails. \code{"diffuse"} implements the exact diffuse initialization of
+unit-root \code{TT} the filter stops with an error. \code{"diffuse"} implements the exact diffuse initialization of
 Koopman & Durbin (2003) and Durbin & Koopman (2012, ch. 5): the unit-root
 subspace gets an (improper, infinite-variance) diffuse prior handled
 analytically via a separate \code{P_inf} recursion, with no arbitrary
@@ -449,23 +448,19 @@ approximation, and the resulting log-likelihood differs from
 constant (it shifts the LEVEL of the log-likelihood but not differences
 between parameter draws at the same \code{kappa}). \strong{Do not mix
 \code{lik_init} settings within a marginal-likelihood comparison.}
-\code{"auto"} (the default) chooses the cheapest \emph{valid} init by
-letting the stationary Lyapunov solve decide. It inspects the eigenvalues
-of \code{TT}: with all \code{|lambda| <= 1 - 1e-6} it uses
-\code{"stationary"} directly. When a (near-)unit root is present it
-\emph{attempts} \code{solve_lyapunov(TT, QQ)} and uses \code{"stationary"}
-whenever the result is a valid covariance (finite and positive
-semi-definite), falling back to \code{"diffuse"} only when the solve
-genuinely fails (a \code{NaN}/non-PSD \code{P0}, i.e. a true unit or
-explosive root such as a random-walk trend at \code{rho == 1}). This
-matters for performance \emph{and} accuracy: a root in
-\code{[1 - 1e-6, 1)} is still stationary, so \code{"stationary"} is both
-the exact likelihood (the process really is stationary) and far cheaper
-than the per-step exact-diffuse phase (~10 ms vs ~500-800 ms/eval on a
-medium model). Near-unit-root mode-finding and MCMC sample the
-feasibility boundary heavily, so this is the difference between a
-tractable and an intractable run. The stationary \code{P0} computed
-during resolution is cached and reused (no second Lyapunov solve).
+\code{"auto"} (the default) uses \code{"diffuse"} when \code{TT} has a
+unit root and \code{"stationary"} otherwise. An eigenvalue within
+\code{1e-10} of the unit circle counts as a unit root: a unit root computed
+in floating point can come out just below one, where the Lyapunov solve
+still returns a (meaningless, huge) covariance. \code{"stationary"}
+refuses such a root. A unit root that no shock moves (a constant, or a trend
+whose shock has zero variance) has a stationary covariance, zero, so
+\code{"auto"} keeps it at its steady state; use \code{"diffuse"} or
+\code{"fixed_unknown"} when its level is unknown.
+Near-unit roots further away, such as 0.999 or
+0.99999, are stationary: that is their exact likelihood and far cheaper than
+the per-step exact-diffuse phase. The smoother, the Student-t filter and the
+gradient kernels apply the same rule.
 \strong{Note:} \code{"auto"} is therefore \emph{not} bit-identical to a
 forced \code{lik_init = "diffuse"} on near-unit-root models -- it returns
 the (correct) stationary likelihood there. To force the exact-diffuse

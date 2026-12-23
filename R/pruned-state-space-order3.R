@@ -154,7 +154,7 @@
 
 
 # ============================================================================
-# Cov(r3_t): raw-innovation second moments (Isserlis/Wick, brute-force loops)
+# Cov(r3_t): raw-innovation second moments (vectorised Isserlis/Wick)
 # ============================================================================
 
 ## Sixth Gaussian moment helper: E[eps_i eps_j eps_k eps_l eps_m eps_n] via
@@ -205,13 +205,114 @@
 ## below evaluate to zero exactly at the stationary a=0 point but are kept
 ## as explicit (a-dependent) code paths for the TRANSIENT/conditional case.
 
+## ---- Wick machinery -------------------------------------------------------
+##
+## Each raw-innovation category is a Kronecker product of factors; the table
+## lists the factors of j1..j12, leftmost SLOWEST and rightmost FASTEST (so j7
+## is eps (x) eps (x) x1).  This is the order in which the r_t vector is built
+## in .order3_aug_system and in simulate_model_order3.
+##
+## Isserlis/Wick: a raw moment of zero-mean jointly Gaussian factors is the sum,
+## over all perfect pairings of the factors, of the product of the pair
+## covariances.  Here factors of different species (eps, x1, x2) are
+## uncorrelated, so only pairings joining like with like survive.  WHICH
+## pairings survive depends on the species alone, not on the index values, so it
+## is worked out once per category pair (.order3_wick_plan); the values are then
+## obtained for all index combinations at once by matrix indexing.
+.order3_r_species <- list(
+  j1  = "e",
+  j2  = c("e",  "x1"),
+  j3  = c("x1", "e"),
+  j4  = c("e",  "e"),
+  j5  = c("e",  "x2"),
+  j6  = c("e",  "x1", "x1"),
+  j7  = c("e",  "e",  "x1"),
+  j8  = c("e",  "e",  "e"),
+  j9  = c("x1", "x1", "e"),
+  j10 = c("x1", "e",  "x1"),
+  j11 = c("x1", "e",  "e"),
+  j12 = c("e",  "x1", "e")
+)
+
+## All perfect pairings of the positions in `pos` (even length): pair the first
+## with each of the others in turn, then pair up what is left.
+.order3_wick_pairings <- function(pos) {
+  if (length(pos) == 0L) return(list(list()))
+  out <- list()
+  for (k in seq_along(pos)[-1L])
+    for (rest in .order3_wick_pairings(pos[-c(1L, k)]))
+      out <- c(out, list(c(list(pos[c(1L, k)]), rest)))
+  out
+}
+
+## Surviving pairings for E[A B'], A and B having factor species `sp_a`, `sp_b`
+## (`sp_b` empty gives E[A]).  Positions count through A's factors and then
+## B's.  An odd number of factors has no pairing, so the moment is zero.
+.order3_wick_terms <- function(sp_a, sp_b = character(0)) {
+  sp <- c(sp_a, sp_b)
+  if (length(sp) %% 2L == 1L) return(list())
+  like <- function(pairing)
+    all(vapply(pairing, function(q) sp[q[1L]] == sp[q[2L]], logical(1)))
+  lapply(Filter(like, .order3_wick_pairings(seq_along(sp))), function(pairing)
+    lapply(pairing, function(q) list(species = sp[q[1L]], i = q[1L], j = q[2L])))
+}
+
+## $mean[[a]]: terms of E[category a]; $cross[[a]][[b]] (b >= a): of E[a b'].
+.order3_wick_plan <- local({
+  cats <- names(.order3_r_species)
+  list(
+    mean  = lapply(.order3_r_species, .order3_wick_terms),
+    cross = sapply(cats, function(a) {
+      sapply(cats[match(a, cats):length(cats)], function(b)
+        .order3_wick_terms(.order3_r_species[[a]], .order3_r_species[[b]]),
+        simplify = FALSE)
+    }, simplify = FALSE)
+  )
+})
+
+## Index tuples of a Kronecker product of factors with dimensions `dims`: one
+## row per element of the product, one column per factor, LAST factor fastest.
+.order3_kron_grid <- function(dims) {
+  n <- prod(dims)
+  grid <- vapply(seq_along(dims), function(f) {
+    rep_len(rep(seq_len(dims[f]), each = prod(dims[-seq_len(f)])), n)
+  }, integer(n))
+  matrix(grid, n, length(dims))
+}
+
+## E[A B'] as an nrow(grid_a) x nrow(grid_b) matrix, from the surviving pairings
+## `terms`, the species second moments `S` and the two index grids.  A pair
+## within A scales rows, a pair within B scales columns, and a pair joining A to
+## B is a matrix-indexed block of its covariance.
+.order3_wick_moment <- function(terms, S, grid_a, grid_b) {
+  na <- ncol(grid_a)
+  out <- matrix(0, nrow(grid_a), nrow(grid_b))
+  for (term in terms) {
+    row_w <- rep(1, nrow(grid_a))
+    col_w <- rep(1, nrow(grid_b))
+    joint <- 1
+    for (pr in term) {
+      C <- S[[pr$species]]
+      if (pr$j <= na) {
+        row_w <- row_w * C[cbind(grid_a[, pr$i], grid_a[, pr$j])]
+      } else if (pr$i > na) {
+        col_w <- col_w * C[cbind(grid_b[, pr$i - na], grid_b[, pr$j - na])]
+      } else {
+        joint <- joint * C[grid_a[, pr$i], grid_b[, pr$j - na], drop = FALSE]
+      }
+    }
+    out <- out + outer(row_w, col_w) * joint
+  }
+  out
+}
+
 ## Cov(r3_t) at x1 ~ N(a, P), x2 second moments (mean_x2, Var_x2), the
 ## cross moment Cov(x2, x1(x)x1) (\code{Cov_x2_x11}), and eps ~ N(0,Sigma_e).
 ##
 ## DERIVATION NOTE on the x2 species (the one place this is NOT a plain
-## Gaussian Wick contraction).  The generic \code{raw_moment2} builder below
+## Gaussian Wick contraction).  The generic \code{.order3_wick_moment} builder
 ## treats x1, x2, eps as jointly zero-mean Gaussian, contracting via pairwise
-## covariances (\code{species_cov}).  That is EXACT for every raw category
+## species covariances.  That is EXACT for every raw category
 ## EXCEPT the cross-blocks pairing j5 (=eps(x)x2) with a DIFFERENT category,
 ## because x2 alone violates two of the assumptions:
 ##
@@ -220,7 +321,7 @@
 ##       only after substituting x2 -> mean_x2 (leaving an even set of
 ##       genuinely-random factors to pair) is DROPPED.  e.g.
 ##       Cov(eps_a, eps_b x2_c) = Sigma_e[a,b] * mean_x2[c] (three factors,
-##       returned as 0 by the generic loop).
+##       returned as 0 by the generic pairing sum).
 ##
 ##   (b) NON-GAUSSIAN.  x2_t is quadratic in the Gaussian x1 history, so its
 ##       CONNECTED third moment with two x1's,
@@ -232,7 +333,7 @@
 ## correction, and by eps-parity the nonzero partners are exactly j1, j6, j8,
 ## j9, j10 (every other j5 pairing is genuinely zero -- e.g. Cov(j2,j5) needs
 ## the SECOND moment E[x1 x2] = Cov(x1,x2) = 0, and Cov(j4,j5)/Cov(j7,j5) need
-## an odd eps moment = 0).  The correction is added AFTER the generic loop in
+## an odd eps moment = 0).  The correction is added AFTER the generic sum, in
 ## closed form (see the "x2-cross-category correction" block); it uses only
 ## the exact order-2 stationary quantities mean_x2, Sigma_x and Cov_x2_x11.
 ##
@@ -247,159 +348,45 @@
   M   <- P + outer(a, a)              # E[x1 x1']
   M2  <- Var_x2 + outer(mean_x2, mean_x2)  # E[x2 x2']
 
-  ## ---- Category definitions ------------------------------------------------
-  ## Each category is an ordered list of factors; each factor is
-  ## list(species = "x1"|"x2"|"e", dim = n_s|n_u).  The Kronecker/kron-vector
-  ## convention (leftmost factor SLOWEST, rightmost FASTEST) is exactly the
-  ## order factors appear in this list -- i.e. category "j7" = list(e,e,x1)
-  ## means the raw vector is eps (x) eps (x) x1 with eps SLOWEST.  This
-  ## mirrors literally how the r_t vector is built in .order3_aug_system's
-  ## companion state/obs assembly and in simulate_model_order3 (e.g.
-  ## `e %x% e %x% x1_prev`), so category definitions here are a direct
-  ## transcription, not a re-derivation.
-  cats <- list(
-    j1  = list(list("e",  n_u)),
-    j2  = list(list("e",  n_u), list("x1", n_s)),
-    j3  = list(list("x1", n_s), list("e",  n_u)),
-    j4  = list(list("e",  n_u), list("e",  n_u)),
-    j5  = list(list("e",  n_u), list("x2", n_s)),
-    j6  = list(list("e",  n_u), list("x1", n_s), list("x1", n_s)),
-    j7  = list(list("e",  n_u), list("e",  n_u), list("x1", n_s)),
-    j8  = list(list("e",  n_u), list("e",  n_u), list("e",  n_u)),
-    j9  = list(list("x1", n_s), list("x1", n_s), list("e",  n_u)),
-    j10 = list(list("x1", n_s), list("e",  n_u), list("x1", n_s)),
-    j11 = list(list("x1", n_s), list("e",  n_u), list("e",  n_u)),
-    j12 = list(list("e",  n_u), list("x1", n_s), list("e",  n_u))
-  )
-  sizes <- vapply(cats, function(cat) prod(vapply(cat, function(f) f[[2]], numeric(1))), numeric(1))
+  dims  <- c(e = n_u, x1 = n_s, x2 = n_s)
+  grids <- lapply(.order3_r_species, function(sp) .order3_kron_grid(dims[sp]))
+  sizes <- vapply(grids, function(g) as.numeric(nrow(g)), numeric(1))
   Dr <- sum(sizes)
   offs <- c(0, cumsum(sizes))
-  jidx <- lapply(seq_along(cats), function(k) (offs[k] + 1L):offs[k + 1L])
-  names(jidx) <- names(cats)
+  jidx <- lapply(seq_along(grids), function(k) as.integer(offs[k]) + seq_len(sizes[k]))
+  names(jidx) <- names(grids)
 
-  ## Species covariance lookup: Cov(species_i[p], species_j[q]).  x1<->x2
-  ## cross-covariance is APPROXIMATED ZERO (see the file-header note above
-  ## this function -- confirmed to never actually matter for the 12
-  ## categories used here, since no category mixes x1 and x2 in the SAME
-  ## raw product), x1<->e and x2<->e are EXACTLY zero (independent
-  ## processes: eps_t is the fresh current-period shock, x1_t/x2_t are
-  ## functions of strictly-earlier shocks).
-  species_cov <- function(si, p, sj, q) {
-    if (si == "e" && sj == "e") return(Sigma_e[p, q])
-    if (si == "x1" && sj == "x1") return(M[p, q])
-    if (si == "x2" && sj == "x2") return(M2[p, q])
-    0
-  }
+  ## Species second moments.  Cross-species covariances are zero: eps_t is the
+  ## fresh shock while x1_t/x2_t depend on strictly earlier ones, and
+  ## Cov(x1, x2) = 0 (degree 1 against degree 2 in the Gaussian shocks).
+  S <- list(e = Sigma_e, x1 = M, x2 = M2)
 
-  ## Generic Isserlis/Wick 2nd-moment builder: given two factor lists (each a
-  ## list of (species,dim) with the category''s own index tuple), compute
-  ## E[prod(A factors at idxA) * prod(B factors at idxB)] via the sum over
-  ## all perfect pairings of the concatenated factor list (Wick''s theorem
-  ## for jointly Gaussian zero-mean variables -- x1, x2, eps are ALL treated
-  ## as (possibly only 2nd-moment-known) zero-mean Gaussian-like inputs here;
-  ## this is exact for x1/eps (genuinely Gaussian) and is the standard
-  ## SECOND-MOMENT-ONLY treatment for x2, which only ever needs its own 2nd
-  ## moment in these formulas, never higher moments).
-  ##
-  ## Wick pairings of 2m elements: generated via the classic double-loop
-  ## recursive formula (pair the first element with each of the rest, times
-  ## the pairings of what remains).
-  wick_pairings <- function(n) {
-    if (n == 0) return(list(list()))
-    if (n %% 2 == 1) return(list())
-    idx <- seq_len(n)
-    .rec <- function(rem) {
-      if (length(rem) == 0) return(list(list()))
-      first <- rem[1]; rest <- rem[-1]
-      out <- list()
-      for (k in seq_along(rest)) {
-        partner <- rest[k]
-        sub_rem <- rest[-k]
-        sub_pairings <- .rec(sub_rem)
-        for (sp in sub_pairings) out[[length(out) + 1L]] <- c(list(c(first, partner)), sp)
-      }
-      out
-    }
-    .rec(idx)
-  }
-
-  ## Cache pairings by total factor count (only ever 2,4,6 here).
-  .pairing_cache <- new.env(parent = emptyenv())
-  get_pairings <- function(n) {
-    key <- as.character(n)
-    if (is.null(.pairing_cache[[key]])) .pairing_cache[[key]] <- wick_pairings(n)
-    .pairing_cache[[key]]
-  }
-
-  ## Second raw moment of category A at multi-index idxA and category B at
-  ## multi-index idxB: E[prod_A * prod_B].
-  raw_moment2 <- function(catA, idxA, catB, idxB) {
-    species <- c(vapply(catA, `[[`, character(1), 1), vapply(catB, `[[`, character(1), 1))
-    idxs    <- c(idxA, idxB)
-    n <- length(species)
-    if (n %% 2 == 1) return(0)
-    pairings <- get_pairings(n)
-    s <- 0
-    for (pr in pairings) {
-      term <- 1
-      for (pair in pr) {
-        i <- pair[1]; j <- pair[2]
-        term <- term * species_cov(species[i], idxs[i], species[j], idxs[j])
-        if (term == 0) break
-      }
-      s <- s + term
-    }
-    s
-  }
-
-  ## Mean of a category (E[prod of its factors]) -- needed to center Cov =
-  ## E[AB] - E[A]E[B].  Nonzero only for categories with an EVEN total factor
-  ## count entirely within compatible species (e.g. j4 = e(x)e has E = Sigma_e
-  ## entrywise; j9/j6/etc mix x1 and e which are independent zero-mean, so
-  ## E[x1_p x1_q eps_r] = E[x1_p x1_q] * E[eps_r] = M[p,q]*0 = 0 whenever an
-  ## ODD number of e-factors or a LONE unmatched x-factor is present at the
-  ## CATEGORY level; more simply: E[cat] = raw_moment over the category's OWN
-  ## factors alone via Wick, using the empty second list).
-  raw_mean <- function(cat, idx) raw_moment2(cat, idx, list(), integer(0))
+  ## Cov = E[AB'] - E[A]E[B]'.  E[A] is the same pairing sum with an empty B
+  ## (a one-row grid with no factors).
+  no_factor <- matrix(0L, 1L, 0L)
+  means <- lapply(names(grids), function(k)
+    as.vector(.order3_wick_moment(.order3_wick_plan$mean[[k]], S,
+                                  grids[[k]], no_factor)))
+  names(means) <- names(grids)
 
   Cr <- matrix(0, Dr, Dr)
-  cat_names <- names(cats)
-  for (a_i in seq_along(cat_names)) {
-    for (b_i in a_i:length(cat_names)) {
-      nmA <- cat_names[a_i]; nmB <- cat_names[b_i]
-      catA <- cats[[nmA]]; catB <- cats[[nmB]]
-      dimsA <- vapply(catA, `[[`, numeric(1), 2)
-      dimsB <- vapply(catB, `[[`, numeric(1), 2)
-      nA <- length(catA); nB <- length(catB)
-      idxA_grid <- as.matrix(expand.grid(lapply(rev(dimsA), seq_len)))[, rev(seq_len(nA)), drop = FALSE]
-      idxB_grid <- as.matrix(expand.grid(lapply(rev(dimsB), seq_len)))[, rev(seq_len(nB)), drop = FALSE]
-      ## expand.grid varies the FIRST supplied dim fastest; since dims were
-      ## reversed then columns re-reversed, idxA_grid's ROW k varies its
-      ## LAST column (dimsA[nA], the FASTEST/rightmost factor) fastest --
-      ## matching the Kronecker convention (rightmost factor fastest).
-      nRowA <- nrow(idxA_grid); nRowB <- nrow(idxB_grid)
-      block <- matrix(0, nRowA, nRowB)
-      meansA <- apply(idxA_grid, 1, function(ix) raw_mean(catA, ix))
-      meansB <- apply(idxB_grid, 1, function(ix) raw_mean(catB, ix))
-      for (rA in seq_len(nRowA)) {
-        idxA <- idxA_grid[rA, ]
-        for (rB in seq_len(nRowB)) {
-          idxB <- idxB_grid[rB, ]
-          block[rA, rB] <- raw_moment2(catA, idxA, catB, idxB) - meansA[rA] * meansB[rB]
-        }
-      }
-      Cr[jidx[[nmA]], jidx[[nmB]]] <- block
-      if (a_i != b_i) Cr[jidx[[nmB]], jidx[[nmA]]] <- t(block)
+  for (a in names(grids)) {
+    for (b in names(.order3_wick_plan$cross[[a]])) {
+      block <- .order3_wick_moment(.order3_wick_plan$cross[[a]][[b]], S,
+                                   grids[[a]], grids[[b]]) -
+        outer(means[[a]], means[[b]])
+      Cr[jidx[[a]], jidx[[b]]] <- block
+      if (a != b) Cr[jidx[[b]], jidx[[a]]] <- t(block)
     }
   }
 
   ## ---- x2-cross-category correction (the j5 = eps(x)x2 blocks) --------------
-  ## The generic Wick loop above treats x1, x2, eps as jointly zero-mean
+  ## The generic Wick sum above treats x1, x2, eps as jointly zero-mean
   ## Gaussian.  That is EXACT for every category EXCEPT the cross-blocks that
   ## pair j5 (=eps(x)x2) with a DIFFERENT category, for two reasons x2 alone
   ## breaks: (a) x2 has a NONZERO mean (mean_x2), which the zero-mean pairing
   ## drops whenever x2 appears an odd number of times (odd total factor count
-  ## -> raw_moment2 returns 0); (b) x2 is NON-Gaussian (quadratic in the
+  ## -> no pairing, moment 0); (b) x2 is NON-Gaussian (quadratic in the
   ## Gaussian x1 history), so its connected third moment with two x1's,
   ## E[x2c_b x1_d x1_e] = Cov(x2_b, x1_d(x)x1_e), is NOT captured by pairwise
   ## Wick with Cov(x1,x2)=0.  x2 appears ONLY in j5, so ONLY j5's cross-blocks
@@ -417,45 +404,32 @@
   ## point .order3_cov_r is evaluated); mean_x2 / Var_x2 / Cov_x2_x11 are the
   ## stationary marginals, exactly as the rest of this function assumes.
   if (!is.null(Cov_x2_x11) && n_s > 0L) {
-    M_x1 <- M                                   # E[x1 x1'] (= P at a=0)
-    c_j5  <- function(b, cc)   (b - 1L) * n_s + cc
-    c_j6  <- function(cc, dd, ee) ((cc - 1L) * n_s + (dd - 1L)) * n_s + ee
-    c_j8  <- function(cc, dd, ee) ((cc - 1L) * n_u + (dd - 1L)) * n_u + ee
-    c_j9  <- function(cc, dd, ee) ((cc - 1L) * n_s + (dd - 1L)) * n_u + ee
-    c_j10 <- function(cc, dd, ee) ((cc - 1L) * n_u + (dd - 1L)) * n_s + ee
-    c_k11 <- function(dd, ee)  (dd - 1L) * n_s + ee    # x1(x)x1 col (d,e)
-    Iss4 <- function(ai, ci, di, ei)
-      Sigma_e[ai, ci] * Sigma_e[di, ei] + Sigma_e[ai, di] * Sigma_e[ci, ei] +
-      Sigma_e[ai, ei] * Sigma_e[ci, di]
-    ## E[x2_b x1_d x1_e] = mean_x2[b]*M[d,e] + Cov(x2_b, x1_d x1_e)
-    Ex2x1x1 <- function(b, dd, ee) mean_x2[b] * M_x1[dd, ee] + Cov_x2_x11[b, c_k11(dd, ee)]
+    ## E[x2_b x1_d x1_e] = mean_x2[b]*M[d,e] + Cov(x2_b, x1_d x1_e), stored as
+    ## an n_s x n_s^2 matrix with the column for (d,e) having e fastest.
+    Ex2x1x1 <- outer(mean_x2, as.vector(t(M))) + Cov_x2_x11
+    a5 <- grids$j5[, 1L]                 # eps index of each j5 row
+    b5 <- grids$j5[, 2L]                 # x2  index of each j5 row
 
     corr <- matrix(0, Dr, Dr)
-    ## (j1, j5): Cov(eps_a, eps_b x2_c) = Sigma_e[a,b] * mean_x2[c]
-    for (ai in seq_len(n_u)) for (bi in seq_len(n_u)) for (ci in seq_len(n_s))
-      corr[jidx$j1[ai], jidx$j5[c_j5(bi, ci)]] <- Sigma_e[ai, bi] * mean_x2[ci]
-    ## (j5, j6): Cov(eps_a x2_b, eps_c x1_d x1_e) = Sigma_e[a,c]*E[x2_b x1_d x1_e]
-    for (ai in seq_len(n_u)) for (bi in seq_len(n_s)) for (ci in seq_len(n_u))
-      for (di in seq_len(n_s)) for (ei in seq_len(n_s))
-        corr[jidx$j5[c_j5(ai, bi)], jidx$j6[c_j6(ci, di, ei)]] <-
-          Sigma_e[ai, ci] * Ex2x1x1(bi, di, ei)
-    ## (j5, j8): Cov(eps_a x2_b, eps_c eps_d eps_e) = mean_x2[b]*Isserlis4
-    for (ai in seq_len(n_u)) for (bi in seq_len(n_s)) for (ci in seq_len(n_u))
-      for (di in seq_len(n_u)) for (ei in seq_len(n_u))
-        corr[jidx$j5[c_j5(ai, bi)], jidx$j8[c_j8(ci, di, ei)]] <-
-          mean_x2[bi] * Iss4(ai, ci, di, ei)
-    ## (j5, j9): Cov(eps_a x2_b, x1_c x1_d eps_e) = Sigma_e[a,e]*E[x2_b x1_c x1_d]
-    for (ai in seq_len(n_u)) for (bi in seq_len(n_s)) for (ci in seq_len(n_s))
-      for (di in seq_len(n_s)) for (ei in seq_len(n_u))
-        corr[jidx$j5[c_j5(ai, bi)], jidx$j9[c_j9(ci, di, ei)]] <-
-          Sigma_e[ai, ei] * Ex2x1x1(bi, ci, di)
-    ## (j5, j10): Cov(eps_a x2_b, x1_c eps_d x1_e) = Sigma_e[a,d]*E[x2_b x1_c x1_e]
-    for (ai in seq_len(n_u)) for (bi in seq_len(n_s)) for (ci in seq_len(n_s))
-      for (di in seq_len(n_u)) for (ei in seq_len(n_s))
-        corr[jidx$j5[c_j5(ai, bi)], jidx$j10[c_j10(ci, di, ei)]] <-
-          Sigma_e[ai, di] * Ex2x1x1(bi, ci, ei)
+    ## (j5, j1): Sigma_e[a,c] * mean_x2[b]
+    corr[jidx$j5, jidx$j1] <- Sigma_e[a5, grids$j1[, 1L], drop = FALSE] *
+      mean_x2[b5]
+    ## (j5, j8): mean_x2[b] * E[eps_a eps_c eps_d eps_e]
+    Iss4 <- .order3_wick_moment(.order3_wick_plan$cross$j1$j8, S,
+                                grids$j1, grids$j8)
+    corr[jidx$j5, jidx$j8] <- Iss4[a5, , drop = FALSE] * mean_x2[b5]
+    ## (j5, j6/j9/j10): one eps and two x1 factors, in any order:
+    ## Sigma_e[a, its eps] * E[x2_b x1 x1]
+    for (k in c("j6", "j9", "j10")) {
+      is_e <- .order3_r_species[[k]] == "e"
+      g_x1 <- grids[[k]][, !is_e, drop = FALSE]
+      pair <- (g_x1[, 1L] - 1L) * n_s + g_x1[, 2L]
+      corr[jidx$j5, jidx[[k]]] <-
+        Sigma_e[a5, grids[[k]][, is_e], drop = FALSE] *
+        Ex2x1x1[b5, pair, drop = FALSE]
+    }
 
-    corr <- corr + t(corr)          # mirror the upper cross-blocks
+    corr <- corr + t(corr)          # mirror the cross-blocks
     Cr <- Cr + corr
   }
 
@@ -492,8 +466,7 @@
 #' (eps(x)eps(x)x1), j11 (x1(x)eps(x)eps), j12 (eps(x)x1(x)eps) -- all
 #' three have the SAME per-entry value \code{Sigma_e[p,q] * Cov(xi,x1)[,k]}
 #' but different column permutations (built explicitly below to avoid a
-#' subtle Kronecker-order transposition bug, per the same "brute-force
-#' loop, not clever vectorization" convention as \code{.order3_cov_r}).
+#' subtle Kronecker-order transposition bug).
 #'
 #' @param Cov_xi_x1 d x n_s matrix, \code{Cov(xi_t, x1_t)} (a submatrix of
 #'   the CURRENT Sxi iterate -- see \code{.order3_stationary_moments}'s
@@ -1214,6 +1187,7 @@ make_log_posterior_pruned3 <- function(model, data, prior_spec, obs_vars,
                                         power = NULL) {
   ## Resolve zeta ONCE here, not per draw (see .resolve_power_posterior).
   power <- .resolve_power_posterior(power, "make_log_posterior_pruned3")
+  .require_compiled_order(compiled, 2L, "make_log_posterior_pruned3")
   ## T x n_obs (rows are periods), oriented ONCE here by the package-wide
   ## rule (inside the per-draw tryCatch a refusal would score -Inf).
   Y <- .orient_time_matrix(data, obs_vars, "data", "make_log_posterior_pruned3")
@@ -1225,7 +1199,7 @@ make_log_posterior_pruned3 <- function(model, data, prior_spec, obs_vars,
   ## this branch goes straight to solve_perturbation(order = 3L) and never
   ## touches extract_system_matrices_fast(), so building the cache would be
   ## factory-time work for nothing.
-  .make_posterior_closure(
+  lp <- .make_posterior_closure(
     model, data, prior_spec, obs_vars, compiled,
     sys_cache = FALSE,
     solve_fn = function(model, compiled, sys_cache, ss, params, theta) {
@@ -1253,4 +1227,6 @@ make_log_posterior_pruned3 <- function(model, data, prior_spec, obs_vars,
     warm_retry        = FALSE,
     system_prior      = system_priors,
     system_prior_mode = "extra")
+  attr(lp, "grad_args") <- list(pruned_order = 3L)
+  lp
 }

@@ -38,7 +38,8 @@ old \code{n_obs x T} layout) are transposed with a message; an unnamed
 \item{me_variance}{Measurement-error variance (default 0): a scalar, or
 one variance per observable (\eqn{H = diag(me)}).}
 
-\item{system_priors}{Named list of system-prior closures, or NULL.}
+\item{system_priors}{A \code{system_prior_spec} object, a list of
+\code{function(dr, params)} closures returning log densities, or NULL.}
 
 \item{cut_tol}{Pruning tolerance (default 0.01; see \code{.pskf_filter}).}
 

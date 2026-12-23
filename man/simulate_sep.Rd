@@ -14,6 +14,8 @@ simulate_sep(
   horizon = 20L,
   n_quad = 5L,
   obc_specs = list(),
+  order = NULL,
+  n_paths = 200L,
   ...
 )
 }
@@ -32,19 +34,44 @@ simulate_sep(
 
 \item{horizon}{Integer: IRF horizon T (default 20).}
 
-\item{n_quad}{Integer: quadrature points per shock dimension (default 5).}
+\item{n_quad}{Integer: quadrature points per shock and period (default
+5); used with \code{order}. \code{n_quad = 1} sets every future shock to
+zero (the perfect-foresight IRF).}
 
 \item{obc_specs}{List of OBC specs from obc_parse_tags() (empty = no OBCs).}
+
+\item{order}{NULL (default): sample whole future paths. A positive
+integer: Gauss-Hermite tree over the first \code{order} future periods.}
+
+\item{n_paths}{Number of sampled paths when \code{order} is NULL (default
+200; raised to four times the number of future shocks if smaller).}
 
 \item{...}{Additional arguments passed to pf_newton_solve().}
 }
 \value{
 Data frame with columns: period (1..T), variable name columns
-  (IRF in deviation from y_ss).
+  (IRF in deviation from y_ss). Attribute \code{"converged"}: FALSE (with a
+  warning) if any scenario did not converge.
 }
 \description{
 Computes the expected impulse response E[y_t - y_ss | y_0, eps_1] for a
 nonlinear DSGE model with optional occasionally-binding constraints.
 Unlike perturbation-based OBC solvers, this operates on the full nonlinear
 dynamic residuals and does NOT require model(linear).
+}
+\details{
+The shocks of periods 2 to \code{horizon} are independent over time with
+the model's covariance \code{Sigma_e} (correlations included) at
+\code{params}. Each scenario is solved as a perfect-foresight path and the
+paths are averaged. With \code{order = NULL} (default) the scenarios are a
+deterministic low-discrepancy sample of whole shock paths, antithetic and
+with exact second moments, \code{n_paths} of them. With
+\code{order = k} the shocks of the first k future periods (2 to k + 1) form
+a Gauss-Hermite tree with \code{n_quad} points per shock and period, and
+later shocks are zero (uncertainty after period k + 1 is left out).
+
+What both leave out: a scenario is solved knowing its own future shocks, so
+the average is exact for linear models and for backward-looking blocks, but
+Jensen and precautionary effects in forward-looking equations are only
+approximated.
 }

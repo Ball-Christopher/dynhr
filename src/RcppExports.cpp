@@ -416,6 +416,17 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// ica_dcov_contrast_cpp
+double ica_dcov_contrast_cpp(const Rcpp::NumericMatrix& S);
+RcppExport SEXP _dynhr_ica_dcov_contrast_cpp(SEXP SSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const Rcpp::NumericMatrix& >::type S(SSEXP);
+    rcpp_result_gen = Rcpp::wrap(ica_dcov_contrast_cpp(S));
+    return rcpp_result_gen;
+END_RCPP
+}
 // eval_jac_tape_cpp
 arma::mat eval_jac_tape_cpp(const arma::vec& dy, const arma::vec& params, const arma::vec& ss, const arma::ivec& op, const arma::ivec& ia, const arma::vec& da, const arma::ivec& expr_len, const arma::ivec& out_row, const arma::ivec& out_col, int n_eq, int total_cols);
 RcppExport SEXP _dynhr_eval_jac_tape_cpp(SEXP dySEXP, SEXP paramsSEXP, SEXP ssSEXP, SEXP opSEXP, SEXP iaSEXP, SEXP daSEXP, SEXP expr_lenSEXP, SEXP out_rowSEXP, SEXP out_colSEXP, SEXP n_eqSEXP, SEXP total_colsSEXP) {
@@ -833,21 +844,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// mcp_sparse_solve_cpp
-NumericVector mcp_sparse_solve_cpp(IntegerVector i_idx, IntegerVector j_idx, NumericVector x_vals, NumericVector rhs, int n_dim);
-RcppExport SEXP _dynhr_mcp_sparse_solve_cpp(SEXP i_idxSEXP, SEXP j_idxSEXP, SEXP x_valsSEXP, SEXP rhsSEXP, SEXP n_dimSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< IntegerVector >::type i_idx(i_idxSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type j_idx(j_idxSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type x_vals(x_valsSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type rhs(rhsSEXP);
-    Rcpp::traits::input_parameter< int >::type n_dim(n_dimSEXP);
-    rcpp_result_gen = Rcpp::wrap(mcp_sparse_solve_cpp(i_idx, j_idx, x_vals, rhs, n_dim));
-    return rcpp_result_gen;
-END_RCPP
-}
 // mvn_logcdf_cpp
 Rcpp::NumericVector mvn_logcdf_cpp(Rcpp::NumericVector b_in, Rcpp::NumericMatrix C_in, double abs_tol, double rel_tol, int start_level);
 RcppExport SEXP _dynhr_mvn_logcdf_cpp(SEXP b_inSEXP, SEXP C_inSEXP, SEXP abs_tolSEXP, SEXP rel_tolSEXP, SEXP start_levelSEXP) {
@@ -1122,6 +1118,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_dynhr_hank_curly_sweep3_cpp", (DL_FUNC) &_dynhr_hank_curly_sweep3_cpp, 28},
     {"_dynhr_hank_fnv1a64_cpp", (DL_FUNC) &_dynhr_hank_fnv1a64_cpp, 1},
     {"_dynhr_hank_forward_push2_scatter_cpp", (DL_FUNC) &_dynhr_hank_forward_push2_scatter_cpp, 8},
+    {"_dynhr_ica_dcov_contrast_cpp", (DL_FUNC) &_dynhr_ica_dcov_contrast_cpp, 1},
     {"_dynhr_eval_jac_tape_cpp", (DL_FUNC) &_dynhr_eval_jac_tape_cpp, 11},
     {"_dynhr_eval_triplet_tape_cpp", (DL_FUNC) &_dynhr_eval_triplet_tape_cpp, 7},
     {"_dynhr_kf_adjoint_cpp", (DL_FUNC) &_dynhr_kf_adjoint_cpp, 18},
@@ -1139,7 +1136,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"_dynhr_kf_score_sigma_cpp", (DL_FUNC) &_dynhr_kf_score_sigma_cpp, 15},
     {"_dynhr_kf_tangent_cpp", (DL_FUNC) &_dynhr_kf_tangent_cpp, 17},
     {"_dynhr_lyapunov_doubling_cpp", (DL_FUNC) &_dynhr_lyapunov_doubling_cpp, 4},
-    {"_dynhr_mcp_sparse_solve_cpp", (DL_FUNC) &_dynhr_mcp_sparse_solve_cpp, 5},
     {"_dynhr_mvn_logcdf_cpp", (DL_FUNC) &_dynhr_mvn_logcdf_cpp, 5},
     {"_dynhr_mvn_logcdf2_cpp", (DL_FUNC) &_dynhr_mvn_logcdf2_cpp, 3},
     {"_dynhr_mvn_logcdf3_cpp", (DL_FUNC) &_dynhr_mvn_logcdf3_cpp, 2},

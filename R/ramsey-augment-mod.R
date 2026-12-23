@@ -31,6 +31,11 @@
 #' \eqn{\beta^t}, is:
 #'   \deqn{\frac{\partial f}{\partial y_{i,t}} + \sum_j \left[ \lambda_{j,t} \frac{\partial g_j}{\partial y_{i,t}}(t) + \beta^{-1}\,\lambda_{j,t-1} \frac{\partial g_j}{\partial y_{i,t}}(t-1) + \beta\,\lambda_{j,t+1} \frac{\partial g_j}{\partial y_{i,t}}(t+1) \right] = 0}
 #'
+#' The objective may contain lags and leads (e.g. interest-rate smoothing,
+#' \code{-(i - i(-1))^2}): the term \eqn{y_{i,t+k}} of the period-\eqn{t}
+#' objective enters the FOC for \eqn{y_{i,t}} as
+#' \eqn{\beta^{-k}} times the derivative re-timed by \eqn{-k}.
+#'
 #' where the discount factors \eqn{\beta^{-1}} (on the lag-of-the-multiplier,
 #' i.e. lead-of-the-variable contribution) and \eqn{\beta} (on the lead-of-the-
 #' multiplier, i.e. lag-of-the-variable contribution) arise from the
@@ -72,6 +77,11 @@ ramsey_augment_mod <- function(model,
          "include planner_objective(...); in the .mod file.")
   }
 
+  ## a parameter computed from the free instrument is calibrated at the
+  ## instrument's Ramsey steady state
+  model <- .ramsey_at_ss(model, model$param_values, objective = obj_text,
+                         discount = discount)$model
+
   endo_names <- model$var_names
   n_endo <- length(endo_names)
   equations <- model$equations
@@ -107,6 +117,15 @@ ramsey_augment_mod <- function(model,
                               var_names = all_var_names,
                               param_names = param_names)
 
+  obj_shocks <- intersect(.ramsey_timed_vars(obj_ast)$name,
+                          c(model$varexo_names, model$varexo_det_names))
+  if (length(obj_shocks))
+    .dynhr_abort("the planner objective contains the shock(s) ",
+                 paste(obj_shocks, collapse = ", "), ". Define a variable ",
+                 "equal to each (e.g. `z = ", obj_shocks[1L], ";` in the model ",
+                 "block) and use it in the objective.",
+                 class = "dynhr_error_objective_shock")
+
   # ---- 2b. Resolve the discount factor (H4 BUG 2) ----
   # The Lagrangian carries a beta^t weight, so the FOC for y_i(t) -- divided
   # by beta^t -- discounts the multiplier contributions originating from
@@ -140,6 +159,8 @@ ramsey_augment_mod <- function(model,
   if (!is.null(obj_ast) && is.list(obj_ast) && !is.null(obj_ast$type))
     obj_ast <- ast_substitute_locals(obj_ast, local_vars)
 
+  obj_timed <- .ramsey_timed_vars(obj_ast)
+
   for (i in seq_len(n_endo)) {
     var_name <- endo_names[i]
 
@@ -151,6 +172,18 @@ ramsey_augment_mod <- function(model,
     df <- ast_number(0)
     if (!is.null(obj_ast) && is.list(obj_ast) && !is.null(obj_ast$type)) {
       df <- ast_differentiate(obj_ast, var_name, 0L)
+    }
+
+    # Lagged / led appearances in the objective.  U at period s = t - ll holds
+    # y_i(t) at timing ll, so the derivative is re-timed by -ll and weighted by
+    # beta^(s - t) = beta^(-ll), the rule the constraints follow below.
+    for (ll in setdiff(obj_timed$lead_lag[obj_timed$name == var_name], 0L)) {
+      deriv <- ast_differentiate(obj_ast, var_name, ll)
+      if (ast_is_zero(deriv)) next
+      base <- if (ll < 0L) discount_ast else discount_inv_ast
+      if (abs(ll) > 1L) base <- ast_binop("^", base, ast_number(abs(ll)))
+      df <- ast_binop("+", df,
+                      ast_binop("*", base, ast_shift_timing(deriv, -ll)))
     }
 
     # --- 3b. Sum over equations: contributions from multipliers ----
@@ -257,7 +290,8 @@ ramsey_augment_mod <- function(model,
     }
 
     # Simplify and store
-    foc_expr <- ast_simplify(foc_expr)
+    foc_expr <- .ramsey_reuse_aux(ast_simplify(foc_expr), endo_names,
+                                  c(model$varexo_names, model$varexo_det_names))
     foc_equations[[i]] <- foc_expr
 
     if (verbose && ast_is_zero(foc_expr)) {
@@ -279,6 +313,7 @@ ramsey_augment_mod <- function(model,
 
   result <- list(
     augmented_text    = augmented_text,
+    planner_objective = obj_text,
     multiplier_names  = multiplier_names,
     foc_equations     = foc_equations,
     original_var_names = endo_names,
@@ -288,6 +323,60 @@ ramsey_augment_mod <- function(model,
   result
 }
 
+
+#' The (variable, lead_lag) pairs of an expression; steady_state() arguments
+#' are constants and skipped.
+#' @noRd
+.ramsey_timed_vars <- function(node) {
+  walk <- function(n) {
+    if (is.null(n)) return(NULL)
+    switch(n$type,
+      variable = data.frame(name = n$name, lead_lag = as.integer(n$lead_lag)),
+      unaryop  = walk(n$operand),
+      binop    = rbind(walk(n$left), walk(n$right)),
+      funcall  = if (n$name %in% c("STEADY_STATE", "steady_state")) NULL
+                 else do.call(rbind, lapply(n$args, walk)),
+      NULL)
+  }
+  out <- unique(walk(node))
+  if (is.null(out))
+    out <- data.frame(name = character(0), lead_lag = integer(0))
+  out
+}
+
+#' Point deep lags / leads of a FOC at the model's existing AUX chains
+#'
+#' The augmented .mod is re-parsed, and the parser builds an AUX_* chain for
+#' every timing beyond +-1 (any non-zero timing for a shock).  When the model
+#' already has that chain the parser would declare it twice, so the reference
+#' is rewritten onto its deepest existing link.
+#' @noRd
+.ramsey_reuse_aux <- function(node, endo_names, exo_names) {
+  if (is.null(node)) return(node)
+  rec <- function(n) .ramsey_reuse_aux(n, endo_names, exo_names)
+  switch(node$type,
+    variable = {
+      k <- abs(node$lead_lag)
+      exo <- node$name %in% exo_names
+      if (k == 0L || (!exo && k == 1L)) return(node)
+      side <- if (node$lead_lag < 0L) "LAG_" else "LEAD_"
+      links <- paste0(if (exo) "AUX_EXO_" else "AUX_", side, node$name, "_",
+                      seq_len(if (exo) k else k - 1L))
+      m <- max(0L, which(links %in% endo_names))
+      if (m == 0L) return(node)
+      ## AUX_EXO_LAG_u_m is u(-(m - 1)); every other link m is offset m
+      left <- k - m + (exo && node$lead_lag < 0L)
+      ast_variable(links[m], as.integer(sign(node$lead_lag) * left))
+    },
+    unaryop = { node$operand <- rec(node$operand); node },
+    binop   = { node$left <- rec(node$left); node$right <- rec(node$right); node },
+    funcall = {
+      if (!node$name %in% c("STEADY_STATE", "steady_state"))
+        node$args <- lapply(node$args, rec)
+      node
+    },
+    node)
+}
 
 #' Resolve the Ramsey discount factor into beta and 1/beta AST nodes
 #'
@@ -389,7 +478,8 @@ ramsey_augment_mod <- function(model,
 #' @noRd
 .build_augmented_mod_text <- function(model, endo_names,
                                        multiplier_names, foc_equations,
-                                       verbose = FALSE) {
+                                       verbose = FALSE,
+                                       foc_labels = endo_names) {
   lines <- character(0)
 
   # ---- Header ----
@@ -473,7 +563,9 @@ ramsey_augment_mod <- function(model,
   }
 
   # ---- Calibration (parameter values) ----
-  param_vals <- model$param_values
+  # steady_state_model values replace calibrated placeholders: the augmented
+  # model has no such block.
+  param_vals <- unlist(.params_at_ss(model, model$param_values))
   if (length(param_vals) > 0) {
     lines <- c(lines, "// Parameter calibration")
     for (nm in names(param_vals)) {
@@ -481,28 +573,6 @@ ramsey_augment_mod <- function(model,
       if (is.finite(val)) {
         val_str <- .wm_num(val, paste0("parameter ", nm))
         lines <- c(lines, sprintf("%s = %s;", nm, val_str))
-      }
-    }
-    # Evaluate steady_state_model to fill in derived parameters (e.g. kappa,
-    # Omega, lambda, vartheta) that are declared as parameters but computed
-    # analytically in steady_state_model rather than calibrated directly.
-    ssm <- model$steady_state_model
-    if (length(ssm) > 0) {
-      ## A-SEC: allowlist-sandboxed env + the checked parse cache; an unsafe
-      ## statement aborts (re-raised past the NA fallback), never evaluates.
-      env <- .ssm_eval_env(param_vals)
-      for (assignment in ssm) {
-        val <- tryCatch(eval(.cached_parse(assignment$text), envir = env),
-                        error = function(e) .dynhr_reraise_unsafe(e, NA))
-        if (is.numeric(val) && length(val) == 1 && is.finite(val)) {
-          assign(assignment$name, val, envir = env)
-          # Emit calibration if not already present in param_vals
-          if (!assignment$name %in% names(param_vals)) {
-            val_str <- .wm_num(val, paste0("parameter ", assignment$name))
-            lines <- c(lines, sprintf("%s = %s; // from steady_state_model",
-                                      assignment$name, val_str))
-          }
-        }
       }
     }
     lines <- c(lines, "")
@@ -538,12 +608,12 @@ ramsey_augment_mod <- function(model,
     foc <- foc_equations[[i]]
     if (ast_is_zero(foc)) {
       lines <- c(lines,
-        sprintf("  // FOC for %s is identically zero (variable is static in objective)", endo_names[i]))
+        sprintf("  // FOC for %s is identically zero (variable is static in objective)", foc_labels[i]))
       next
     }
     foc <- ast_substitute_locals(foc, local_vars)
     foc_str <- .wm_expr(foc)
-    lines <- c(lines, sprintf("  %s = 0; // FOC for %s", foc_str, endo_names[i]))
+    lines <- c(lines, sprintf("  %s = 0; // FOC for %s", foc_str, foc_labels[i]))
   }
 
   lines <- c(lines, "end;")
@@ -583,15 +653,19 @@ ramsey_augment_mod <- function(model,
     # was declared in -- `var e = v;` for a variance, `var e; stderr s;` for
     # a standard deviation -- so the re-parsed value is bit-identical rather
     # than a squared-then-rooted approximation.
+    has_text <- function(x) !is.null(x) && !is.na(x) && nzchar(x)
     if (nrow(shocks$variances) > 0) {
       for (k in seq_len(nrow(shocks$variances))) {
         row <- shocks$variances[k, ]
         by_variance <- is.null(row$stderr_expr) || is.na(row$stderr_expr)
         by_variance <- by_variance && !is.null(row$variance_expr) &&
           !is.na(row$variance_expr)
-        if (by_variance && !is.na(row$variance) && is.finite(row$variance)) {
+        if (has_text(row$stderr_expr)) {
+          lines <- c(lines, sprintf("  var %s; stderr %s;", row$name,
+                                    row$stderr_expr))
+        } else if (by_variance) {
           lines <- c(lines, sprintf("  var %s = %s;", row$name,
-                                    .wm_num(row$variance, paste0("var ", row$name))))
+                                    row$variance_expr))
         } else if (!is.na(row$stderr) && is.finite(row$stderr)) {
           lines <- c(lines, sprintf("  var %s; stderr %s;", row$name,
                                     .wm_num(row$stderr, paste0("stderr ", row$name))))
@@ -611,7 +685,13 @@ ramsey_augment_mod <- function(model,
       for (k in seq_len(nrow(shocks$correlations))) {
         row <- shocks$correlations[k, ]
         lbl <- paste0("(", row$var1, ", ", row$var2, ")")
-        if (!is.na(row$corr)) {
+        if (has_text(row$corr_expr)) {
+          lines <- c(lines, sprintf("  corr %s, %s = %s;", row$var1, row$var2,
+                                    row$corr_expr))
+        } else if (has_text(row$cov_expr)) {
+          lines <- c(lines, sprintf("  var %s, %s = %s;", row$var1, row$var2,
+                                    row$cov_expr))
+        } else if (!is.na(row$corr)) {
           lines <- c(lines, sprintf("  corr %s, %s = %s;", row$var1, row$var2,
                                     .wm_num(row$corr, paste0("corr ", lbl))))
         } else if (!is.null(row$cov) && !is.na(row$cov)) {

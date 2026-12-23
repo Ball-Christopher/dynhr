@@ -319,6 +319,26 @@
   invisible(res)
 }
 
+#' Abort when a task of a daemon map failed
+#'
+#' A task that errors comes back from \code{mirai_map()[]} as an error VALUE;
+#' indexing it as a result gave "subscript out of bounds". This raises the
+#' daemon's own message, as the serial path would.
+#' @param res the collected \code{mirai_map()} result.
+#' @param what caller name for the message.
+#' @return \code{res}, invisibly, when no task failed.
+#' @noRd
+.mirai_abort_task_errors <- function(res, what) {
+  bad <- which(vapply(res, function(r)
+    inherits(r, "miraiError") || inherits(r, "errorValue"), logical(1)))
+  if (length(bad))
+    .dynhr_abort(sprintf("%s: %d of %d tasks failed on the daemons (task %d: %s)",
+                         what, length(bad), length(res), bad[1L],
+                         paste(as.character(res[[bad[1L]]]), collapse = " ")),
+                 class = "dynhr_error_parallel_task")
+  invisible(res)
+}
+
 #' Report chains that failed on the daemons of a parallel MCMC run
 #'
 #' A chain task that errors (or whose daemon dies: `errorValue` 19, connection
@@ -431,6 +451,19 @@
                              singular_obs = "reject") {
   ## Unpack ctx fields when provided (ctx wins over individual args).
   if (!is.null(ctx) && inherits(ctx, "dynhr_estimation_context")) {
+    ## Daemons rebuild the Gaussian Kalman posterior from the parsed model. A
+    ## context for any other target must ship its closure instead.
+    dropped <- c(
+      if (!identical(ctx$likelihood, "gaussian"))
+        paste0("likelihood = \"", ctx$likelihood, "\""),
+      if (!is.null(ctx$ms_spec)) "ms_spec",
+      if (!is.null(ctx$ms_struct_spec)) "ms_struct_spec",
+      if (!is.null(ctx$infeasible_penalty)) "infeasible_penalty")
+    if (length(dropped))
+      .dynhr_abort(".mirai_pool_init: the per-daemon posterior cannot carry ",
+                   paste(dropped, collapse = ", "), " of `ctx`; pass the ",
+                   "built closure as log_post_fn.",
+                   class = "dynhr_error_inapplicable_argument")
     me_variance   <- ctx$me_variance
     me_extra      <- ctx$me_extra
     shock_scale   <- ctx$shock_scale
@@ -644,11 +677,14 @@
 #' Run RWMH chains in parallel on a mirai daemon pool.
 #'
 #' Drop-in replacement for \code{run_mcmc_parallel()} (PSOCK). Each chain's task
-#' reproduces the SEQUENTIAL path exactly -- \code{set.seed()} with chain k's
+#' reproduces the sequential loop of \code{estimate_model()}
+#' (\code{.run_mcmc()}) exactly -- \code{set.seed()} with chain k's
 #' child seed (\code{.child_seeds(seed_base, n_chains, "mcmc_chains")[k]}),
 #' compute the dispersed start, then draw with \code{rwmh()} continuing from that
-#' RNG state -- so a mirai run is bit-for-bit identical to the sequential chains
-#' under matched seeds. No \code{dynhr_files} sourcing: daemons load the
+#' RNG state -- so a mirai run is bit-for-bit identical to those chains under
+#' matched seeds. The serial RWMH loop of \code{run_posterior_estimation()}
+#' (\code{.run_rwmh_batch()}) seeds and disperses its chains differently, so
+#' its draws are not the same as this function's. No \code{dynhr_files} sourcing: daemons load the
 #' installed package and compile once via \code{\link{.mirai_pool_init}}.
 #'
 #' @param parsed_model parsed dynare model.
@@ -1112,9 +1148,9 @@ run_nuts_mirai <- function(
       shock_scale = shock_scale,
       likelihood  = likelihood
     )
-    if (!.ctx_allows_analytic_gradient(.tmp_ctx_nuts)) {
-      .dynhr_warn("run_nuts_mirai: analytic_grad ignored (likelihood/me_extra/shock_scale ",
-              "combination is not supported by the analytic gradient path). Using the ",
+    if (!.ctx_allows_analytic_gradient(.tmp_ctx_nuts, parsed_model)) {
+      .dynhr_warn("run_nuts_mirai: analytic_grad ignored (this model or likelihood ",
+              "is not supported by the analytic gradient path). Using the ",
               "numerical gradient.", call. = FALSE)
       analytic_grad <- FALSE
     }
@@ -1935,8 +1971,10 @@ run_mode_mirai <- function(
   ## Sever the env so mirai_map does not serialise .smc_pmap's frame (which
   ## holds `fn`) with every task on top of the once-per-task `.args` copy.
   environment(task) <- asNamespace("dynhr")
-  mirai::mirai_map(seq_along(x), task,
-                   .args = list(.fn = fn, .x = x, .seeds = seeds))[]
+  res <- mirai::mirai_map(seq_along(x), task,
+                          .args = list(.fn = fn, .x = x, .seeds = seeds))[]
+  .mirai_abort_task_errors(res, "SMC")
+  res
 }
 
 #' Per-particle task seeds of one SMC stage

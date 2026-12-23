@@ -28,6 +28,25 @@
 ## --------------------------------------------------------------------------
 
 
+## The model's goods market (Y = C) holds by Walras only if the household
+## budgets add up, which fails when savings policies leave the asset grid: the
+## Young lottery then clamps them at the top node.
+#' @noRd
+.hank_nk_check_walras <- function(C, Y, D, a, a_grid, caller, tol = 1e-4) {
+  gap <- abs(C - Y) / abs(Y)
+  if (gap > tol) {
+    a <- if (is.matrix(a)) as.numeric(t(a)) else a
+    .dynhr_warn(caller, "(): steady-state consumption differs from output by ",
+                format(gap, digits = 2), " (relative), so goods-market ",
+                "clearing fails in every impulse response; ",
+                format(sum(D[a > max(a_grid)]), digits = 2),
+                " of households save beyond the top of the asset grid ",
+                "(amax = ", format(max(a_grid)), "). Raise amax.",
+                call. = FALSE)
+  }
+}
+
+
 #' Build a one-asset New Keynesian HANK model
 #'
 #' Constructs the steady state (calibrating the bond supply to household asset
@@ -57,6 +76,7 @@
 #' @export
 hank_nk_hank <- function(a_grid, Pi, e, beta, eis, r_ss = 0.005,
                          phi = 1.5, kappa = 0.1, beta_p = NULL, T_h = 200L) {
+  .hank_check_unit_labour(Pi, e, "hank_nk_hank")
   if (is.null(beta_p)) beta_p <- 1 / (1 + r_ss)
   Y_ss <- 1
   ## Steady-state bond supply solves B = A(r_ss, Y_ss - r_ss B): household asset
@@ -69,6 +89,8 @@ hank_nk_hank <- function(a_grid, Pi, e, beta, eis, r_ss = 0.005,
   w_ss  <- Y_ss - r_ss * B
   block <- hank_het_block(a_grid, Pi, e, beta = beta, eis = eis,
                           r = r_ss, w = w_ss)
+  .hank_nk_check_walras(block$C, Y_ss, block$D, block$a, a_grid,
+                        "hank_nk_hank")
 
   taylor <- hank_simple_block(
     "taylor", inputs = c("pi", "rstar"), outputs = "i",
@@ -177,6 +199,7 @@ hank_nk_hank_mixture <- function(a_grid, Pi, e, betas, omega, eis,
       "patient type would have unbounded asset demand at r_ss = %.6f. Lower ",
       "max(betas) or r_ss."), max(betas) * (1 + r_ss), r_ss))
 
+  .hank_check_unit_labour(Pi, e, "hank_nk_hank_mixture")
   if (is.null(beta_p)) beta_p <- 1 / (1 + r_ss)
   Y_ss <- 1
   ## Steady-state bond supply solves the MIXTURE fixed point
@@ -197,6 +220,11 @@ hank_nk_hank_mixture <- function(a_grid, Pi, e, betas, omega, eis,
   w_ss   <- Y_ss - r_ss * B
   blocks <- hank_mixture_blocks(a_grid, Pi, e, betas = betas, eis = eis,
                                 r = r_ss, w = w_ss)
+  .hank_nk_check_walras(
+    sum(omega * vapply(blocks, `[[`, 0, "C")), Y_ss,
+    unlist(Map(function(b, o) o * b$D, blocks, omega)),
+    unlist(lapply(blocks, function(b) as.numeric(t(b$a)))), a_grid,
+    "hank_nk_hank_mixture")
 
   taylor <- hank_simple_block(
     "taylor", inputs = c("pi", "rstar"), outputs = "i",

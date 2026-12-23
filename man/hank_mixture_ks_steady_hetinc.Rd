@@ -57,7 +57,8 @@ A list of class \code{hank_mixture_ks} (SAME shape as
   \code{alpha}, \code{delta}), the per-type steady-state \code{blocks}
   (list of \code{K} \code{\link{hank_het_block}} objects, each built from
   its OWN \code{Pi}/\code{e}, all solved at the clearing \code{(r, w)}),
-  and \code{mkt_residual}.
+  \code{mkt_residual}, and \code{goods_gap}, as in
+  \code{\link{hank_ks_steady}}.
 }
 \description{
 Sibling of \code{\link{hank_mixture_ks_steady}} for a \code{K}-type mixture

@@ -92,6 +92,12 @@ estimate_var <- function(data, p = 1L, type = c("const", "none", "trend")) {
   X  <- d$X; Yl <- d$Ylhs; K <- d$K
   neff <- nrow(Yl)
   if (is.null(var_names)) var_names <- paste0("y", seq_len(K))
+  n_bad <- sum(!is.finite(X)) + sum(!is.finite(Yl))
+  if (n_bad > 0L)
+    .dynhr_abort("estimate_var: `data` has missing or non-finite values; ",
+                 "drop or fill those periods first (OLS on the whole sample ",
+                 "would return NA coefficients).",
+                 class = "dynhr_error_var_data")
 
   ## OLS: B = (X'X)^{-1} X'Y, all equations at once.
   XtX  <- crossprod(X)
@@ -135,7 +141,7 @@ estimate_var <- function(data, p = 1L, type = c("const", "none", "trend")) {
   ## Reduced-form MA (Phi) matrices, h = 0 .. horizon-1.
   Phi <- vector("list", horizon)
   Phi[[1]] <- diag(K)                              # Phi_0
-  for (h in 2:horizon) {
+  for (h in seq_len(horizon)[-1L]) {   # none when horizon = 1
     acc <- matrix(0, K, K)
     for (j in seq_len(min(h - 1L, p)))
       acc <- acc + A[[j]] %*% Phi[[h - j]]
@@ -276,9 +282,23 @@ var_irf_bootstrap <- function(varfit, horizon = 20L, data = NULL,
 
   data  <- as.matrix(data)
   K  <- varfit$K; p <- varfit$p; type <- varfit$type
+  ## The first p rows start every bootstrap path, so the columns must be in
+  ## the VAR's own order: match by name when `data` has names.
+  if (!is.null(colnames(data)) && all(varfit$var_names %in% colnames(data))) {
+    data <- data[, varfit$var_names, drop = FALSE]
+  } else if (ncol(data) != K) {
+    .dynhr_abort("var_irf_bootstrap: `data` has ", ncol(data), " column(s) but ",
+                 "the VAR has ", K, " variables (",
+                 paste(varfit$var_names, collapse = ", "), ").",
+                 class = "dynhr_error_var_data")
+  }
   Tn <- nrow(data)
   resid <- varfit$residuals
   neff  <- nrow(resid)
+  if (Tn != neff + p)
+    .dynhr_abort("var_irf_bootstrap: `data` has ", Tn, " rows but the VAR was ",
+                 "estimated on ", neff + p, "; pass the estimation data.",
+                 class = "dynhr_error_var_data")
 
   ## Point estimate.
   point <- var_irf(varfit, horizon = horizon, shock = shock)

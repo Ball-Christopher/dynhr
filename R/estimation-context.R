@@ -407,9 +407,10 @@ print.dynhr_estimation_context <- function(x, ...) {
 #' Replaces three duplicated inline guards in the runner files.
 #'
 #' @param ctx An \code{estimation_context} object.
+#' @param model The parsed model, or NULL to test the context alone.
 #' @return Logical scalar.
 #' @noRd
-.ctx_allows_analytic_gradient <- function(ctx) {
+.ctx_allows_analytic_gradient <- function(ctx, model = NULL) {
   ## Unit-root draws already return logpost = -Inf before the gradient is
   ## evaluated (the spectral_radius >= 1 guard in make_log_posterior_whittle),
   ## so the near-unit-root regime is self-limiting for whittle.
@@ -426,11 +427,19 @@ print.dynhr_estimation_context <- function(x, ...) {
   ## anti-regression end-to-end assertion in test-pruned-gradient-gate.R).
   ## Any per-parameter chain failure falls back to exact FD-of-forward, so the
   ## returned gradient is never silently wrong.
-  ## A per-observable me_variance vector (H = diag(me), Kalman path only) has
-  ## no analytic gradient: the score recursions take a scalar. FD it is.
+  ## A per-observable me_variance vector (H = diag(me)) has an analytic
+  ## gradient under the Gaussian likelihood only.
+  ## make_posterior_grad() refuses a model with trends in the observables or
+  ## without any lagged variable.
   !identical(ctx$gradient_policy, "numerical") &&
+    (is.null(model) ||
+       (!.has_obs_trends(model) && !.has_no_states(model))) &&
+    ## the Markov-switching (Kim) likelihoods have no analytic gradient: the
+    ## Gaussian one would differentiate the model WITHOUT switching
+    is.null(ctx$ms_spec) && is.null(ctx$ms_struct_spec) &&
     ctx$likelihood %in% c("gaussian", "whittle", "cumulant", "pruned") &&
-    length(unique(as.numeric(ctx$me_variance))) <= 1L
+    (identical(ctx$likelihood, "gaussian") ||
+       length(unique(as.numeric(ctx$me_variance))) <= 1L)
 }
 
 
@@ -448,12 +457,16 @@ print.dynhr_estimation_context <- function(x, ...) {
 .ctx_is_standard_gaussian <- function(ctx, use_obc = FALSE, model = NULL) {
   !isTRUE(use_obc) &&
     identical(ctx$likelihood, "gaussian") &&
+    ## the per-daemon rebuild carries neither the Markov-switching specs nor
+    ## the infeasibility penalty: those ship the closure
+    is.null(ctx$ms_spec) && is.null(ctx$ms_struct_spec) &&
+    is.null(ctx$infeasible_penalty) &&
     is.null(ctx$me_extra) &&
     is.null(ctx$shock_scale) &&
     isTRUE(all.equal(ctx$freq_band, c(0, pi))) &&
     ## The per-daemon recompile path builds analytic gradients, which do not
     ## honour observation_trends; a trended model ships the closure instead.
-    !.has_obs_trends(model)
+    !.has_obs_trends(model) && !.has_no_states(model)
 }
 
 

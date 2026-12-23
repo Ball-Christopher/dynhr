@@ -27,6 +27,19 @@ diag_data <- function(data,
                       dates     = NULL,
                       meta      = NULL) {
     if (!is.matrix(data)) data <- as.matrix(data)
+    ## Columns are selected by NAME; `obs_names` used to overwrite them by
+    ## position, which reported one series' statistics under another's name.
+    if (!is.null(obs_names) && !is.null(colnames(data))) {
+      data <- data[, colnames(data) %in% obs_names, drop = FALSE]
+      idx  <- .match_by_name(stats::setNames(seq_len(ncol(data)),
+                                             colnames(data)),
+                             obs_names, "data", "diag_data")
+      data <- data[, idx, drop = FALSE]
+    } else if (!is.null(obs_names) && length(obs_names) != ncol(data)) {
+      .dynhr_abort("diag_data: `data` has ", ncol(data), " unnamed columns ",
+                   "but `obs_names` has ", length(obs_names), ".",
+                   class = "dynhr_error_names")
+    }
     T_obs  <- nrow(data)
     n_obs  <- ncol(data)
 
@@ -119,6 +132,7 @@ diag_data <- function(data,
         data.frame(x = kde$x, density = kde$y,
                    obs = obs_names[j], stringsAsFactors = FALSE)
       }))
+      if (!is.null(dens_df)) {   # NULL: no series has 4 finite values
       dens_df$obs <- factor(dens_df$obs, levels = rev(obs_names))
 
       p_dist <- ggplot2::ggplot(dens_df,
@@ -149,6 +163,7 @@ diag_data <- function(data,
 
       p_dist <- .apply_meta(p_dist, meta)
       plots$distribution <- p_dist
+      }
 
       # -- Correlation heatmap -----------------------------------------------
       if (n_obs > 1L) {

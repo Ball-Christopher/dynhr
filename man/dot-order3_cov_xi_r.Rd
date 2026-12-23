@@ -29,7 +29,6 @@ E[xi_t]*vec(Sigma_e)' = 0 exactly).  The surviving categories are j7
 (eps(x)eps(x)x1), j11 (x1(x)eps(x)eps), j12 (eps(x)x1(x)eps) -- all
 three have the SAME per-entry value \code{Sigma_e[p,q] * Cov(xi,x1)[,k]}
 but different column permutations (built explicitly below to avoid a
-subtle Kronecker-order transposition bug, per the same "brute-force
-loop, not clever vectorization" convention as \code{.order3_cov_r}).
+subtle Kronecker-order transposition bug).
 }
 \keyword{internal}

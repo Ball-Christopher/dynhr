@@ -38,8 +38,9 @@ where present, filling the remainder with 0.5 (or 1 when there is no
 Anything other than \code{"auto"} pins the solver to that method.}
 
 \item{exo_init}{Optional starting values for the EXOGENOUS variables,
-defaulting to all zero. A NAMED vector is matched by name; an UNNAMED one
-is matched in declaration order.}
+defaulting to all zero. A NAMED vector is matched by name (shocks left out
+stay at zero, an unknown name is an error); an UNNAMED one needs one value
+per shock, in declaration order.}
 
 \item{max_iter}{Maximum iterations for the iterative methods.}
 

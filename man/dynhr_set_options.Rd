@@ -29,7 +29,8 @@ its default and whether it can change a numerical result.
 effective values, and the run record attached to every estimation result
 (see \code{\link{dynhr_rerun}}) stores that snapshot so a run made under
 global options can be replayed exactly. Setting a name that is not in the
-list below is allowed but has no effect.
+list below has no effect and signals a warning (class
+\code{dynhr_warning_unknown_option}).
 
 Registered options (default in parentheses):
 \describe{

@@ -319,6 +319,7 @@ solve_perturbation_order5 <- function(model, compiled, ss, params, dr4,
   if (!inherits(dr4, "DecisionRules4")) {
     stop("dr4 must be a DecisionRules4 object from solve_perturbation_order4().")
   }
+  .refuse_loglinear_rule(dr4, "solve_perturbation_order5")
   if (!isTRUE(dr4$bk_satisfied)) {
     stop("Blanchard-Kahn not satisfied; cannot solve to 5th order.")
   }

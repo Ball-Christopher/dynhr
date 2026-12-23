@@ -60,8 +60,8 @@ set_param_value <- function(model, name, value) {
     stop("'model' must be a dynhr_mod (from parse_mod()).")
   if (!is.character(name) || length(name) != 1L)
     stop("'name' must be a single character string.")
-  if (!is.numeric(value) || length(value) != 1L)
-    stop("'value' must be a single numeric scalar.")
+  if (!is.numeric(value) || length(value) != 1L || is.na(value))
+    stop("'value' must be a single numeric scalar (not NA / NaN).")
   if (!(name %in% model$param_names))
     stop(sprintf("Parameter '%s' not found in model$param_names.", name))
 
@@ -115,6 +115,10 @@ set_param_values <- function(model, params) {
       "Parameter(s) not found in model$param_names: %s",
       paste(unknown, collapse = ", ")
     ))
+
+  if (anyNA(params))
+    stop(sprintf("Parameter value(s) are NA / NaN: %s",
+                 paste(names(params)[is.na(params)], collapse = ", ")))
 
   model$param_values[names(params)] <- params
   model

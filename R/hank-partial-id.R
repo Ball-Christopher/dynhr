@@ -128,8 +128,8 @@
 #'   \item{\code{"random"}}{A fixed mean-zero smooth-ish random cell
 #'     distortion: iid noise, mildly smoothed across cells sorted by asset
 #'     level, scaled proportional to each cell's own \code{D0} mass (the
-#'     natural "misreporting" shape), then mean-zeroed. Seeded by
-#'     \code{seed}.}
+#'     natural "misreporting" shape), then mean-zeroed in proportion to the
+#'     cells' mass. Seeded by \code{seed}.}
 #'   \item{\code{"adversarial"}}{The WORST-CASE direction: proportional to
 #'     \code{d(D0)/d(spread)} (by central FD) -- the cell-space SIGNATURE of
 #'     a spread change, i.e. the fixed distortion that is maximally
@@ -216,7 +216,11 @@ hank_partial_id_contamination_f <- function(a_cell, D0, D1,
       out
     })
 
-  f <- f - mean(f)                          # exact mean-zero (sums to 0 over cells)
+  ## Mean-zero, taking the excess from each cell IN PROPORTION TO ITS MASS.
+  ## Subtracting mean(f) put negative entries on (near-)empty cells, and the
+  ## non-negativity shrink below then scaled the whole of f to zero.
+  mass <- pmin(D0, D1)
+  f <- f - sum(f) * mass / sum(mass)
   l1 <- 0.5 * sum(abs(f))
   if (l1 > 0) f <- f / l1                   # L1/mass normalization (see Details)
   safe_nonneg_rescale(f)

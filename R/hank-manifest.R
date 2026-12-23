@@ -221,5 +221,6 @@ hank_het_fingerprint <- function(block, n = 16L) {
     ## arguments differ only in name are different wirings of the DAG.
     names(block$Pi_inputs), unlist(block$Pi_inputs, use.names = FALSE)
   )
+  parts <- c(parts, .hank_pi_fn_parts(block$Pi_fn, block$Pi_inputs))
   .hank_fingerprint_hash(parts, n, "hank_het_fingerprint")
 }

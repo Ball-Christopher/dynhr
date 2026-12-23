@@ -256,8 +256,9 @@
 #' \code{X = sqrt(Y)}, IG2 standard -- through the hyperparameter mappings the
 #' density uses (\code{.beta_shapes}, \code{.ig1_params}, \code{.ig2_params}).
 #' @param d Canonical (already normalised) distribution name.
-#' @return list(lo, hi, r(n), p(x), q(u)); \code{p} is only called for x strictly
-#'   inside (lo, hi) and \code{q} for u in [0, 1].
+#' @return list(lo, hi, r(n), p(x), s(x), q(u)); \code{p} (CDF) and \code{s}
+#'   (survival, computed directly so a far upper tail does not cancel) are only
+#'   called for x strictly inside (lo, hi) and \code{q} for u in [0, 1].
 #' @noRd
 .prior_law <- function(d, p1, p2, p3 = NA_real_, p4 = NA_real_, label = d) {
   bad_shape <- function(what)
@@ -270,6 +271,7 @@
       lo = -Inf, hi = Inf,
       r = function(n) rnorm(n, p1, p2),
       p = function(x) pnorm(x, p1, p2),
+      s = function(x) pnorm(x, p1, p2, lower.tail = FALSE),
       q = function(u) qnorm(u, p1, p2)),
     "beta" = {
       ab <- .prior_gen_ab(p3, p4); a <- ab[1]; b <- ab[2]; len <- b - a
@@ -281,6 +283,8 @@
       list(lo = a, hi = b,
            r = function(n) a + len * rbeta(n, al, be),
            p = function(x) stats::pbeta((x - a) / len, al, be),
+           s = function(x) stats::pbeta((x - a) / len, al, be,
+                                        lower.tail = FALSE),
            q = function(u) a + len * stats::qbeta(u, al, be))
     },
     "gamma" = {
@@ -291,6 +295,8 @@
       list(lo = s, hi = Inf,
            r = function(n) s + rgamma(n, shape = shape, rate = rate),
            p = function(x) stats::pgamma(x - s, shape = shape, rate = rate),
+           s = function(x) stats::pgamma(x - s, shape = shape, rate = rate,
+                                         lower.tail = FALSE),
            q = function(u) s + stats::qgamma(u, shape = shape, rate = rate))
     },
     "inv_gamma" =, "inv_gamma1" = {
@@ -304,6 +310,7 @@
       list(lo = s, hi = Inf,
            r = function(n) s + 1 / sqrt(rgamma(n, shape = al, rate = th)),
            p = function(x) 1 - stats::pgamma(1 / (x - s)^2, shape = al, rate = th),
+           s = function(x) stats::pgamma(1 / (x - s)^2, shape = al, rate = th),
            q = function(u) s + 1 / sqrt(stats::qgamma(1 - u, shape = al, rate = th)))
     },
     "inv_gamma2" = {
@@ -316,6 +323,7 @@
       list(lo = s, hi = Inf,
            r = function(n) s + 1 / rgamma(n, shape = sh, rate = sc),
            p = function(x) 1 - stats::pgamma(1 / (x - s), shape = sh, rate = sc),
+           s = function(x) stats::pgamma(1 / (x - s), shape = sh, rate = sc),
            q = function(u) s + 1 / stats::qgamma(1 - u, shape = sh, rate = sc))
     },
     "uniform" = {
@@ -328,6 +336,7 @@
       list(lo = a, hi = b,
            r = function(n) runif(n, a, b),
            p = function(x) (x - a) / (b - a),
+           s = function(x) (b - x) / (b - a),
            q = function(u) a + u * (b - a))
     },
     .dynhr_abort(
@@ -386,6 +395,58 @@
       "possible.",
       class = "dynhr_error_empty_prior_support")
   law$q(runif(n, p_lo, p_hi))
+}
+
+#' Log of the prior probability inside the truncation bounds
+#'
+#' \code{log_prior()} rejects outside \code{[lower, upper]} without
+#' renormalising, so it is the density of a prior of total mass \eqn{c < 1};
+#' the samplers that draw from the prior (SMC, DSMH) use the renormalised
+#' \eqn{p/c}. Priors are independent across parameters, so \eqn{\log c} is
+#' the sum over parameters of the log CDF mass between the bounds.
+#'
+#' @param prior_spec Prior specification, as for \code{log_prior()}.
+#' @param par_names Names of the estimated parameters.
+#' @return list(log_mass, reason): \code{log_mass} is \code{NA} (and
+#'   \code{reason} says why) when the spec does not cover every parameter or a
+#'   row has no proper distribution inside its bounds.
+#' @noRd
+.prior_log_mass <- function(prior_spec, par_names) {
+  no <- function(reason) list(log_mass = NA_real_, reason = reason)
+  if (is.null(prior_spec) || is.null(prior_spec$name))
+    return(no("prior_spec unavailable"))
+  if (is.null(par_names)) return(no("parameters are unnamed"))
+  miss <- setdiff(par_names, prior_spec$name)
+  if (length(miss) > 0L)
+    return(no(paste("prior_spec has no row for", paste(miss, collapse = ", "))))
+
+  n <- length(prior_spec$name)
+  col <- function(x, default) if (is.null(x)) rep(default, n) else x
+  p3 <- col(prior_spec$p3, NA_real_); p4 <- col(prior_spec$p4, NA_real_)
+  lower <- col(prior_spec$lower, NA_real_); upper <- col(prior_spec$upper, NA_real_)
+  dist <- .normalize_dist(prior_spec$distribution)
+
+  total <- 0
+  for (i in match(par_names, prior_spec$name)) {
+    law <- .prior_law(dist[i], prior_spec$p1[i], prior_spec$p2[i], p3[i], p4[i],
+                      label = prior_spec$name[i])
+    lo <- if (is.na(lower[i])) -Inf else lower[i]
+    hi <- if (is.na(upper[i]))  Inf else upper[i]
+    cut_lo <- lo > law$lo
+    cut_hi <- hi < law$hi
+    if (!cut_lo && !cut_hi) next
+    if (max(lo, law$lo) >= min(hi, law$hi))
+      return(no(paste("no prior mass inside the bounds of", prior_spec$name[i])))
+    p_lo <- if (cut_lo) law$p(lo) else 0
+    ## difference of the two CDFs, or of the two survival functions when the
+    ## interval lies in the upper half
+    mass <- if (p_lo < 0.5) (if (cut_hi) law$p(hi) else 1) - p_lo
+            else law$s(lo) - (if (cut_hi) law$s(hi) else 0)
+    if (!isTRUE(mass > 0))
+      return(no(paste("no prior mass inside the bounds of", prior_spec$name[i])))
+    total <- total + log(mass)
+  }
+  list(log_mass = total, reason = NULL)
 }
 
 #' Evaluate log-prior density for a single parameter

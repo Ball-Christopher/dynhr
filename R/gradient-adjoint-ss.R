@@ -151,7 +151,8 @@
       ## a small-scale model (P ~1e-8) at t = 2, where the forward filter keeps
       ## iterating: the gradient was then of a different (early-frozen)
       ## likelihood than the objective.
-      if (t > 1 && max(abs(P_new - P)) < ss_tol * max(abs(P_new))) {
+      if (t > 1 && max(abs(P_new - P)) < ss_tol * max(abs(P_new)) &&
+          .kf_lock_obs(P_new - P, ZZ, diag(as.matrix(Ft)), ss_tol)) {
         ss_reached <- TRUE
         t_conv  <- t
         P_inf   <- P_new

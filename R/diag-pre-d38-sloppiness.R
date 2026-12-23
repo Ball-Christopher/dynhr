@@ -185,6 +185,11 @@ d38_sloppiness <- function(theta,
     if (!all(is.finite(hessian)))
       .dynhr_abort("d38: `hessian` contains non-finite entries")
     H_raw <- 0.5 * (hessian + t(hessian))
+    ## a labelled Hessian is put in theta's order by name
+    if (!is.null(dimnames(hessian)) && !is.null(names(theta))) {
+      dimnames(H_raw) <- dimnames(hessian)
+      H_raw <- .match_cov_by_name(H_raw, names(theta), "hessian", "d38")
+    }
     dimnames(H_raw) <- list(param_names, param_names)
     d <- ifelse(use_log, theta, 1)
     H <- H_raw * outer(d, d)

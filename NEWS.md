@@ -1,3 +1,695 @@
+# dynhr 0.9.4.91
+
+**Public release: everything since 0.9.4.81** (the 0.9.4.83 - 0.9.4.90 entries
+below), almost all of it fixes from three full reviews of the package. Many of
+them change results. Resuming a checkpoint, replaying a saved run or comparing
+stored output across these versions reports the components affected. The names
+of exported functions have not changed. Highlights:
+
+- **Inputs with names are matched by name.** Measurement errors, shock
+  covariances, initial states, paths, weights and targets were read by position
+  in many functions, so a vector in another order gave wrong numbers without a
+  message. Unknown names, wrong lengths and options that the chosen method does
+  not use are now errors.
+- **Unit roots.** `lik_init = "auto"`, the default, could take a unit root for a
+  stationary one at scattered parameter values (the log-likelihood was about 18
+  too low, and its gradient useless). The `"kappa"` and exact diffuse
+  likelihoods no longer depend on the order of `var`.
+- **Parameters computed in `steady_state_model`** reach every function; many
+  used the placeholder value from the calibration.
+- **Reading `.mod` files:** values updated in macro loops, powers of negative
+  numbers, `initval` / `endval` / `histval` entries over several lines and
+  deterministic shocks are read as Dynare reads them.
+- **Higher-order solutions:** leads of two or more periods inside a nonlinear
+  term keep their risk correction; `loglinear = TRUE` works to order 3; models
+  whose variables have very different units are solved accurately.
+- **Samplers:** NUTS, HMC and ChEES sampled the wrong distribution when only one
+  of `M_inv` and `chol_M` was given, and could fail to explore posteriors whose
+  parameters have very different scales. Mode finding checks that its result is
+  an optimum.
+- **Particle filters and SMC:** the tempered particle filter follows outliers;
+  weighted SMC results are summarised with their weights; `rwmh_cpm()` works
+  with the default mutation steps (it failed since 0.8.1).
+- **`run_estimation()`** uses the Markov-switching, particle-filter and
+  constraint options it is given; several were stored and never used.
+- **Optimal policy:** `nash_ramsey_openloop()`, `ramsey_nn1()`,
+  `ramsey_obc_pwlinear()` and `ramsey_obc_pf()` solve the problems they
+  describe, lags and leads in the objective are used, and welfare comparisons
+  use one discount factor. `nash_ramsey_openloop()` needs `instruments` and
+  returns a new layout.
+- **Paths and constraints:** `occbin_solve_path()` treats later shocks as
+  surprises, as Dynare's OccBin does, and bounds written with parameters follow
+  the parameters.
+- **Speed:** order-3 pruned Kalman likelihoods are about 40 times faster on
+  `ireland_2004`, and `svar_ica()` about 20 times.
+
+**Before you upgrade:** results from estimation with a unit root, a named
+`me_variance`, Markov switching, the tempered particle filter or a
+`steady_state_model` block that computes parameters are worth re-running.
+
+# dynhr 0.9.4.90
+
+**Found by `R CMD check` and the performance gates on 0.9.4.89** (2026-12-23).
+
+- **Variables in the user's workspace could leak into results.** A variable
+  named `mc_se_val` was reported as the standard error of
+  `conditional_welfare()`, and one named `tt_radius` decided whether
+  `kalman_filter()` warned about unit roots.
+- `welfare_compute()` labelled first-order results "Lyapunov-based" although it
+  always simulates. The numbers are unchanged; moments it did not use are no
+  longer computed.
+- `pkgload`, used by some tests, is declared in Suggests.
+
+# dynhr 0.9.4.89
+
+**Third review round: the medium and low findings left open after 0.9.4.88, and new ones found while fixing them** (2026-12-22).
+
+**Parsing and model code**
+
+- **A value updated inside a macro loop was lost after each pass.** In
+  `@#for w in [0.2, 0.3]` with `@#define total = total + w`, `total` stayed at
+  its starting value, so `rho = @{total}` was 0 instead of 0.5. A loop now
+  shares the scope it stands in, loop variables included, as in Dynare 7.
+  **Result-changing.**
+- **A negative number raised to a power had the wrong sign**: `(-2)^p` with
+  `p = 2` gave -4. **Result-changing.**
+- **Shock standard deviations and covariances built from a helper constant**
+  (a name assigned in the file but not declared) kept their value from the
+  file at every parameter draw. **Result-changing.** Helper constants may now be
+  any expression and work in every block.
+- **Shock standard deviations and observation trends that depend on a parameter
+  computed in `steady_state_model` used that parameter's placeholder value** in
+  `kalman_filter()`, `kalman_smoother()`, `compute_irfs()`, `compute_moments()`
+  and most other functions that take `params` (estimation was not affected). In
+  a two-variable example the log-likelihood was -2,690 instead of -1,669.
+  **Result-changing.**
+- **A shock named in `steady_state_model` lost its variance.** With `e = 0;` in
+  the block, estimation and order-2 and higher solutions treated shock `e` as
+  having no variance. **Result-changing.**
+- **`solve_steady()` read a named `exo_init` by position.** With shocks `e` and
+  `u`, `exo_init = c(u = 1)` set `e`. Names are now matched, and an unknown name
+  or a wrong length is an error. **Result-changing.**
+- `erf`, `erfc`, `log10` and `log2` can be used in a model at every order;
+  `cbrt` has a derivative at negative arguments; `normpdf` works at order 4.
+- `%`, `//` and `/*` inside a quoted string or a TeX name no longer start a
+  comment, and an equation tag may contain `]` or `;`.
+- MATLAB lines such as `xx.a = 3;` or `fprintf('a = 6;');` no longer change the
+  parameter `a`.
+- A `steady_state_model` block that does not solve the model is reported
+  (`dynhr_warning_steady_state_model`) with the equations and residuals, before
+  its values are replaced by a numerical solution.
+- Refused instead of ignored: unknown names and period 0 in `filter_tunes`,
+  `heteroskedastic_shocks` and `stochastic_volatility`; the same correlation
+  declared twice (`corr a, b` and `corr b, a`); `NA` in `set_param_value()`.
+- Models without parameters, models without shocks and models without lagged
+  variables can be solved, and the last also estimated.
+- **Decision rules lost accuracy when variables, or a planner objective, are
+  measured in very different units**, and at a ratio of about 1e10 a sound model
+  was reported to have no solution. The same held for equations written at very
+  different scales. Such models are now solved in balanced units and the rule is
+  refined by Newton steps whose accuracy does not depend on units; all others
+  give the same numbers as before. A rule that cannot be confirmed comes with a
+  warning (`dynhr_warning_rule_accuracy`). **Result-changing** for such models.
+
+**Estimation**
+
+- **NUTS, HMC and ChEES sampled the wrong distribution when only one of `M_inv`
+  and `chol_M` was given.** Standard deviations of 2 and 1 came out as 3.3 and
+  1.4. The missing one is now computed from the other, and a pair that
+  disagrees is an error. **Result-changing.**
+- **NUTS with `metric = "warmup_dense"` could fail to explore a posterior whose
+  parameters have different scales** (effective sample 5 to 33 of 2,000 draws on
+  two test targets, now over 500): it shrank the covariance matrix towards one
+  common variance, and now shrinks the correlation matrix. With any metric, a
+  parameter of spread below 1e-6 stopped the sampler. **Result-changing.**
+- **ChEES and HMC could fail to explore a posterior whose parameters have very
+  different scales.** They set their mass matrix once, at 70% of warm-up. With
+  standard deviations of 0.001 and 10, ChEES reported spreads as low as a fifth
+  of the true ones, with no warning. Both now use the expanding warm-up windows
+  of NUTS; on four test targets the smallest effective sample rose from 3 to
+  over 500 (ChEES) and from 24 to over 600 (HMC) in 2,000 draws.
+  **Result-changing.**
+- **Likelihoods lost accuracy when the variables of a model differ by many
+  orders of magnitude**, in the structured Kalman filter and in the starting
+  covariance. The filters also settled on a steady state too early (4e-5
+  log points in one test model, and 10 in the steady-state gradient).
+  **Result-changing** for such models.
+- `likelihood = "student_t"` refuses `lik_init = "diffuse"`, which it ignored,
+  and accepts named or per-observable `me_variance` with missing data.
+- **`csminwel()` stopped early when parameters had very different sizes**, and
+  crept along prior bounds for thousands of steps. It now searches in scaled
+  coordinates. Mode finding, `profile_ci()` and `match_irfs()` check that the
+  result is an optimum, restart if it is not, and say so if that fails. When
+  the search ends on a prior bound it is restarted once from inside.
+  **Result-changing**: modes can move, usually in the last digits.
+- **`match_irfs()` returned the starting values as a converged fit when `shock`
+  was misspelt.** Shocks, parameters, target columns and bounds are now matched
+  by name. A shock size set in `steady_state_model` is used at its solved value.
+  A model with several shocks needs `shock`. **Result-changing.**
+- **A `hard_sign` system prior with an unrecognised `sign`, such as
+  `"Positive"`, rejected every draw.** Densities are now checked when they are
+  created. `dynhr_smc2(likelihood = "sv_rbpf")` refuses `system_priors`.
+- **`read_dynare_mode_file()` did not read the parameter names of a Dynare 7
+  mode file**, and its help page called `hh` the inverse Hessian. It is the
+  Hessian: a proposal covariance is `solve(hh)`.
+- **Samplers could follow the gradient of a different posterior.** NUTS, HMC,
+  MALA and ChEES used the default settings whatever `cumulant_orders`,
+  `cumulant_weight`, `weight_matrix` or `pruned_order = 3` said. The draws were
+  still from the right distribution, but sampling was slow. The gradient now
+  has the posterior's own settings, and per-observable `me_variance` keeps the
+  exact gradient. **Result-changing.**
+- **Exact-diffuse gradients were wrong for models with both a unit root and
+  complex roots** (off by 0.4 to 20 in the test models). **Result-changing.**
+- **`posterior_hessian()` left out the curvature of estimated shock
+  correlations and of parameters computed in `steady_state_model`.** It now also
+  warns when a solution derivative cannot be formed. **Result-changing.**
+- **The tempered and stochastic-volatility particle filters, the global-solution
+  filter and the constrained-model particle filters ignored declared shock
+  skewness.** They now refuse such models. Order-3 likelihoods stop with a clear
+  message when the model was compiled for order 1; every draw used to be
+  rejected. Tuning arguments are checked.
+- NUTS, HMC, ChEES and MALA stopped with an error on models with
+  `observation_trends`. They now use numerical gradients there, as on models
+  without lagged variables.
+- `pskf` likelihoods accept `system_prior_spec()`. `make_posterior_grad()` gains
+  `order`.
+- A resumed NUTS or ChEES run reports the acceptance rate, divergences and tree
+  depths of the whole run, not only of the part after the restart.
+- Errors raised inside parallel SMC tasks and DIME starting draws show the
+  original message. `dynhr_set_options()` warns about unknown option names.
+- `svar_ica()` with its default method is about 20 times faster (500
+  observations of three variables: 25 seconds before, 1.3 now).
+
+**Model evidence, forecasts and diagnostics**
+
+- **`kalman_smoother()` and `conditional_forecast()` ignored
+  `model$obs_aggregation`**, so a quarterly sum was read as a monthly value.
+  They now use it, as `kalman_filter()` does. Functions that cannot (the
+  Student-t, Markov-switching and constrained-model filters among them) refuse
+  it, and the last two also refuse observation trends. **Result-changing.**
+- **`forecast_backtest()` left out `observation_trends`**, which made its
+  scores grow without bound, and stopped on balanced-growth models when
+  parameters were estimated. **Result-changing.**
+- **The THAMES line in `print()` and `mdd_calibration()` used a prior that was
+  not renormalised to its bounds**, unlike every other evidence figure (-3.24
+  where the exact value was -1.78). **Result-changing.** `thames_mdd()` gains
+  `seed`, so repeated calls agree.
+- **`score_forecast()`, `diag_data()` and several diagnostics matched named
+  inputs by position.** They now match by name and refuse unknown names.
+  **Result-changing.**
+- **Estimation passport:** the pass and fail counts were wrong, and a parameter
+  whose convergence could not be computed was left out instead of counted as a
+  failure. **Result-changing.**
+- D20 decides from the model which parameters are exempt from the
+  identification test, no longer from their names; `shock_only_params`
+  overrides it. **Result-changing.**
+- **`compute_girf()` and `stochastic_steady_state()` treated rules of order 3 to
+  5 as order 2.** Both now use the full rule: exactly at order 3, by simulation
+  (`n_replications`) at orders 4 and 5. The stochastic steady state includes the
+  effect of skewed shocks. **Result-changing.**
+- **`bayesian_conditional_forecast()` ignored draws of shock standard deviations
+  and correlations.** **Result-changing.**
+- **`dynhr_sbc()` with `n_cores` above 1 ignored its extra arguments**, such as
+  `student_df` and `freq_band`. With `likelihood = "student_t"` it drew the data
+  from a different law than the one the likelihood evaluates. Arguments that the
+  simulated data would not reflect are refused. **Result-changing.**
+- **`run_diagnostics()` on a posterior result ignored several of its arguments**,
+  and unknown ones were accepted. D13 and D29 handle missing data, and the
+  estimation passport grades its Hessian and contraction checks as documented.
+  **Result-changing.**
+- `ms_irf()` and the second-order diagnostics keep the correlations of perfectly
+  correlated shocks.
+- `kf_innovation_diagnostics()` and `spectral_density()` match a named
+  `me_variance` by name, and `realtime_decomposition()` matches its columns.
+  Covariance arguments (`Sigma_e`, `Q`) with names are matched by name.
+  **Result-changing** when the names were in another order.
+- `compute_girf()` keeps the correlations of perfectly correlated shocks;
+  `compute_irfs_order2(n_periods = 1)` works. Simulation-based calibration draws
+  its data with the parameters that `steady_state_model` computes.
+  `method_of_moments()` refuses missing data. `estimate_var()` refuses
+  non-finite data, and `var_irf_bootstrap()` matches columns by name.
+  **Result-changing.**
+
+**Policy**
+
+- **Discretionary policy ignored loss terms that multiply an instrument by
+  another variable** (0.870 where the exact response is 0.910).
+  **Result-changing.**
+- **`nash_ramsey_openloop()` did not compute a Nash equilibrium.** It solved a
+  separate planner problem for each player. All players' first-order conditions
+  are now solved together, each over its own instruments, given in the new
+  argument `instruments`. The result has a new layout (`equilibrium`,
+  `welfare`) and does not depend on how an objective is scaled. A game without a
+  stable equilibrium is an error (class
+  `dynhr_error_nash_no_solution`), which is common when the players weight
+  shared variables differently. **Result-changing.**
+- **`ramsey_nn1()` never optimised**: it returned the model's own rule, or a
+  free instrument at zero. It now solves the Ramsey conditions.
+  **Result-changing.**
+- **`ramsey_obc_pwlinear()` and `ramsey_obc_pf()` dropped a structural equation
+  while the bound was binding**, so the path broke the model. The bound now goes
+  with the planner's condition for the bounded variable. An objective that is
+  convex (a loss written with a positive sign) is minimised, any other is
+  maximised. **Result-changing.**
+- **`conditional_welfare()` left out the expected effect of future shocks.** It
+  is now included, and reported as `future_shocks`; `gap_vs_steady` keeps its
+  meaning. The function also works on `ramsey_model()` results. **Result-changing.**
+- **Steady-state welfare of `ramsey_model()` was evaluated at the starting
+  guess**, not at the solved steady state. **Result-changing.**
+- **`ramsey_model()` refuses a model that still contains its policy rule**
+  (`dynhr_error_ramsey_no_instrument`) and names the likely equation; the
+  "optimal" policy it returned was that rule. It also refuses when the Ramsey
+  steady state does not converge.
+- Policy functions use the parameters that `steady_state_model` computes, not
+  their placeholders. Misspelt loss weights, initial states and `osr()`
+  arguments are errors, as is a missing discount factor in
+  `opp_sufficient_stats()`. **Result-changing.**
+- A Ramsey model may write its `steady_state_model` conditional on the policy
+  instrument. A parameter the block computes from the instrument is taken at the
+  instrument's Ramsey value (`discretionary_policy()` and
+  `nash_ramsey_openloop()` refuse such a model). The welfare functions do so at
+  the discount factor of the result they are given. **Result-changing.**
+- `conditional_welfare()` starts `ramsey_nn1()` results from zero multipliers, as
+  it does `ramsey_model()` results. **Result-changing.**
+
+**Constraints, regimes and nonlinear solutions**
+
+- **Markov-switching stability was judged wrongly for some models with three or
+  more regimes.** **Result-changing.**
+- **Perfect-foresight and complementarity solvers accepted a starting guess as
+  the solution when a model was written in small units.** The convergence test
+  no longer depends on units. **Result-changing.**
+- **`solve_global()` gave a shock without a variance a standard deviation of
+  0.01**, and read placeholders for parameters computed in
+  `steady_state_model`. Accuracy checks use the shock covariance of the rule
+  they check. **Result-changing.**
+- **`mcp_solve_path()` and `occbin_solve_path()` ignored a shock that enters the
+  model with a lead** (`e(+1)`) and returned a path of zeros.
+  **Result-changing.**
+- **`compute_irfs_mcp()` returned levels**, and `compute_irfs_obc(obc_solver =
+  "mcp")` started from zero, when the steady state is not zero. Both now give
+  deviations from the steady state. **Result-changing.**
+- **`occbin_solve_path(method = "pwlinear")` treated shocks after period 1 as
+  known in advance.** Each is now a surprise, as in Dynare's OccBin.
+  **Result-changing.**
+- **`simulate_sep()` used the wrong variance for future shocks, made them
+  constant over time, and ignored correlations.** Future shocks are now
+  independent over time with the model's covariance; new arguments `order` and
+  `n_paths`. **Result-changing.**
+- **A constraint bound written with parameters, such as `i > -rbar`, stayed at
+  its calibrated value** during estimation, in the particle filters, in
+  constrained forecasts, in D27, D31 and D32, and in the path solvers when they
+  are given `params`. A bound you set yourself is kept. **Result-changing.**
+- **A shock in the last period of a path was repeated for ever after it** by
+  `mcp_solve_path()`, `pf_newton_solve()`, `occbin_solve_path()` and
+  `perfect_foresight_solve()` when a variable's lead depends on the shock.
+  `perfect_foresight_solve(exo_terminal = )` sets a permanent change.
+  **Result-changing.**
+- The nonlinear path solvers warn (`dynhr_warning_pf_noconv`) when they do not
+  converge.
+- **`dynamic_path_perturbation()` with future shocks** averages over them
+  correctly. **Result-changing.**
+- Initial states are matched by name or refused, as are the names in
+  `params_by_regime`. `pf_newton_solve()` and `occbin_solve_path()` accept
+  `shock_path = NULL` with `n_periods`.
+
+**Heterogeneous-agent models**
+
+- **`hank_ks_aggregate_risk()` used the wrong productivity levels when the steady
+  state has `Z` other than 1.** **Result-changing.**
+- **A named `me_variance` was read by position** in the heterogeneous-agent
+  likelihoods. It is now matched by name; a wrong length or a misspelt name is
+  an error.
+  **Result-changing.**
+- **`hank_partial_id_contamination_f()` could return a direction of zeros.**
+  **Result-changing.**
+- **`hank_mpc()` understated spending out of a transfer by households at the
+  borrowing limit** (0.57 to 0.96 where the answer is 1), and so the aggregate
+  on coarse grids. **Result-changing.**
+- **The wealth basis of the reweighting loss depended on the order of the income
+  states.** Households with equal wealth now get equal values, and the losses
+  change noticeably. **Result-changing.**
+- **`hank_calibrate_weights()` read named totals by position**, and
+  `method = "entropy"` failed when the totals were far from the sample's (100
+  times larger, say). Totals that no positive weights can reproduce are an
+  error, and `tol` is now relative. **Result-changing.**
+- Fingerprints of blocks with a transition function (`Pi_fn`) cover the
+  function, so a saved Jacobian of another function is no longer reused.
+- `hank_ks_steady()` and its two mixture versions report `goods_gap` and warn
+  when it exceeds 1% of output, which means the asset grid ends too low. `hank_gini()` returns `NA` when mean
+  wealth is not positive.
+- `hank_mixture_laplace()` reports `converged = FALSE` when the search stopped on
+  a slope.
+- Refused instead of silently wrong: a taxed steady state in tools for the
+  untaxed economy, income states whose mean is not 1, unknown shock names, wage
+  paths that are not positive, and a survey statistic without its metric.
+- `hank_nk_hank()` warns when households save beyond the top of the asset grid,
+  because goods-market clearing then fails.
+
+**Other**
+
+- `mcp_solve_path(backend = "Rcpp")` is deprecated: it warns and uses the
+  standard solver. The compiled version was slower and is removed.
+- Vignette chunks that had stopped running are repaired, and
+  `tools/install_hooks.sh` now installs hooks that all run.
+
+# dynhr 0.9.4.88
+
+**Review fixes: the 30 high-severity findings** (2026-12-22).
+
+- **The tempered particle filter could not follow outliers.** Its mutation step
+  proposed shocks from their prior, and ran only at every other tempering stage,
+  so a stretch of observations far from the forecast gave a log likelihood far
+  too low: 1,135 log points on data with shocks four times their usual size,
+  where the error is now below 2. The proposal is now fitted to the particles
+  and every stage mutates, at orders 2 and 3. On ordinary data the estimate is
+  about four times less noisy at the same `n_particles`. **Result-changing**:
+  fixed-seed values change when `n_mh > 0`, and an evaluation takes about twice
+  as long. Because the proposal adapts to the particles, the likelihood estimate
+  is consistent but not exactly unbiased; the bias falls quickly with
+  `n_particles` and with `n_mh`.
+- **`lik_init = "auto"`, the default, was wrong at scattered parameter values
+  for models with a unit root.** Rounding can put a computed unit root just
+  below one. The filter then took it for stationary, with a variance near 1e15:
+  the log-likelihood was 18 to 19 too low and the gradient -5.4 million instead
+  of 38. `solve_lyapunov()` now reports no stationary covariance when a root
+  that the shocks drive is within 1e-10 of the unit circle, which corrects the
+  Kalman, Student-t, Markov-switching, particle, PSKF and OBC filters, the
+  smoothers and the gradients together. Near-unit roots such as 0.99999 are
+  unchanged, and so is a unit root that no shock moves. Models integrated of
+  order three or more are also corrected. **Result-changing.**
+- **`run_estimation()` and the other spec entry points dropped options that
+  change the target.** `ms_spec`, `ms_struct_spec`, `tpf_options`, `obc_options`
+  and `obc_filter` were accepted, stored and never used, so a Markov-switching
+  specification was estimated as a plain Gaussian model. They now reach the
+  posterior in the mode, sampler and parallel stages. **Result-changing.**
+- **Options that the chosen likelihood does not read are errors**
+  (`dynhr_error_spec_inapplicable`) instead of being ignored. This includes
+  `system_priors` and `me_extra` with the `"ppf"`, `"copf"` and `"sv_rbpf"`
+  likelihoods, which evaluated the posterior without them. A saved run record
+  with an unused option has to drop it before it can be replayed.
+- **Structural Markov switching used one shock covariance for every regime**, so
+  a switching standard deviation had no effect: an exact gain of 872 log points
+  came out as zero. The filter, smoother, impulse responses and posterior now
+  use each regime's own. **Result-changing.** An estimated parameter that the
+  regimes also switch still takes one value in all regimes, and now warns.
+- **The Whittle likelihood gave a large finite value for a stochastically
+  singular system** (2,150 where the Gaussian likelihood was -400). It is now
+  `-Inf`, with a warning, as it is at a unit root. **Result-changing.**
+- **`perfect_foresight_solve()` and `mcp_solve_path()` ignored the `.mod`
+  file's deterministic shocks** (`periods`/`values`) and returned a flat path
+  marked as converged. With no path given they now use those entries and the
+  `initval`/`endval` levels of the exogenous variables. An explicit path still
+  wins. `mcp_solve_path()` gains `n_periods`. **Result-changing.**
+- **Entries in `initval`, `endval` and `histval` could disappear** when they ran
+  over two lines or used an unknown name. Entries are now read across lines, and
+  one that cannot be read is an error. The same goes for `shock_groups`,
+  `steady_state_model`, `estimated_params` and `occbin_constraints`, and repeated
+  blocks are all read. **Result-changing.**
+- **Misspelt names in perfect-foresight inputs were ignored.** `exo_path`,
+  `Y_init`, `y0`, `y_terminal`, `exo_init` and `exo_terminal` are matched by
+  name; unknown names and wrong lengths are errors.
+- **Leads of two or more periods inside a nonlinear term lost their risk
+  correction at order 2 and above**, as did any lead of a shock inside one:
+  `exp(x(+2))` was solved as `exp(E[x(+2)])`. The whole nonlinear term now
+  becomes an auxiliary variable, as in Dynare. This changes the shipped
+  `fs2000` model, whose order-2 risk term had the wrong sign and now matches
+  Dynare to 1e-12. Order-1 rules do not change. The auxiliaries are called
+  `AUX_NL_LEAD_<n>`. **Result-changing.**
+- **`dynamic_path_perturbation()` treated the lead of a state variable as its
+  steady state**, so a model with a variable that has both a lead and a lag got
+  the wrong path even when linear. It also no longer fails when every variable
+  is a state. **Result-changing.**
+- **`fd_safe_hessian()` stepped across lower bounds** and filled entries it
+  could not compute with zero. It now steps away from the bound, and returns
+  `ok = FALSE` when an entry has no feasible points. **Result-changing.**
+- **`Sigma_e =` was read by position.** `solve_perturbation()`,
+  `solve_model()` and the order 2 to 5 solvers now match it to the shocks by
+  name and refuse a matrix of the wrong size, with unknown names, asymmetric or
+  not positive semidefinite. **Result-changing** for matrices named in another
+  order.
+- **`loglinear = TRUE` mixed units beyond first order, and `solve_model()`
+  dropped it.** It now returns the rule of the model in logs at orders 1 to 3.
+  `dr$ys` holds the log of the steady state (`dr$ys_levels` keeps the levels),
+  so data for a filter must be in logs. A zero or negative steady state is an
+  error (such variables used to stay in levels at order 1), as are unknown
+  names in `perturbation_options`. **Result-changing.**
+- **`simulate_model_order2()` and `simulate_model_order3()` read named shock
+  columns by position.** All three simulators match shocks and `init_state` by
+  name; a square unnamed shock matrix is an error. **Result-changing.**
+- **Lags and leads in a planner objective were ignored** (for example interest
+  rate smoothing, `(i - i(-1))^2`). `ramsey_model()`, its steady-state
+  multipliers and its welfare, `osr()` and `welfare_compute()` now date every
+  term. `discretionary_policy()`, `ramsey_nn1()` and `conditional_welfare()`
+  with an initial state refuse such objectives. **Result-changing.**
+- **Optimal policy perturbations matched forecasts, weights, targets and
+  impulse responses by position.** `opp_sufficient_stats()` and
+  `opp_optimal_intervention()` match them by name, as do
+  `nash_ramsey_cooperative(weights = )`, the transition matrix of
+  `ramsey_regime_independent()` and `conditional_forecast(Q = )`.
+  **Result-changing.**
+- **A judgment plan that mixed hard and soft conditions imposed the soft ones
+  exactly.** Soft conditions keep their `stderr`; hard ones stay exact.
+  `method = "hard"` with a positive `stderr` is an error. **Result-changing.**
+- **`solve_global()` ignored shock correlations**, and so did its simulator,
+  accuracy checks and particle filter (0.9996 for an exact 1.0408 at a
+  correlation of 0.8). **Result-changing** for correlated shocks.
+- **`hank_hh_hmm_loglik()` mislabelled the asset grid**, so every panel
+  likelihood that observes assets was wrong. **Result-changing.**
+- **`hank_mixture_laplace()` reported a standard deviation near zero at a mode
+  on a support bound.** It now returns `sd = NA`, `converged = FALSE` and a
+  warning. **Result-changing.**
+- **The deep-parameter passport called untested parameters identified**, and its
+  verdict depended on the units of the moments. Untested parameters are "not
+  assessed". **Result-changing.**
+- **`robust_confidence_set()` could return `[-Inf, Inf]` for a sharply
+  identified parameter** because its fixed grid stepped over the set. The search
+  runs in standard-error units and the new `status` column says whether an end
+  is bounded, unbounded or not resolved. **Result-changing.**
+- **The prior-sensitivity diagnostic called parameters the likelihood ignores
+  "data-driven".** It now also flags a parameter that the likelihood pins down
+  no better than its prior does. **Result-changing.**
+- **D20 could not identify a shock correlation**, because its moments left out
+  every covariance between observables. They are now included, for D20 and D26;
+  when the sample is too short for all of them, the largest usable subset is
+  used. **Result-changing.**
+- **D13, D23, D25, D32 and D33 read calibrated parameters from the `.mod` file**
+  instead of the `params` you passed. **Result-changing.**
+- **DIME effective sample sizes were several times too high.** Its draws
+  alternate between walkers and were read as one chain. Each walker is now a
+  chain in `sampler_diagnostics()`, `chain_diagnostics()`, D5 and the exports to
+  'posterior' and 'coda'. The walkers interact, so R-hat and ESS remain
+  approximate. **Result-changing.**
+- **After estimation, D1 and D20 failed identified models**, because the
+  moments they used were standard deviations and variance shares only. They now
+  use the covariances and autocovariances of the observables, as do D3, D4, D22
+  and D30. **Result-changing.**
+
+# dynhr 0.9.4.87
+
+**Review fixes: the 16 high-severity findings and the order-3
+speedup** (2026-12-22).
+
+- **`lik_init = "kappa"` depended on the order of `var`.** The diffuse
+  variance was put on states picked by eigenvalue position (0, 14 or infinitely
+  many nats apart on one three-state model). It now sits on the unit-root
+  subspace, with the stationary covariance on its complement; likelihood
+  ratios match the exact diffuse ones. Also used by the Student-t and
+  Markov-switching filters. **Result-changing.**
+- **The exact diffuse likelihood depended on the order of `var`** when a pair
+  of complex roots preceded the unit root in the Schur form (0.25 nats on one
+  model). The reordering now moves whole blocks. **Result-changing.**
+- **Parameters assigned in `steady_state_model` were dropped** by
+  `stoch_simul()`, `dm_solve()`, `forecast_backtest()`,
+  `bayesian_conditional_forecast()` and by `solve_perturbation()` with `ss =
+  NULL` or a numeric `ss`: the dynamic model used the calibrated placeholder.
+  `solve_model()` was right. **Result-changing.**
+- **`pf_newton_solve()` reused the first iteration's sparse LU factor**, so
+  it stalled far from the starting path (50 iterations, error 0.02; now 9
+  iterations, 1e-16). It also warns when it does not converge.
+- **`discretionary_policy()` could drop a structural equation instead of the
+  policy rule** of a square model when the rule's coefficients were large.
+  The policy equation is now the one named by the new `policy_equation`
+  argument or tag, else the one with the instrument alone on its left-hand
+  side; anything else is an error. **Result-changing.**
+- **Welfare comparisons mixed discount factors and steady-state values.**
+  `welfare_ce_diff()`, `welfare_cost_of_rule()` and `conditional_welfare()`
+  use one discount factor for both sides (new `discount` argument) and no
+  longer fall back to 0.99 or to steady-state welfare. Unconditional Ramsey
+  welfare is computed for linear-quadratic problems (matches the closed
+  form); a `ramsey_model()` result whose model still contains the policy rule
+  is refused. `ramsey_obc_welfare_cost()` adds the continuation value.
+  **Result-changing.**
+- **SMM ignored measurement error, and GMM matched a named `me_variance` by
+  position.** `method_of_moments()` now matches by name and applies it in
+  both. `lower` / `upper` are enforced by every optimiser and must be named.
+  **Result-changing.**
+- **Declared shock skewness was ignored by the cumulant likelihood, GMM and
+  SMM.** At order 1 the shocks' own third cumulant now enters; SMM draws the
+  skewed shocks; moments that are not implemented for skewed shocks are
+  refused, which includes the default cumulant orders 1:4 (use `likelihood =
+  "pskf"` in `run_estimation()`). `pruned_ss_moments()` warns instead of
+  reporting the skewness of Gaussian shocks. **Result-changing.**
+- **`var_irf(horizon = 1)` returned zeros**; it returns the impact responses.
+- **`compute_girf()` read a named `initial_state` by position.** It is matched
+  by name; unknown or duplicated names are an error. **Result-changing.**
+- **`bk_distance()` did not count infinite eigenvalues as unstable**, so
+  `$determinate` disagreed with the solver on many models. **Result-changing.**
+- **`hank_welfare_response()` / `_channels()` charged a change in the saving
+  rate on debt** in models with a borrowing wedge; the sign for debtors could
+  be wrong. **Result-changing.**
+- **Mode finding (`newrat`) could stop on a prior bound that is not a mode and
+  report success.** A line search that shrank to nothing against a bound
+  counted as convergence (23 log points below the optimum for an AR(1) with
+  an estimated mean of 12). The result is now checked for first-order
+  optimality in parameter space; a failed check restarts from inside, and a
+  search that still fails warns and returns a non-zero `convergence`. It
+  remains a local search: a genuine local maximum on a bound is accepted, so
+  use several starting points when one is suspected. **Result-changing.**
+- **Resuming a finished checkpoint failed or destroyed stored draws.** MALA
+  and DIME resumed with no new iterations crashed or truncated the files. A
+  resume that asks for fewer draws than are stored returns the first ones and
+  leaves the files unchanged; all samplers.
+- **Weighted SMC clouds were read as equally weighted** by the posterior
+  predictive check, the parent / child comparison and the plots (posterior
+  mean 0.51 for 0.62). They are resampled first; D5 and
+  `sampler_diagnostics()` report the importance-weight ESS instead of an
+  R-hat. **Result-changing.**
+- **`marginal_likelihoods()` mixed two prior conventions**: the SMC row used
+  the prior renormalised to its bounds, the others did not. All rows are now
+  renormalised (new `prior_spec` argument). **Result-changing.**
+- **The order-3 pruned Kalman likelihood is much faster.** The shock-moment
+  covariance is vectorised over Wick pairings: `ireland_2004` 7.3 s to 0.17 s
+  per evaluation on 60 periods, log likelihood unchanged.
+
+# dynhr 0.9.4.86
+
+**Review fixes, part 2: particle methods, intervals, SBC**
+(2026-12-14).
+
+- **`smc_model_tempered()` discarded the first posterior's weights.** The
+  M0 run can end with non-uniform weights; the M0 -> M1 bridge restarted
+  from equal weights on the same locations, biasing both the evidence and
+  the posterior (constant-likelihood target: log evidence 0.94 instead of 0,
+  flagged valid). The bridge now starts from the weighted cloud
+  (`init_weights`); the no-mutation cancellation identity holds to rounding.
+  **Result-changing.**
+- **`summary()` of a weighted SMC result reported unweighted moments.** When
+  the final stage kept unequal weights the table showed (close to) the
+  prior: mean 0.497 for an analytic 0.7. Means, sds and quantiles are now
+  weighted (inverse-CDF) unless the draws were already resampled
+  (`resample_idx`), the same rule as the posterior-draws export.
+- **Adaptive SMC could repeat a zero-length stage forever** when the
+  likelihood is `-Inf` on part of the prior (a region where the model does
+  not solve). The first step now restricts the support explicitly -- the
+  evidence gains log(feasible fraction), infeasible particles are resampled
+  away -- and any other non-advancing step is an error. Serial and mirai
+  loops alike.
+- **The tempered particle filter could score a period without conditioning
+  on it.** The bisection's absolute tolerance returned the current
+  temperature, the stage loop applied zero increments up to its cap and the
+  particles were propagated anyway: log likelihood exactly 0 at every
+  parameter value. Tempering now searches small steps on a log scale, must
+  reach temperature 1, and otherwise returns `-Inf` with a diagnostic
+  (`$tpf_failure`: period, reason, last temperature, ESS, stages) and a
+  warning. C++ and R paths; `conditional_forecast()` refuses such a cloud.
+- **CPM started from a likelihood its replays could not reproduce.**
+  `rwmh_cpm()` primed with the kernel's own unsorted resampling draws and
+  filled the missing slots afterwards, and the intermediate-resampling
+  uniforms were never captured. The captured auxiliary list now covers every
+  draw (U_list is 4T+1 long; a 3T+1 list still works) and the initial log
+  posterior is evaluated with exactly the list later replayed. Seeded TPF
+  values under `capture_U = TRUE` change.
+- **`profile_ci()` could manufacture an interval from a grid that misses
+  the mode.** The reference was the best GRID value, labelled as the mode.
+  The objective is now evaluated at the supplied mode; drops are measured
+  from the best of that and the grid; a grid value beating the mode warns
+  (`dynhr_profile_ci_mode_beaten`); an empty level set is reported as
+  `$empty`, not as a connected interval.
+- **SBC tail-asymmetry test.** Tails are now equal-size sets of integer
+  ranks at both ends (independent of the binning, which could leave the top
+  bin empty) and the asymmetry p-value is an exact conditional binomial
+  test. Reflecting all ranks no longer flips a verdict; under the null the
+  "miscalibrated" rate for N = 100, L = 18 fell from about 9.5% to 3%.
+- **Monthly SBC workflow** writes and uploads a run-specific artifact
+  (`DYNHR_SBC_RUN_ARTIFACT`: one row per `dynhr_sbc()` cell with commit,
+  version, seed, attempted / valid replications, exclusions, verdict, p
+  value, elapsed time) instead of the static catalog, and fails on any skip
+  other than the designed TPF-preflight one.
+
+# dynhr 0.9.4.85
+
+**Review fixes, part 1: input integrity** (2026-12-14).
+
+- **`forecast_backtest()` read a named `me_variance` by position.** Names
+  were dropped and the vector recycled with `rep_len()`, so
+  `c(y = .4, x = .01)` was treated as `x = .4, y = .01` (forecast variances
+  and log scores changed; an extra entry was silently ignored). It is now
+  normalised once with the Kalman filter's rule -- matched by name, wrong
+  length or unknown / duplicate names refused -- on the structural and
+  naive-benchmark paths alike. **Result-changing** for named vectors not in
+  observable order.
+- **A short checkpoint stream misaligned posterior densities on resume.** A
+  log-density (or draw) file holding fewer rows than the saved state
+  recorded was appended to, shifting every later density against its draw.
+  Resume now refuses a missing or short stream before modifying any file
+  (`dynhr_error_checkpoint_incomplete`); surplus bytes from an interrupted
+  flush are still recovered, and every sampler checks the streamed row
+  counts when it reads the history back.
+- **Duplicate series labels fell back to column position.** Data,
+  `shock_scale` or `me_extra` with a repeated series name (e.g. from a
+  join) were relabelled by position, so a duplicate could stand in for a
+  missing series. They are now refused (`dynhr_error_orientation`).
+- **Build hygiene.** `.Rbuildignore` excludes local estimation output
+  (`dynhr_est_*.rds`), testthat problem state and the unrelated `seasadj/`
+  directory, which `R CMD build` from a working tree used to include.
+
+# dynhr 0.9.4.84
+
+**TPF: mutation-noise buffers only for CPM; CPM with mutation fixed**
+(2026-11-30).
+
+- **Ordinary TPF evaluation no longer pre-draws the per-period mutation-noise
+  buffers.** They exist for the correlated pseudo-marginal sampler, but every
+  evaluation drew and returned them (about 59 MiB for T = 60, N = 2000). The
+  closure is now `function(theta, U_list = NULL, capture_U = FALSE)`;
+  `rwmh_cpm()` passes `capture_U = TRUE`, and other callers let the compiled
+  kernel draw mutation noise on demand: about 3.4x faster per evaluation on
+  that AR(1), auxiliary state 0.95 MiB. **Result-changing for a given seed**:
+  the draws are consumed in a different order, so seeded TPF logliks differ
+  (same estimator -- over 200 seeds the old and new paths agree within Monte
+  Carlo error, and both likelihood ratios to the exact Kalman loglik average
+  1, on a one-shock and a two-shock model). The CPM path is bit-identical.
+- **`rwmh_cpm()` failed on the TPF likelihood with mutation steps** (the
+  default `n_mh = 1`) with "non-conformable arrays" since the mutation buffer
+  was added (0.8.1): its AR(1) refresh assumed every buffer has N columns.
+  It now uses each buffer's own width.
+
+# dynhr 0.9.4.83
+
+**Review fixes** (2026-11-30).
+
+- **`profile_ci()` reported an interval for an undefined profile.** A
+  non-finite objective is mapped to a finite optimizer penalty, and the
+  negated penalty was taken as the profile value: an objective that is
+  `-Inf` everywhere returned a profile of `-1e10` at every grid point and the
+  whole grid as the interval. The objective is now re-evaluated at each
+  candidate optimum; a grid point with no finite optimum has profile `-Inf`,
+  and a grid with none at all is an error. `n_seeds_tried` now counts the
+  prior draws screened (it repeated `n_seeds_feasible`).
+- **`sbc_uniformity_test()` mean-rank z** uses the discrete-uniform variance
+  of `rank / L`, `(L + 2) / (12 L)`, instead of the continuous `1 / 12`. The
+  old value inflated `|z|` by `sqrt((L + 2) / L)` -- `sqrt(3)` at `L = 1`,
+  where perfectly calibrated ranks could read "miscalibrated". At the usual
+  `L` in the hundreds the change is below 1%.
+- **Parallel SMC (`run_smc_mirai()`)** returns the per-particle
+  `log_sysprior` like the serial sampler (it was `NULL`; the target always
+  included the system prior), and no longer fails on a one-parameter model.
+- **TPF `max_stages_u`** is documented as the capacity of the CPM
+  mutation-noise buffer, not a tempering cutoff (tempering runs up to 200
+  adaptive stages); the `u_mut_exhausted` warning says the fresh draws matter
+  only for CPM.
+
 # dynhr 0.9.4.81
 
 **Public release: everything since 0.9.4.64** (the 0.9.4.65 - 0.9.4.81

@@ -132,6 +132,8 @@
 ## block directly, row by row: the same values, kept as the reference the
 ## planned path is tested against.
 .get_shock_cov <- function(model, exo_names, params, use_plan = TRUE) {
+  ## with the values steady_state_model computes, not their placeholders
+  params <- .shock_params(model, params)
   if (use_plan && !is.null(params)) {
     plan <- .shock_cov_plan(model$shocks, exo_names)
     if (!is.null(plan)) {
@@ -501,6 +503,7 @@
 ##   shocks-block expression is outside what D() handles exactly.
 ## @noRd
 .shock_cov_deriv_plan <- function(model, exo_names, params, wrt) {
+  if (.ssm_feeds_sigma_e(model)) return(NULL)
   ## Evaluating Sigma_e once at the reference point parses (and allowlist-
   ## checks) every reachable expression into the shared .dynhr_expr_cache; a
   ## text that is not in the cache afterwards was never parseable there, and
@@ -1039,17 +1042,12 @@ apply_theta_to_params <- function(model, theta, params = NULL) {
   if (!is.null(ss_result$growth)) dr$growth <- ss_result$growth
 
   ## Stationarity guard identical to make_log_posterior's gaussian path.
-  ns <- length(dr$state_idx)
-  ev <- dr$eigenvalues
-  spectral_radius <- if (!is.null(ev) && length(ev) >= ns)
-    max(Mod(ev[seq_len(ns)]))
-  else
-    max(Mod(eigen(dr$ghx[dr$state_idx, , drop = FALSE],
-                  only.values = TRUE)$values))
+  spectral_radius <- .posterior_spectral_radius(dr)
   init_in_force <- if (identical(lik_init, "auto"))
     (if (spectral_radius > 1 - 1e-6) "diffuse" else "stationary")
   else lik_init
-  if (spectral_radius >= 1 && identical(init_in_force, "stationary")) {
+  if (spectral_radius >= 1 - .UNIT_ROOT_MARGIN &&
+      identical(init_in_force, "stationary")) {
     return(NULL)
   }
 
@@ -1105,6 +1103,61 @@ apply_theta_to_params <- function(model, theta, params = NULL) {
               "\"copf\") for mcp constraints).",
               class = "dynhr_warning_mod_blocks_ignored")
   invisible(miss)
+}
+
+## theta is applied to every regime (the convention at the ms_struct branch of
+## make_log_posterior()), so a regime's own value of an ESTIMATED parameter is
+## replaced and that parameter does not switch. Say so once, when the target is
+## built.
+.warn_ms_estimated_switching <- function(model, prior_spec, pbr) {
+  if (!NROW(prior_spec)) return(invisible(NULL))
+  differs <- function(x) Filter(function(nm)
+    length(unique(lapply(x, function(p) unname(p[nm])))) > 1L,
+    unique(unlist(lapply(x, names))))
+  ## (any one theta: a replaced name ends up equal across regimes)
+  theta <- stats::setNames(rep(0.5, nrow(prior_spec)), prior_spec$name)
+  applied <- lapply(pbr, function(p) .apply_theta_to_params(model, theta, p))
+  lost <- setdiff(differs(pbr), differs(applied))
+  if (length(lost))
+    .dynhr_warn(
+      "make_log_posterior: ms_struct_spec gives ", paste(lost, collapse = ", "),
+      " a different value in each regime, but it is also estimated. Every ",
+      "draw replaces all regimes' values, so it does NOT switch. To keep it ",
+      "switching, take it out of estimated_params (or the prior).",
+      class = "dynhr_warning_ms_estimated_switching")
+  invisible(NULL)
+}
+
+## The PSKF factories' system-prior contract: a system_prior_spec(), or a list
+## of function(dr, params).
+.pskf_system_priors_ok <- function(x)
+  is.null(x) || inherits(x, "system_prior_spec") ||
+    (is.list(x) && all(vapply(x, is.function, logical(1))))
+
+## Keys of tpf_options / obc_options read by the sampler stage's loglik-SD
+## preflight (.est_pmcmc_preflight()), not by the filter.
+.tpf_preflight_keys <- c("pmcmc_preflight_K", "pmcmc_preflight_skip")
+
+## obc_options -> the particle-filter factory's arguments. n_particles and
+## N_particles are spellings of N; a key the factory does not take is an error.
+.obc_options_args <- function(opts, where) {
+  if (!length(opts)) return(list())
+  bad <- function(...)
+    .dynhr_abort(where, ...,
+                 class = c("dynhr_error_unknown_argument",
+                           "dynhr_error_spec_invalid"))
+  nm <- names(opts)
+  if (is.null(nm) || any(!nzchar(nm))) bad(": every entry must be named.")
+  nm[nm %in% c("n_particles", "N_particles")] <- "N"
+  if (anyDuplicated(nm)) bad(": the particle count (or a key) is set twice.")
+  names(opts) <- nm
+  ok <- c("specs", "N", "proposal", "regime_guess", "seed")
+  off <- setdiff(nm, c(ok, .tpf_preflight_keys))
+  if (length(off))
+    bad(" has ", paste0("`", off, "`", collapse = ", "), ", which the ",
+        "particle filter does not take; it takes ",
+        paste(c(ok, .tpf_preflight_keys), collapse = ", "), ".")
+  opts[intersect(nm, ok)]
 }
 
 ## The `...` names make_log_posterior() forwards, per likelihood. Every other branch ignores `...`, so an argument meant for
@@ -1211,6 +1264,11 @@ apply_theta_to_params <- function(model, theta, params = NULL) {
       where, ": `lik_init` must be one of ",
       paste0("\"", .LIK_INIT_CHOICES, "\"", collapse = ", "), ".",
       class = "dynhr_error_bad_argument")
+  if (identical(likelihood, "student_t") && identical(lik_init, "diffuse"))
+    .dynhr_abort(
+      where, ": likelihood = \"student_t\" has no exact-diffuse ",
+      "initialisation. Use lik_init = \"auto\" or \"kappa\" for a model with ",
+      "unit roots.", class = "dynhr_error_inapplicable_argument")
   if (!identical(lik_init, "fixed_unknown")) return(invisible(NULL))
   why <- c(if (!identical(likelihood, "gaussian"))
              paste0("likelihood = \"", likelihood, "\""),
@@ -1268,7 +1326,9 @@ apply_theta_to_params <- function(model, theta, params = NULL) {
 ## (dynhr_warning_inapplicable_argument). Values are the RESOLVED ones (after
 ## a ctx is unpacked), so a formal at its default never warns.
 .mlp_check_arguments <- function(likelihood, dot_names, freq_band,
-                                 pruned_order, student_df, lik_init) {
+                                 pruned_order, student_df, lik_init,
+                                 infeasible_penalty = NULL,
+                                 singular_obs = "reject") {
   by_lik <- .mlp_dots_by_likelihood()
   ## `verbose` is the package-wide convention (~300 signatures take it); the
   ## constructor has nothing to report, so it is accepted and ignored.
@@ -1297,13 +1357,19 @@ apply_theta_to_params <- function(model, theta, params = NULL) {
   if (!likelihood %in% c("gaussian", "student_t") && !is.null(lik_init) &&
         !identical(lik_init, "auto"))
     inapplicable <- c(inapplicable, "lik_init")
+  if (!identical(likelihood, "gaussian") && !is.null(infeasible_penalty))
+    inapplicable <- c(inapplicable, "infeasible_penalty")
+  if (!identical(likelihood, "gaussian") && identical(singular_obs, "skip"))
+    inapplicable <- c(inapplicable, "singular_obs")
   for (a in inapplicable) {
     takes <- names(by_lik)[vapply(by_lik, function(v) a %in% v, logical(1))]
     if (!length(takes))
       takes <- switch(a, freq_band = "whittle",
                       pruned_order = c("pruned", "tpf"),
                       student_df = "student_t",
-                      lik_init = c("gaussian", "student_t"))
+                      lik_init = c("gaussian", "student_t"),
+                      infeasible_penalty = "gaussian",
+                      singular_obs = "gaussian")
     .dynhr_warn(
       "make_log_posterior: `", a, "` does not apply to likelihood = \"",
       likelihood, "\" and is ignored (it is used by likelihood = ",
@@ -1613,7 +1679,30 @@ make_log_posterior <- function(model, data, prior_spec, obs_vars = NULL,
   ## apply to this likelihood warns (it used to be dropped silently).
   .mlp_check_arguments(likelihood, ...names(), freq_band = freq_band,
                        pruned_order = pruned_order, student_df = student_df,
-                       lik_init = lik_init)
+                       lik_init = lik_init,
+                       infeasible_penalty = infeasible_penalty,
+                       singular_obs = singular_obs)
+
+  ## The particle filters and the SV filter build their own closure: they take
+  ## neither a system prior nor per-period measurement-error variances. They
+  ## used to evaluate the posterior without them (review 2026-12-22 V4).
+  if (likelihood %in% c("ppf", "copf", "sv_rbpf")) {
+    dropped <- c(if (!is.null(system_priors)) "system_priors",
+                 if (!is.null(me_extra)) "me_extra (filter_tunes)")
+    if (length(dropped))
+      .dynhr_abort(
+        "make_log_posterior: likelihood = \"", likelihood, "\" does not ",
+        "implement ", paste(dropped, collapse = " or "), "; it would evaluate ",
+        "the posterior without ",
+        if (length(dropped) > 1L) "them" else "it", ".",
+        class = "dynhr_error_inapplicable_argument")
+  }
+
+  if (identical(likelihood, "pskf") && !.pskf_system_priors_ok(system_priors))
+    .dynhr_abort(
+      "make_log_posterior: likelihood = \"pskf\" takes `system_priors` as a ",
+      "system_prior_spec() or a list of function(dr, params).",
+      class = "dynhr_error_inapplicable_argument")
 
   ## A forced Kalman recursion: validated against the likelihood, the model's
   ## data and the other filter arguments at BUILD time, not per draw.
@@ -1830,6 +1919,8 @@ make_log_posterior <- function(model, data, prior_spec, obs_vars = NULL,
       dots <- list(...)
       modifyList(ctx$tpf_options, dots)
     } else list(...)
+    ## (read by the sampler stage's preflight, not by the filter)
+    tpf_extra_args[.tpf_preflight_keys] <- NULL
     ## Order routing: pruned_order (ctx or argument) selects the pruned
     ## state-space order the TPF particles live on, exactly as it does for
     ## likelihood = "pruned".  An explicit `order` in tpf_options/... wins.
@@ -1949,6 +2040,11 @@ make_log_posterior <- function(model, data, prior_spec, obs_vars = NULL,
     dots      <- list(...)
     ppf_allow <- c("specs", "N", "proposal", "regime_guess", "seed")
     ppf_extra <- dots[intersect(names(dots), ppf_allow)]
+    ## ctx$obc_options; an explicit argument in ... wins
+    if (!is.null(ctx) && length(ctx$obc_options))
+      ppf_extra <- modifyList(
+        .obc_options_args(ctx$obc_options, "make_log_posterior: ctx$obc_options"),
+        ppf_extra)
     ## likelihood == "copf" selects the conditionally-optimal proposal unless
     ## the caller already named one explicitly in ... .
     if (is.null(ppf_extra$proposal) && likelihood == "copf")
@@ -2080,6 +2176,9 @@ make_log_posterior <- function(model, data, prior_spec, obs_vars = NULL,
     if (is.null(compiled$lead_lag_incidence) &&
         !is.null(compiled$model$lead_lag_incidence))
       compiled$lead_lag_incidence <- compiled$model$lead_lag_incidence
+
+    .warn_ms_estimated_switching(model, prior_spec,
+                                 ms_struct_spec_ctx$params_by_regime)
 
     sys_cache_ms <- cache_system_structure(compiled)
     ms_ss_warm   <- NULL            # per-draw ss warm-start (regime 1 only; others follow)
@@ -2267,7 +2366,8 @@ make_log_posterior <- function(model, data, prior_spec, obs_vars = NULL,
     init_in_force <- if (identical(lik_init, "auto"))
       (if (spectral_radius > 1 - 1e-6) "diffuse" else "stationary")
     else lik_init
-    if (spectral_radius >= 1 && identical(init_in_force, "stationary")) {
+    if (spectral_radius >= 1 - .UNIT_ROOT_MARGIN &&
+      identical(init_in_force, "stationary")) {
       if (is.null(.penalty_cfg)) return(NULL)
       ## Penalty mode: violation = how far the spectral radius exceeds 1.
       ## Continuous across the feasibility boundary (zero exactly at

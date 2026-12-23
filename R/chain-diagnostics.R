@@ -18,6 +18,10 @@
 #' @noRd
 .cd_as_array <- function(draws) {
   if (is.array(draws) && length(dim(draws)) == 3L) return(draws)
+  ## DIME draws (labelled rows): one chain per walker
+  if (is.matrix(draws)) draws <- .dime_walker_chains(draws) %||% draws
+  else if (is.list(draws) && !is.data.frame(draws))
+    draws <- .split_dime_chains(draws)
   if (is.list(draws) && !is.data.frame(draws)) {
     mats <- lapply(draws, function(m) as.matrix(m))
     ni <- nrow(mats[[1L]]); np <- ncol(mats[[1L]])
@@ -71,6 +75,10 @@
 #'   (iterations x parameters, one chain); a 3-D array \code{[iterations,
 #'   chains, parameters]}; or a list of per-chain matrices (each iterations x
 #'   parameters, identical column names). Column names become parameter names.
+#'   A DIME draw matrix (\code{$chain} of \code{\link{dime}}, thinned or not)
+#'   is split into one chain per walker. The walkers interact, so they are not
+#'   independent runs: \code{rhat} compares walkers, and the ESS is an
+#'   approximation.
 #' @param split Logical (default \code{TRUE}); if \code{TRUE} each chain is
 #'   split in half before the Rhat/ESS computation (split-Rhat, which also
 #'   detects within-chain non-stationarity a plain Rhat misses).

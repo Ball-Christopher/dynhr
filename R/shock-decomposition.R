@@ -250,13 +250,11 @@ realtime_decomposition <- function(model, dr, data, obs_vars, vintages,
                                    Q = NULL, verbose = FALSE) {
 
   if (is.data.frame(data)) data <- as.matrix(data)
-  if (!is.matrix(data)) data <- as.matrix(data)
+  ## A wider table is fine when it names every observable; anything else goes
+  ## through the one orientation / naming rule, as in kalman_smoother().
   if (!is.null(colnames(data)) && all(obs_vars %in% colnames(data)))
     data <- data[, obs_vars, drop = FALSE]
-  if (ncol(data) != length(obs_vars))
-    stop(sprintf(
-      "realtime_decomposition: data has %d column(s) but obs_vars names %d.",
-      ncol(data), length(obs_vars)), call. = FALSE)
+  data <- .kf_time_in(data, obs_vars, "data", "realtime_decomposition")
 
   n_T <- nrow(data)
   vintages <- as.integer(vintages)

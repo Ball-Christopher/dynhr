@@ -104,6 +104,9 @@
 #' @param n_support Number of uniform Monte Carlo points in the ellipsoid used
 #'   to estimate the in-support fraction (default 20000). Only used when a
 #'   finite bound or \code{in_support} is given.
+#' @param seed Seed for those uniform points (default 1), so repeated calls
+#'   give the same number; the caller's RNG stream is restored on exit.
+#'   \code{NULL} draws from the current stream instead.
 #'
 #' @section Support correction:
 #' The reciprocal identity above holds with \eqn{\text{Vol}(A \cap S)} in
@@ -180,7 +183,8 @@ thames_mdd <- function(draws,
                        lower     = NULL,
                        upper     = NULL,
                        in_support = NULL,
-                       n_support = 20000L) {
+                       n_support = 20000L,
+                       seed      = 1L) {
 
   se_method <- match.arg(se_method)
 
@@ -236,6 +240,9 @@ thames_mdd <- function(draws,
   use_support <- any(is.finite(sup_lo)) || any(is.finite(sup_hi)) ||
                  !is.null(in_support)
   n_support <- as.integer(n_support)
+  ## The support fraction is the only random step: seeded, so one set of draws
+  ## gives one number, and the caller's RNG stream is restored on exit.
+  if (use_support && !is.null(seed)) .local_seed(seed)
   if (use_support && (length(n_support) != 1L || is.na(n_support) ||
                       n_support < 100L))
     .dynhr_abort("thames_mdd: `n_support` must be an integer >= 100.",

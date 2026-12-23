@@ -50,6 +50,7 @@
 .get_shock_stderr <- function(model, exo_names, params = NULL) {
   stderr <- setNames(rep(0, length(exo_names)), exo_names)
   if (is.null(params)) params <- model$param_values
+  params <- .shock_params(model, params)
 
   ## Eval environment from parameters, built lazily: models whose shocks are
   ## all resolved by Priority 0 (estimated shock-named params) or have no
@@ -339,6 +340,7 @@
 .get_shock_skewness <- function(model, exo_names, params = NULL) {
   alpha <- setNames(rep(0, length(exo_names)), exo_names)
   if (is.null(params)) params <- model$param_values
+  params <- .shock_params(model, params)
 
   penv <- NULL
   get_penv <- function() {
@@ -619,25 +621,8 @@ simulate_model <- function(dr, n_periods = 200L, shocks = NULL,
   ## Supplied shocks: validated (and matched by name) BEFORE the order
   ## dispatch so the order-2 / order-3 simulators get the same contract.
   exo <- dr$exo_names
-  if (!is.null(shocks)) {
-    if (!is.matrix(shocks) || !is.numeric(shocks))
-      stop("simulate_model: shocks must be a numeric matrix with n_periods + ",
-           "burn_in rows and one column per exogenous shock.", call. = FALSE)
-    if (ncol(shocks) != length(exo))
-      stop(sprintf("simulate_model: supplied shocks has %d columns; the model has %d shocks (%s).",
-                   ncol(shocks), length(exo), paste(exo, collapse = ", ")), call. = FALSE)
-    if (!is.null(colnames(shocks))) {
-      if (anyDuplicated(colnames(shocks)) || !setequal(colnames(shocks), exo))
-        stop("simulate_model: shocks column names (", paste(colnames(shocks), collapse = ", "),
-             ") do not match the model's exogenous names (", paste(exo, collapse = ", "),
-             ").", call. = FALSE)
-      shocks <- shocks[, exo, drop = FALSE]
-    }
-    if (nrow(shocks) != n_periods + burn_in)
-      stop(sprintf(paste0("simulate_model: supplied shocks has %d rows; needs ",
-                          "n_periods + burn_in = %d rows, or pass burn_in = 0."),
-                   nrow(shocks), n_periods + burn_in), call. = FALSE)
-  }
+  if (!is.null(shocks))
+    shocks <- .sim_shocks(shocks, exo, n_periods + burn_in, "simulate_model")
 
   ## Native-order dispatch (DR3 inherits DR2, so test DR3 first).
   if (!isTRUE(linear)) {
@@ -732,12 +717,7 @@ simulate_model <- function(dr, n_periods = 200L, shocks = NULL,
   ## path on a custom starting state -- only the state_idx entries matter, the
   ## rest of y is overwritten in period 1.  Pair with burn_in = 0 to keep the
   ## initial state from being washed out.
-  y <- rep(0, n_endo)
-  if (!is.null(init_state)) {
-    idx <- match(names(init_state), endo)
-    ok  <- !is.na(idx)
-    if (any(ok)) y[idx[ok]] <- as.numeric(init_state)[ok]
-  }
+  y <- .init_state_dev(init_state, endo, "simulate_model")
   for (t in seq_len(total_periods)) {
     e <- shocks[t, ]
     y_state <- y[state_idx]
@@ -756,6 +736,37 @@ simulate_model <- function(dr, n_periods = 200L, shocks = NULL,
 
   attr(sim, "levels") <- sim_levels
   sim
+}
+
+
+## Supplied shocks of the three simulators: (n_periods + burn_in) x shocks,
+## rows = periods, columns matched by name (.orient_time_matrix()).
+## @noRd
+.sim_shocks <- function(shocks, exo, n_total, caller) {
+  n <- length(exo)
+  if (!is.null(dim(shocks)) && ncol(shocks) != n && nrow(shocks) != n)
+    .dynhr_abort(caller, ": supplied `shocks` has ", ncol(shocks),
+                 " columns; the model has ", n, " shocks (",
+                 paste(exo, collapse = ", "), ").",
+                 class = "dynhr_error_orientation")
+  shocks <- .orient_time_matrix(shocks, exo, "shocks", caller)
+  if (nrow(shocks) != n_total)
+    .dynhr_abort(caller, ": supplied `shocks` has ", nrow(shocks),
+                 " rows; needs n_periods + burn_in = ", n_total,
+                 " rows, or pass burn_in = 0.",
+                 class = "dynhr_error_orientation")
+  shocks
+}
+
+
+## `init_state` as a deviation for every endogenous variable: named entries are
+## matched by name (those left out are 0), an unnamed vector needs one per
+## variable.  An unknown name used to be dropped silently.
+## @noRd
+.init_state_dev <- function(init_state, endo, caller) {
+  if (!length(init_state)) return(numeric(length(endo)))
+  unname(unlist(.match_by_name(init_state, endo, "init_state", caller,
+                               fill = 0)))
 }
 
 
@@ -1172,7 +1183,7 @@ conditional_variance_decomposition <- function(dr, model,
 
   ## Unit-root detection (reuse same logic as compute_moments)
   nonstat_tol <- getOption("dynhr.unit_root_tol", 1e-6)
-  ev <- eigen(ghx_state, only.values = TRUE)$values
+  ev <- if (n_state > 0L) eigen(ghx_state, only.values = TRUE)$values else complex(0)
   has_unit_root <- any(Mod(ev) >= 1 - nonstat_tol)
   dec <- if (has_unit_root) .modal_decomp(ghx_state, nonstat_tol) else NULL
 
@@ -1820,10 +1831,14 @@ stoch_simul <- function(model, compiled = NULL, ss = NULL, params = NULL,
   }
 
   ## Steady state
+  solved_params <- if (inherits(ss, "dynhr_steady")) ss$params
+  ss_in <- ss   # what solve_perturbation() is handed
   if (is.null(ss)) {
     if (verbose) .dynhr_cat("Computing steady state...\n")
     ss_result <- solve_steady_state(model, compiled, params, verbose = verbose)
     ss <- ss_result$ss
+    solved_params <- ss_result$params
+    ss_in <- if (isTRUE(ss_result$converged)) ss_result else ss
   } else {
     ## L31: catch the positional-arg trap stoch_simul(model, compiled, params, .)
     ## where `params` lands in the `ss` slot — a valid steady state is named over
@@ -1843,7 +1858,9 @@ stoch_simul <- function(model, compiled = NULL, ss = NULL, params = NULL,
   ## First-order perturbation
   if (order != 1L) stop("Only order=1 perturbation is supported")
   if (verbose) .dynhr_cat("Solving first-order perturbation...\n")
-  dr <- solve_perturbation(model, compiled, ss, params, verbose = verbose)
+  ## Parameters assigned by steady_state_model also drive the IRFs and moments
+  params <- .params_at_ss(model, params, solved_params)
+  dr <- solve_perturbation(model, compiled, ss_in, params, verbose = verbose)
 
   ## Print eigenvalues
   if (verbose) {

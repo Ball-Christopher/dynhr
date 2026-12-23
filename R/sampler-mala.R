@@ -403,6 +403,7 @@ dynhr_mala <- function(
   n_accept  <- 0L
   t_start   <- Sys.time()
   m_start   <- 2L
+  stored_only <- FALSE   # resume that asks for no new iterations
 
   # Cache metric at current theta (avoid re-evaluation when rejected)
   met_curr <- .metric_at(theta)
@@ -437,9 +438,12 @@ dynhr_mala <- function(
     da_m          <- st$da_m
     n_accept      <- st$n_accept
     n_warmup      <- st$n_warmup    # original warmup fixes which rows are retained
+    n_total       <- n_draws + n_warmup
+    length(accepted) <- n_total
     m_start       <- st$n_done + 1L
     met_curr      <- if (!is.null(st$met_curr)) st$met_curr else .metric_at(theta)
-    .ckpt_truncate(ckpt_paths, st$n_done, d)
+    n_done        <- st$n_done
+    stored_only   <- .ckpt_resume_history(ckpt_paths, n_done, n_total, d)
     assign(".Random.seed", st$rng, envir = .GlobalEnv)
   } else {
     # ---- Fresh run: record draw 1 (to the streaming buffer or in-RAM chain).
@@ -456,7 +460,7 @@ dynhr_mala <- function(
     accepted[1] <- TRUE
   }
 
-  for (m in m_start:n_total) {
+  for (m in seq_len(max(0L, n_total - m_start + 1L)) + m_start - 1L) {
     # ---- Metric at current theta ----------------------------------------
     G_curr        <- met_curr$G
     G_inv_curr    <- met_curr$G_inv
@@ -644,9 +648,10 @@ dynhr_mala <- function(
     # Materialise the full chain from the streamed files for the return value.
     # checkpoint$return_chain = FALSE skips this for very long runs (draws
     # remain on disk; read them with .ckpt_read_draws() or resume to extend).
-    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp)
+    logpost_trace <- .ckpt_read_lp(ckpt_paths$lp, n_total, head = stored_only)
     chain <- if (isFALSE(checkpoint$return_chain)) NULL else
-      .ckpt_read_draws(ckpt_paths$draws, d, par_names)
+      .ckpt_read_draws(ckpt_paths$draws, d, par_names, n_total,
+                       head = stored_only)
   }
 
   post_chain   <- if (is.null(chain)) NULL else
@@ -658,7 +663,8 @@ dynhr_mala <- function(
     full_chain      = chain,
     logpost_trace   = logpost_trace,
     post_logpost    = post_logpost,
-    acceptance_rate = n_accept / (n_total - 1),
+    ## n_accept covers every iteration run, including stored ones not returned
+    acceptance_rate = n_accept / (max(n_total, m_start - 1L) - 1),
     step_size       = eps,
     n_draws         = as.integer(n_draws),
     n_burn          = as.integer(n_warmup),

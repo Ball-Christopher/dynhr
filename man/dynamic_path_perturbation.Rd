@@ -72,17 +72,21 @@ a zero-shock (deterministic) path.}
     an (n_nodes x n_shock) matrix of shock vectors and \code{weights} is a
     length-n_nodes vector summing to 1.}
 }
-Requires \code{Sigma_e} when \code{quadrature} is not a pre-built rule.
+Requires \code{Sigma_e} (for a pre-built rule the nodes are the model's
+shocks, in \code{dr$exo_names} order) and \code{dr$ghu}: the expectation
+is over next period's model shocks, which enter next period's variables
+through \code{ghu}; \code{ETA} plays no part in it.
 ACCURACY NOTE: the stochastic version integrates the FIRST-ORDER local
 policy over the shock nodes, so it captures the model's f-nonlinearity
 \eqn{O(\sigma^2)} risk term but NOT the second-order policy-curvature
-(\code{ghxx}/\code{ghuu}) part of the full risk correction.  Its
-steady-state risk adjustment has the correct sign but is only a partial
-fraction of the order-2 \code{ghss} correction (~1/3 in tests); full
-second-order risk accuracy requires a second-order local policy in the
-backward sweep (a future increment).}
+(\code{ghxx}/\code{ghuu}) part of the full risk correction: it can be
+well away from the order-2 \code{ghss} correction.  Full second-order
+risk accuracy requires a second-order local policy in the backward sweep
+(a future increment).  The steady-state risk adjustment is found by the
+backward sweep, so it needs a long enough \code{n_aux}.}
 
-\item{Sigma_e}{Shock covariance matrix (n_shock x n_shock).  Required
+\item{Sigma_e}{Covariance matrix of the model's shocks (n_exo x n_exo;
+dimnames, when given, are matched to \code{dr$exo_names}).  Required
 when \code{quadrature} is non-NULL.  Typical usage:
 \code{Sigma_e = diag(dr$se_estim^2)} or \code{Sigma_e = dr$Sigma_e}.}
 }

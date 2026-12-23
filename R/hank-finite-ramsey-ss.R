@@ -30,6 +30,20 @@
 ## --------------------------------------------------------------------------
 
 
+## Tools built on the untaxed household and firm problem would silently drop a
+## capital tax carried by `ks` (a hank_ks_taxed object).
+#' @noRd
+.hank_refuse_tax <- function(ks, caller) {
+  if (!is.null(ks$tau) && any(ks$tau != 0))
+    .dynhr_abort(caller, "(): `ks` carries a capital tax (tau = ",
+                 format(ks$tau), "), which this function would drop. It ",
+                 "works on the untaxed economy only; for the taxed one use ",
+                 "hank_ks_taxed_coarse_anchored() or hank_finite_mod(",
+                 "instrument = \"captax\").",
+                 class = "dynhr_error_invalid_argument")
+}
+
+
 #' Taxed household block at fixed (tau, r, w)
 #'
 #' Solves the household EGM problem under a linear capital tax \code{tau} with
@@ -126,6 +140,7 @@
 #' @export
 hank_ks_taxed_steady <- function(a_grid, Pi, e, beta, eis, alpha, delta,
                                  tau = 0, Z = 1, r_bracket = NULL) {
+  .hank_check_unit_labour(Pi, e, "hank_ks_taxed_steady")
   K_of_r <- function(r) ((r + delta) / (alpha * Z))^(1 / (alpha - 1))
   w_of_r <- function(r) (1 - alpha) * Z * K_of_r(r)^alpha
   A_of_r <- function(r) {

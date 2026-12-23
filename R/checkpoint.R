@@ -51,24 +51,54 @@
 }
 
 ## Read all streamed draws back as an (N x P) matrix (N inferred from file size).
-.ckpt_read_draws <- function(path, n_par, par_names = NULL) {
-  if (!file.exists(path) || file.size(path) == 0)
+.ckpt_read_draws <- function(path, n_par, par_names = NULL,
+                             n_expected = NULL, head = FALSE) {
+  if (!file.exists(path) || file.size(path) == 0) {
+    .ckpt_check_rows(0L, n_expected, path)
     return(matrix(numeric(0), 0L, n_par, dimnames = list(NULL, par_names)))
+  }
   n <- as.integer(file.size(path) %/% 8L)
+  if (n %% n_par != 0L)
+    .dynhr_abort("checkpoint: '", path, "' holds ", n, " double(s), not a ",
+                 "whole number of ", n_par, "-parameter rows.",
+                 class = "dynhr_error_checkpoint_incomplete")
+  ## head = TRUE: a resume that runs no iterations reads the FIRST n_expected
+  ## rows and leaves the rest of the file alone.
+  if (head && n %/% n_par >= n_expected) n <- as.integer(n_expected * n_par)
+  .ckpt_check_rows(n %/% n_par, n_expected, path)
   v <- readBin(path, "double", n = n, size = 8L, endian = "little")
   matrix(v, ncol = n_par, byrow = TRUE, dimnames = list(NULL, par_names))
 }
 
-.ckpt_read_lp <- function(path) {
-  if (!file.exists(path) || file.size(path) == 0) return(numeric(0))
-  readBin(path, "double", n = as.integer(file.size(path) %/% 8L),
-          size = 8L, endian = "little")
+.ckpt_read_lp <- function(path, n_expected = NULL, head = FALSE) {
+  v <- if (!file.exists(path) || file.size(path) == 0) numeric(0) else
+    readBin(path, "double", n = as.integer(file.size(path) %/% 8L),
+            size = 8L, endian = "little")
+  if (head && length(v) >= n_expected) v <- v[seq_len(n_expected)]
+  .ckpt_check_rows(length(v), n_expected, path)
+  v
+}
+
+## Post-read alignment: a streamed history must hold exactly the rows the run
+## recorded, or the draw / density pairing is shifted.
+.ckpt_check_rows <- function(n_have, n_expected, path) {
+  if (is.null(n_expected) || n_have == n_expected) return(invisible(TRUE))
+  .dynhr_abort("checkpoint: '", path, "' holds ", n_have, " row(s) but the ",
+               "run recorded ", format(n_expected, scientific = FALSE),
+               "; the streamed draws and log densities are misaligned.",
+               class = "dynhr_error_checkpoint_incomplete")
 }
 
 ## Truncate the streamed draw/lp files back to exactly `n_done` rows. Used on
 ## resume to discard any partial flush written after the last saved state (so the
 ## draw count and the state always agree).
+##
+## Both streams must hold AT LEAST the committed `n_done` rows before either
+## is touched: a missing or short file (partial copy, truncated sync) is
+## refused with every file left unchanged. Appending to a short stream used to
+## shift every later log density against its draw.
 .ckpt_truncate <- function(paths, n_done, n_par) {
+  .ckpt_check_complete(paths, n_done, n_par)
   want_draws <- as.numeric(n_done) * n_par * 8
   want_lp    <- as.numeric(n_done) * 8
   if (file.exists(paths$draws) && file.size(paths$draws) > want_draws) {
@@ -80,6 +110,51 @@
     writeBin(v, paths$lp)
   }
   invisible(NULL)
+}
+
+## Refuse a resume whose streamed files hold fewer than the committed `n_done`
+## rows. Modifies nothing.
+.ckpt_check_complete <- function(paths, n_done, n_par) {
+  want_draws <- as.numeric(n_done) * n_par * 8
+  want_lp    <- as.numeric(n_done) * 8
+  have <- function(p) if (file.exists(p)) as.numeric(file.size(p)) else NA_real_
+  h_draws <- have(paths$draws); h_lp <- have(paths$lp)
+  short <- c(draws = want_draws > 0 && (is.na(h_draws) || h_draws < want_draws),
+             lp    = want_lp > 0    && (is.na(h_lp)    || h_lp    < want_lp))
+  if (any(short)) {
+    desc <- function(p, h, want)
+      sprintf("'%s' (%s bytes, need >= %.0f)", p,
+              if (is.na(h)) "missing" else format(h, scientific = FALSE), want)
+    msg <- c(if (short[["draws"]]) desc(paths$draws, h_draws, want_draws),
+             if (short[["lp"]])    desc(paths$lp, h_lp, want_lp))
+    .dynhr_abort("checkpoint resume: the saved state records ",
+                 format(n_done, scientific = FALSE), " completed iteration(s) ",
+                 "but the streamed history is incomplete: ",
+                 paste(msg, collapse = "; "), ". Nothing was modified. ",
+                 "Restore the complete checkpoint files, or start a fresh run ",
+                 "(resume = FALSE or a new checkpoint_dir).",
+                 class = "dynhr_error_checkpoint_incomplete")
+  }
+  invisible(NULL)
+}
+
+## Prepare the streamed files of a resumed run that asks for `n_keep` rows when
+## the saved state has committed `n_done`. More rows wanted: drop any partial
+## flush and continue. Otherwise there is nothing to run, so the files must stay
+## byte-identical: only completeness is checked, and TRUE is
+## returned so the caller reads the first `n_keep` rows.
+.ckpt_resume_history <- function(paths, n_done, n_keep, n_par) {
+  if (n_keep > n_done) {
+    .ckpt_truncate(paths, n_done, n_par)
+    return(FALSE)
+  }
+  .ckpt_check_complete(paths, n_done, n_par)
+  if (n_keep < n_done)
+    .dynhr_inform(sprintf(paste0(
+      "checkpoint resume: %.0f draw(s) are stored but only %.0f were asked ",
+      "for; returning the first %.0f. No sampling was done and the checkpoint ",
+      "files are unchanged."), n_done, n_keep, n_keep))
+  TRUE
 }
 
 ## Config fingerprint: the invariants a resume must match.

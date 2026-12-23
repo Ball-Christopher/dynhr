@@ -165,6 +165,14 @@ hank_cev <- function(V0, V1, block) {
 }
 
 
+## Asset position exposed to a change in r. With a borrowing wedge, r is the
+## rate on a >= 0 only: debt pays r_minus, which an r_path leaves unchanged
+## (as in .hank_block_step(), hence hank_value_transition()).
+.hank_r_exposure <- function(block, a) {
+  if (is.null(block$r_minus)) a else pmax(a, 0)
+}
+
+
 #' First-order per-cell welfare response to a transitory price path
 #'
 #' The FIRST-ORDER change in lifetime value \eqn{dV_0} induced by a transitory
@@ -208,7 +216,10 @@ hank_cev <- function(V0, V1, block) {
 #' @param block A \code{\link{hank_het_block}}.
 #' @param r_path,w_path Numeric length-\code{T_h} paths of the aggregate
 #'   return/wage LEVEL (not deviation).  Missing entries default to the
-#'   steady-state constant \code{block$r} / \code{block$w}.
+#'   steady-state constant \code{block$r} / \code{block$w}.  For a
+#'   borrowing-wedge block (\code{r_minus} set), \code{r_path} is the rate on
+#'   non-negative assets only; debt stays at \code{block$r_minus}, as in
+#'   \code{\link{hank_value_transition}}.
 #' @param T_h Integer horizon (default \code{max(length(r_path),
 #'   length(w_path))}; if both paths are \code{NULL}, defaults to 1).
 #'
@@ -243,11 +254,12 @@ hank_welfare_response <- function(block, r_path = NULL, w_path = NULL,
 
   dr <- r_path - block$r
   dw <- w_path - block$w
+  a_r <- .hank_r_exposure(block, a_cell)
 
   ## Per-period direct budget windfall, marginal-utility weighted.
   g <- vector("list", T_h)
   for (t in seq_len(T_h))
-    g[[t]] <- up_ss * (a_cell * dr[t] + e_cell * dw[t])
+    g[[t]] <- up_ss * (a_r * dr[t] + e_cell * dw[t])
 
   ## dV0 = sum_{p=0}^{T_h-1} beta^p Lambda^p g_{p+1}, by backward Horner
   ## recursion (tail = 0 beyond T_h, since the path is back at steady state).
@@ -312,7 +324,10 @@ hank_welfare_response <- function(block, r_path = NULL, w_path = NULL,
 #' @param block A \code{\link{hank_het_block}}.
 #' @param r_path,w_path Numeric length-\code{T_h} paths of the aggregate
 #'   return/wage LEVEL (not deviation).  Missing entries default to the
-#'   steady-state constant \code{block$r} / \code{block$w}.
+#'   steady-state constant \code{block$r} / \code{block$w}.  For a
+#'   borrowing-wedge block (\code{r_minus} set), \code{r_path} is the rate on
+#'   non-negative assets only; debt stays at \code{block$r_minus}, as in
+#'   \code{\link{hank_value_transition}}.
 #' @param T_h Integer horizon (default \code{max(length(r_path),
 #'   length(w_path))}; if both paths are \code{NULL}, defaults to 1).
 #'
@@ -351,12 +366,13 @@ hank_welfare_channels <- function(block, r_path = NULL, w_path = NULL,
 
   dr <- r_path - block$r
   dw <- w_path - block$w
+  a_r <- .hank_r_exposure(block, a_cell)
 
   ## Per-period direct budget windfall, split into its two additive pieces.
   g_r <- vector("list", T_h)
   g_w <- vector("list", T_h)
   for (t in seq_len(T_h)) {
-    g_r[[t]] <- up_ss * (a_cell * dr[t])
+    g_r[[t]] <- up_ss * (a_r * dr[t])
     g_w[[t]] <- up_ss * (e_cell * dw[t])
   }
 

@@ -117,7 +117,12 @@
   }
 
   to_int <- function(s) {
-    if (grepl("^-?[0-9]+$", s)) return(as.integer(s))
+    if (grepl("^-?[0-9]+$", s)) {
+      if (as.numeric(s) < 1)
+        .dynhr_abort(sprintf("%s: period '%s' is not a positive integer.",
+                             context, s), class = "dynhr_error_mod_syntax")
+      return(as.integer(s))
+    }
     if (is.null(.parse_dynare_date(s)))
       .dynhr_abort(sprintf("%s: could not parse date literal '%s'.",
                            context, s), class = "dynhr_error_mod_syntax")

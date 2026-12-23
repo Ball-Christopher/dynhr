@@ -23,6 +23,10 @@
 using Rcpp::List;
 using Rcpp::_;
 
+// The observables' half of the steady-state lock (kalman_ss.cpp).
+bool kf_lock_obs(const arma::mat& Pn, const arma::mat& P, const arma::mat& ZZ,
+                 const arma::mat& Ft, double ss_tol);
+
 // [[Rcpp::export]]
 List kalman_chandrasekhar_loop_cpp(const arma::mat& Y_minus_d,
                                    const arma::mat& ZZ,
@@ -88,7 +92,9 @@ List kalman_chandrasekhar_loop_cpp(const arma::mat& Y_minus_d,
     // Steady-state lock (1-based period t+1 > 1 in the R loop).
     dP = WM * W.t();
     P_ch += dP;
-    if (t > 0 && arma::abs(dP).max() < ss_tol * arma::abs(P_ch).max()) {
+    if (t > 0 && arma::abs(dP).max() < ss_tol * arma::abs(P_ch).max() &&
+        kf_lock_obs(dP, arma::zeros<arma::mat>(n_state, n_state), ZZ, F_mat,
+                    ss_tol)) {
       ss_step = static_cast<int>(t) + 1;
       const double ll_ss_const = ll_const - 0.5 * log_det_F;
       for (arma::uword u = t + 1; u < n_T; ++u) {

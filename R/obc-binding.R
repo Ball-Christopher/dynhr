@@ -402,6 +402,29 @@ obc_solve_binding <- function(sys, dr_slack, specs, obs_idx) {
   rules
 }
 
+#' The initial state of an OBC path, in state order
+#'
+#' NULL is the steady state (zero deviations).  A named vector is matched to the
+#' state variables by name; an unnamed one must have one entry per state.
+#' @noRd
+.obc_state0 <- function(ctx, state_init) {
+  if (is.null(state_init)) return(numeric(ctx$n_state))
+  .obc_match_state_init(state_init, ctx$endo_names[ctx$si], "state_init",
+                        "OBC path solver")
+}
+
+#' @noRd
+.obc_match_state_init <- function(x, state_names, arg, caller) {
+  x <- .match_by_name(x, state_names, arg, caller)
+  if (!is.numeric(x) || length(x) != length(state_names) ||
+      any(!is.finite(x)))
+    .dynhr_abort(caller, ": `", arg, "` must be a finite numeric vector with ",
+                 "one entry per state variable (",
+                 paste(state_names, collapse = ", "), ").",
+                 class = "dynhr_error_bad_argument")
+  as.numeric(x)
+}
+
 #' Forward simulation under time-varying rules
 #'
 #' Shocks are surprises: eps_t enters through the period-t rule only.
@@ -412,8 +435,7 @@ obc_solve_binding <- function(sys, dr_slack, specs, obs_idx) {
   paths  <- matrix(NA_real_, ctx$n_endo, n_T)
   states <- matrix(NA_real_, ctx$n_state, n_T)
   rownames(paths) <- ctx$endo_names
-  s <- if (!is.null(state_init) && length(state_init) == ctx$n_state)
-         as.numeric(state_init) else numeric(ctx$n_state)
+  s <- .obc_state0(ctx, state_init)
   for (t in seq_len(n_T)) {
     ru  <- if (t <= length(rules)) rules[[t]] else NULL
     eps <- shock_seq[, t]
@@ -479,8 +501,7 @@ obc_solve_binding <- function(sys, dr_slack, specs, obs_idx) {
   F0  <- ctx$F0[eq, , drop = FALSE]
   Fp  <- ctx$Fp[eq, , drop = FALSE]
   Fe  <- ctx$Fe[eq, , drop = FALSE]
-  s_prev <- if (!is.null(state_init) && length(state_init) == ctx$n_state)
-              as.numeric(state_init) else numeric(ctx$n_state)
+  s_prev <- .obc_state0(ctx, state_init)
   mag <- matrix(0, n_spec, n_T)
   for (t in seq_len(n_T)) {
     y_t <- sim$paths[, t]
@@ -574,8 +595,7 @@ obc_solve_binding <- function(sys, dr_slack, specs, obs_idx) {
   phi    <- matrix(0, ctx$n_spec, n_T)
   conv   <- TRUE
   n_iter <- 0L
-  s <- if (!is.null(state_init) && length(state_init) == ctx$n_state)
-         as.numeric(state_init) else numeric(ctx$n_state)
+  s <- .obc_state0(ctx, state_init)
   if (!is.null(init) && length(init) != n_T) init <- NULL
 
   expected <- NULL          # regime path expected by the previous re-solve

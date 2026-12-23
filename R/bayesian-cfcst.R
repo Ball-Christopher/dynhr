@@ -117,7 +117,21 @@ bayesian_conditional_forecast <- function(
 
   H         <- as.integer(horizon)
   par_names <- colnames(draws)
-  model_pars <- names(model$param_values)
+  ## every column must reach the model: a name apply_theta_to_params() does not
+  ## recognise would be ignored and the calibration used instead
+  exo <- model$varexo_names %||% character(0)
+  known <- vapply(par_names %||% character(0), function(nm) {
+    nm %in% names(model$param_values) || nm %in% exo ||
+      (!is.null(.corr_pair(nm)) && all(.corr_pair(nm) %in% exo)) ||
+      (!is.null(.skew_shock(nm)) && .skew_shock(nm) %in% exo)
+  }, logical(1))
+  if (is.null(par_names) || !all(known))
+    .dynhr_abort("bayesian_conditional_forecast: `draws` needs column names ",
+                 "that are model parameters, shocks (their std devs), ",
+                 "`corr a,b` or `skew a`",
+                 if (length(known)) paste0("; unknown: ",
+                   paste0("`", par_names[!known], "`", collapse = ", ")),
+                 ".", class = "dynhr_error_bad_argument")
 
   n_obs <- length(obs_vars)
 
@@ -134,13 +148,12 @@ bayesian_conditional_forecast <- function(
   m_work <- model  ## working copy
 
   for (ki in seq_len(n_use)) {
-    theta_k <- draws[draw_idx[ki], ]
+    theta_k <- stats::setNames(as.numeric(draws[draw_idx[ki], ]), par_names)
 
-    ## Update model parameters
-    pv <- m_work$param_values
-    for (nm in par_names) {
-      if (nm %in% model_pars) pv[[nm]] <- theta_k[[nm]]
-    }
+    ## Update model parameters, shock std devs, correlations and skewness
+    ## (from the calibration: the previous draw's steady_state_model values
+    ## must not carry over)
+    pv <- apply_theta_to_params(model, theta_k)
     m_work$param_values <- pv
 
     ## Re-solve at this draw
@@ -159,9 +172,13 @@ bayesian_conditional_forecast <- function(
       next
     }
 
+    ## steady_state_model parameters also set the forecast's shock covariance
+    pv <- .params_at_ss(model, pv, ss_k$params)
+    m_work$param_values <- pv
+
     dr_k <- tryCatch(
       suppressWarnings(
-        solve_perturbation(m_work, compiled, ss_k$values, pv, verbose = FALSE)
+        solve_perturbation(m_work, compiled, ss_k, pv, verbose = FALSE)
       ),
       error = function(e) .dynhr_reraise_bug(e, NULL)
     )

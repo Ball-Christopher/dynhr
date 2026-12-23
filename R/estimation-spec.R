@@ -1324,10 +1324,18 @@ update.dynhr_estimation_spec <- function(object, model = NULL, data = NULL,
 
 ## Data column names after the data_col_map renaming (NULL when unknown).
 .spec_data_columns <- function(spec) {
-  if (!is.null(spec$data$value)) return(colnames(spec$data$value))
+  if (!is.null(spec$data$value)) {
+    cols <- colnames(spec$data$value)
+    return(if (!is.null(cols))
+             .spec_apply_col_map(cols, spec$likelihood$data_col_map))
+  }
   if (is.null(spec$data$path)) return(NULL)
   cols <- names(utils::read.csv(spec$data$path, nrows = 1L))
-  map <- spec$likelihood$data_col_map
+  .spec_apply_col_map(cols, spec$likelihood$data_col_map)
+}
+
+## Rename data columns by likelihood$data_col_map (observable -> column).
+.spec_apply_col_map <- function(cols, map) {
   for (mod_nm in names(map)) {
     dat_nm <- map[[mod_nm]]
     if (dat_nm %in% cols && !(mod_nm %in% cols)) cols[cols == dat_nm] <- mod_nm
@@ -1822,6 +1830,7 @@ validate_spec <- function(spec) {
   if (is.null(spec$data$value) && is.null(spec$data$path))
     bad("no data: supply `data` (a matrix, data.frame or CSV path).")
   if (!length(spec$obs_vars)) bad("no observables (`obs_vars`).")
+  .spec_check_col_map(spec)
   cols <- .spec_data_columns(spec)
   if (!is.null(cols)) {
     miss <- setdiff(spec$obs_vars, cols)
@@ -1853,6 +1862,9 @@ validate_spec <- function(spec) {
   if (!obc_on && !identical(lik$obc_filter, "pkf"))
     bad("likelihood$obc_filter = \"", lik$obc_filter, "\" needs an OBC model.")
   eff_type <- if (obc_on) lik$obc_filter else lik$type
+
+  ## ---- likelihood options the evaluated likelihood would not use ----------
+  .spec_check_applicable(spec, obc_on, eff_type)
 
   ## ---- `extra` keys that shadow a typed field --------------
   sh <- .spec_extra_shadows(spec)
@@ -2127,6 +2139,171 @@ validate_spec <- function(spec) {
                 " has an effect only on an OBC model; this model has none.",
                 class = "dynhr_warning_spec_output_ignored")
   invisible(spec)
+}
+
+## ---------------------------------------------------------------------------
+## No likelihood option is ignored (review 2026-12-22 V1-V4). Every field of
+## likelihood_spec() that is set away from its default must be used by the
+## likelihood that is evaluated (`eff_type`: likelihood$type, or the OBC filter
+## of an OBC model); otherwise the spec is refused here. When adding a field or
+## a likelihood, add its rule: test-review-37-B.R walks every field.
+## ---------------------------------------------------------------------------
+
+.spec_check_col_map <- function(spec) {
+  map <- spec$likelihood$data_col_map
+  if (is.null(map)) return(invisible(NULL))
+  cols <- if (!is.null(spec$data$value)) colnames(spec$data$value)
+          else if (!is.null(spec$data$path))
+            names(utils::read.csv(spec$data$path, nrows = 1L))
+  bad <- function(...)
+    .dynhr_abort("validate_spec: likelihood$data_col_map ", ...,
+                 class = c("dynhr_error_spec_inapplicable",
+                           "dynhr_error_spec_invalid"))
+  extra <- setdiff(names(map), spec$obs_vars)
+  if (length(extra))
+    bad("names ", paste(extra, collapse = ", "), ", not an observable ",
+        "(obs_vars: ", paste(spec$obs_vars, collapse = ", "), ").")
+  for (nm in names(map)) {
+    from <- map[[nm]]
+    if (identical(from, nm)) next
+    if (!from %in% cols)
+      bad("maps ", nm, " to column \"", from, "\", which the data do not have.")
+    if (nm %in% cols)
+      bad("maps ", nm, " to column \"", from, "\", but the data also have a ",
+          "column \"", nm, "\": drop one of the two.")
+  }
+  invisible(NULL)
+}
+
+.spec_check_applicable <- function(spec, obc_on, eff_type) {
+  lik <- spec$likelihood
+  sch <- .spec_component_schema("likelihood")
+  set <- function(f) !identical(lik[[f]], sch[[f]]$default)
+  ms_struct <- !is.null(lik$ms_struct_spec)
+  ms <- ms_struct || !is.null(lik$ms_spec)
+  what <- if (obc_on) paste0("the OBC filter \"", eff_type, "\"")
+          else paste0("likelihood \"", eff_type, "\"")
+  if (ms) what <- paste0(what, " with Markov switching")
+  ## the complaint about field `f`, or nothing
+  need <- function(f, ok, why = paste0("is not used by ", what))
+    if (!ok && set(f)) paste0("likelihood$", f, " ", why, ".")
+  gaussian <- identical(eff_type, "gaussian")
+
+  probs <- c(
+    need("lik_init", eff_type %in% c("gaussian", "student_t")),
+    if (ms && lik$lik_init %in% c("diffuse", "fixed_unknown"))
+      paste0("likelihood$lik_init = \"", lik$lik_init,
+             "\" is not available with Markov switching."),
+    need("filter_method", gaussian && !ms),
+    need("singular_obs", gaussian && !ms),
+    need("freq_band", identical(eff_type, "whittle")),
+    need("pruned_order", eff_type %in% c("pruned", "tpf")),
+    need("student_df", identical(eff_type, "student_t")),
+    need("infeasible_penalty", gaussian && !ms_struct),
+    need("system_priors", !eff_type %in% c("pkf", "ppf", "copf", "sv_rbpf"),
+         paste0("is not implemented for ", what)),
+    ## PSKF also takes a bare list of function(dr, params)
+    if (identical(eff_type, "pskf"))
+      need("system_priors", .pskf_system_priors_ok(lik$system_priors),
+           paste0("must be a system_prior_spec() or a list of ",
+                  "function(dr, params) for ", what)),
+    need("ms_spec", gaussian && !obc_on),
+    need("ms_struct_spec", gaussian && !obc_on),
+    need("tpf_options", identical(eff_type, "tpf")),
+    need("obc_options", eff_type %in% c("ppf", "copf"),
+         paste0("applies to the ppf / copf particle filters only, not to ", what,
+                " (the pkf inner iterations are likelihood$obc_max_inner)")),
+    need("obc_max_inner", identical(eff_type, "pkf")),
+    need("stochastic_volatility",
+         identical(eff_type, "sv_rbpf") || isFALSE(lik$stochastic_volatility)))
+  if (!is.null(lik$sample_start) && is.null(lik$plan))
+    probs <- c(probs, paste0("likelihood$sample_start dates the periods of ",
+                             "likelihood$plan; there is no plan."))
+  if (identical(lik$gradient_policy, "analytic") &&
+      (ms || !eff_type %in% c("gaussian", "whittle", "cumulant", "pruned")))
+    probs <- c(probs, paste0("likelihood$gradient_policy = \"analytic\": ",
+                             "there is no analytic gradient for ", what, "."))
+  if (eff_type %in% c("ppf", "copf") && !all(lik$me_variance > 0))
+    probs <- c(probs, paste0("likelihood$me_variance must be > 0 for ", what, "."))
+
+  ## per-period measurement-error variances / shock scales (spec or .mod)
+  has_rows <- function(x, slot) {
+    df <- if (is.data.frame(x)) x else if (is.list(x)) x[[slot]]
+    is.data.frame(df) && nrow(df) > 0L
+  }
+  het <- if (isFALSE(lik$heteroskedastic_shocks)) FALSE else
+    !is.null(lik$plan) || !is.null(lik$heteroskedastic_shocks) ||
+    has_rows(spec$model$mod$heteroskedastic_shocks, "scales")
+  no_tunes <- c("whittle", "cumulant", "pruned", "pskf", "tpf", "student_t",
+                "pkf", "ppf", "copf", "sv_rbpf", "global_pf")
+  if (.spec_tunes_possible(spec) && (ms || eff_type %in% no_tunes))
+    probs <- c(probs, paste0("filter_tunes (likelihood$filter_tunes, $plan or ",
+                             "the .mod block) is not implemented for ", what,
+                             "; set likelihood$filter_tunes = FALSE to drop ",
+                             "the block."))
+  if (het && (ms || eff_type %in% no_tunes))
+    probs <- c(probs, paste0("heteroskedastic_shocks (likelihood$",
+                             "heteroskedastic_shocks, $plan or the .mod block) ",
+                             "is not implemented for ", what, "; set likelihood$",
+                             "heteroskedastic_shocks = FALSE to drop the block."))
+
+  ## likelihood$extra and mode$extra: the constructor's `...`
+  by_lik <- .mlp_dots_by_likelihood()
+  known <- unique(unlist(by_lik, use.names = FALSE))
+  used <- if (identical(eff_type, "pkf")) character(0) else by_lik[[eff_type]]
+  for (cp in c("likelihood", "mode")) {
+    ex <- intersect(names(spec[[cp]]$extra), known)
+    ## (names no likelihood takes are reported by the unknown-argument rule)
+    off <- setdiff(ex, used)
+    if (length(off))
+      probs <- c(probs, paste0(cp, "$extra has ",
+                               paste0("`", off, "`", collapse = ", "),
+                               ", which ", what, " does not take."))
+  }
+  if ("cpm_rho_u" %in% c(names(lik$extra), names(spec$mode$extra)))
+    probs <- c(probs, "set cpm_rho_u in likelihood$tpf_options, not in `extra`.")
+
+  if (identical(eff_type, "tpf") && length(lik$tpf_options)) {
+    opt <- names(lik$tpf_options)
+    if (is.null(opt) || any(!nzchar(opt))) {
+      probs <- c(probs, "every likelihood$tpf_options entry must be named.")
+    } else {
+      fixed <- c("model", "data", "prior_spec", "obs_vars", "compiled",
+                 "me_variance", "system_priors", "power")
+      ok <- c(setdiff(names(formals(make_log_posterior_tpf)), c(fixed, "...")),
+              "cpm_rho_u", .tpf_preflight_keys)
+      off <- setdiff(opt, ok)
+      if (length(off))
+        probs <- c(probs, paste0("likelihood$tpf_options has ",
+                                 paste0("`", off, "`", collapse = ", "),
+                                 ", which it does not take; it takes ",
+                                 paste(ok, collapse = ", "), "."))
+      if ("order" %in% opt &&
+          !identical(as.integer(lik$tpf_options$order), lik$pruned_order))
+        probs <- c(probs, paste0("likelihood$tpf_options$order differs from ",
+                                 "likelihood$pruned_order; set the field."))
+      rho <- lik$tpf_options$cpm_rho_u
+      samplers <- .spec_sampler_list(spec$sampler)
+      if (!is.null(rho) && length(samplers) &&
+          !any(vapply(samplers, `[[`, "", "method") %in% c("rwmh", "pmmh")))
+        probs <- c(probs, paste0("likelihood$tpf_options$cpm_rho_u is used by ",
+                                 "the rwmh / pmmh sampler only."))
+    }
+  }
+  if (eff_type %in% c("ppf", "copf")) {
+    .obc_options_args(lik$obc_options, "validate_spec: likelihood$obc_options")
+    both <- intersect(names(lik$extra), names(lik$obc_options))
+    if (length(both))
+      probs <- c(probs, paste0(paste(both, collapse = ", "), " is set in both ",
+                               "likelihood$extra and likelihood$obc_options."))
+  }
+
+  if (length(probs))
+    .dynhr_abort("validate_spec: option(s) that would be ignored or cannot be ",
+                 "honoured: ", paste(probs, collapse = " "),
+                 class = c("dynhr_error_spec_inapplicable",
+                           "dynhr_error_spec_invalid"))
+  invisible(NULL)
 }
 
 # ---------------------------------------------------------------------------
@@ -2568,6 +2745,7 @@ print.dynhr_spec_diff <- function(x, ...) {
     freq_band = ctx$freq_band, system_priors = ctx$system_priors,
     tpf_options = ctx$tpf_options, obc_options = ctx$obc_options,
     obc_filter = if (obc) ctx$likelihood else "pkf",
+    infeasible_penalty = ctx$infeasible_penalty,
     gradient_policy = ctx$gradient_policy, student_df = ctx$student_df,
     pruned_order = ctx$pruned_order, ms_spec = ctx$ms_spec,
     ms_struct_spec = ctx$ms_struct_spec, ms_collapse = ctx$ms_collapse)

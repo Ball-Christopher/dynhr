@@ -268,7 +268,12 @@ hank_welfare_posterior <- function(draws, welfare_fn,
   }
 
   results <- if (cores > 1L) {
-    parallel::mclapply(seq_len(n_draws), eval_one, mc.cores = cores)
+    out <- parallel::mclapply(seq_len(n_draws), eval_one, mc.cores = cores)
+    ## mclapply turns a worker's error into a "try-error" value
+    bad <- Filter(function(r) inherits(r, "try-error"), out)
+    if (length(bad))
+      stop(conditionMessage(attr(bad[[1L]], "condition")), call. = FALSE)
+    out
   } else {
     lapply(seq_len(n_draws), eval_one)
   }

@@ -248,10 +248,23 @@ static arma::uvec systematic_resample_sorted_cpp(
   return idx;
 }
 
-// Helper: adaptive bisection to find next phi
-//   Returns phi in (phi_curr, 1] s.t. ESS(delta_phi * log_liks) ~ ess_target*N
+// Helper: adaptive search for the next phi
+//   Returns phi in (phi_curr, 1] s.t. ESS(delta_phi * log_liks) ~ ess_target*N,
+//   or sets ok = false (and returns phi_curr) when NO strictly larger phi
+//   keeps the incremental ESS at the target.
+//
+//   Review 35 / F5: the original ABSOLUTE-tolerance bisection (hi - lo < 1e-8)
+//   returns lo = phi_curr whenever the admissible step is smaller than the
+//   tolerance (a sharply concentrated likelihood), and the caller then applied
+//   a zero increment up to max_stages times and propagated at phi < 1, scoring
+//   the period with a finite fake (log-lik 0). The linear bisection is kept
+//   bit-identical whenever it resolves a step of at least 1e-6 (its worst
+//   relative error is then 1%); below that the step is searched on the
+//   LOG scale, which resolves any representable step, and a step that is not
+//   representable (phi_curr + delta == phi_curr) is reported as a failure.
 static double next_phi_cpp(const arma::vec& log_liks, double phi_curr,
-                            double ess_target, arma::uword N) {
+                            double ess_target, arma::uword N, bool& ok) {
+  ok = true;
   double target_ess = ess_target * N;
 
   // Try phi=1 first
@@ -268,7 +281,25 @@ static double next_phi_cpp(const arma::vec& log_liks, double phi_curr,
     if (e > target_ess) lo = mid; else hi = mid;
     if (hi - lo < 1e-8) break;
   }
-  return lo;
+  if (lo - phi_curr >= 1e-6) return lo;
+
+  // Resolution-limited regime: bisect log(delta) over [log(dmax) - 700, log(dmax)].
+  const double dmax = 1.0 - phi_curr;
+  double llo = std::log(dmax) - 700.0, lhi = std::log(dmax);
+  {
+    arma::vec inc = std::exp(llo) * log_liks;
+    double e = ess_from_logw(inc);
+    if (!(e >= target_ess)) { ok = false; return phi_curr; }  // NaN or unattainable
+  }
+  for (int iter = 0; iter < 80; ++iter) {
+    double mid = 0.5 * (llo + lhi);
+    arma::vec inc = std::exp(mid) * log_liks;
+    double e = ess_from_logw(inc);
+    if (e >= target_ess) llo = mid; else lhi = mid;
+  }
+  double nxt = phi_curr + std::exp(llo);
+  if (!(nxt > phi_curr)) { ok = false; return phi_curr; }   // below fp resolution
+  return nxt;
 }
 
 // Helper: per-column Kronecker product, R convention verified empirically
@@ -289,6 +320,60 @@ static arma::mat kron_cols_2(const arma::mat& A, const arma::mat& B) {
     }
   }
   return out;
+}
+
+// Mutation proposal fitted to the resampled cloud. Mirrors
+// .tpf_mutation_fit() in R/tpf-likelihood.R: M_i is the regression of the
+// whitened shocks z on the predicted observation u (without the period shock),
+// L L' 1.5 times the residual covariance; prior-centred (M = 0, L = I, step at
+// most 0.5) when the fit is unusable.
+struct MutationFit {
+  arma::mat M, L, Linv;
+  double cap;
+};
+
+static MutationFit mutation_fit(const arma::mat& z, const arma::mat& u) {
+  const arma::uword n_e = z.n_rows, N = z.n_cols, n_obs = u.n_rows;
+  MutationFit prior{arma::mat(n_e, N, arma::fill::zeros),
+                    arma::eye<arma::mat>(n_e, n_e),
+                    arma::eye<arma::mat>(n_e, n_e), 0.5};
+  if (N <= n_obs + n_e + 2 || !z.is_finite() || !u.is_finite()) return prior;
+
+  arma::mat us = u;
+  us.each_col() -= arma::vec(arma::mean(u, 1));
+  for (arma::uword j = 0; j < n_obs; ++j) {
+    const double sd = std::sqrt(arma::accu(arma::square(us.row(j))) / (double)N);
+    if (sd > 1e-10 * arma::abs(u.row(j)).max()) us.row(j) /= sd;
+    else us.row(j).zeros();
+  }
+  const arma::vec zm = arma::mean(z, 1);
+  arma::mat zc = z;
+  zc.each_col() -= zm;
+  arma::mat C = us * us.t() / (double)N;
+  C.diag() += 1e-8;
+  arma::mat Lc;
+  if (!arma::chol(Lc, arma::symmatl(C), "lower")) return prior;
+  const arma::mat half = arma::solve(arma::trimatl(Lc), us * zc.t() / (double)N);
+  const arma::mat B = arma::solve(arma::trimatu(Lc.t()), half).t();
+
+  MutationFit fit;
+  fit.M = B * us;
+  fit.M.each_col() += zm;
+  const arma::mat r = z - fit.M;
+  arma::mat V = 1.5 * (r * r.t()) / (double)N;
+  V.diag() += 1e-10;
+  if (!arma::chol(fit.L, arma::symmatl(V), "lower")) return prior;
+  if (!fit.M.is_finite() || !fit.L.is_finite()) return prior;
+  fit.Linv = arma::solve(arma::trimatl(fit.L), arma::eye<arma::mat>(n_e, n_e));
+  fit.cap = 1.0;
+  return fit;
+}
+
+// log N(z; 0, I) - log N(z; m, L L'), up to the constant that cancels.
+static inline double mutation_log_q(const arma::vec& z, const arma::vec& m,
+                                    const arma::mat& Linv) {
+  const arma::vec d = Linv * (z - m);
+  return -0.5 * arma::dot(z, z) + 0.5 * arma::dot(d, d);
 }
 
 // Helper: inline log-weights kernel (avoids a separate Rcpp round-trip)
@@ -380,7 +465,8 @@ List tpf_run_period_cpp(
   // CPM args:
   //   U_normals  = n_e x N standard normals (NULL -> RNG, bit-identical).
   //   U_resample = z ~ N(0,1) for phi=1 resample uniform (NULL -> RNG).
-  //   U_mid      = legacy K-vector z_k for mid-stage resamples (never fires; kept for compat).
+  //   U_mid      = K-vector z_k for mid-stage resamples (u = Phi(z_k)); NULL -> RNG.
+  //                (Review 35: DOES fire -- whenever carried weights drop the ESS below target.)
   //   U_mutation = Option A mutation noise (n_2s+n_e+1) x (max_stages_u*n_mh*N).
   //                Column index: stage*(n_mh*N) + step*N + particle (0-based).
   //                Rows [0,n_2s): z_s, [n_2s,n_2s+n_e): z_e, n_2s+n_e: z_u -> log_u = log(Phi(z_u)).
@@ -432,9 +518,10 @@ List tpf_run_period_cpp(
   std::vector<double> phi_sched;
   phi_sched.reserve(max_stages + 1);
 
-  // U_mid: legacy pre-allocated mid-stage resample z slots.
-  // Kept for backward compatibility; never fires in practice because
-  // next_phi_cpp maintains ESS >= target with a single phi=1 jump.
+  // U_mid: pre-allocated mid-stage resample z slots (u = Phi(z_k)).
+  // Mid-stage resampling DOES fire: after a non-resampled stage the carried
+  // weights push the combined ESS below target while next_phi_cpp only
+  // controls the INCREMENTAL ESS. R captures these slots under CPM (F6).
   arma::vec u_mid_vec;
   bool has_u_mid = U_mid.isNotNull();
   if (has_u_mid) u_mid_vec = Rcpp::as<arma::vec>(U_mid);
@@ -466,12 +553,28 @@ List tpf_run_period_cpp(
   // leaked Armadillo buffers) on exactly the runs a user asked to be strict.
   // So the kernel only COUNTS/records, and the R wrapper raises the warning
   // after the call returns -- where a longjmp is harmless.
+  bool        tempering_ok = true;   // F5: false -> period NOT scored
+  std::string fail_reason;
+  double      ess_last = std::numeric_limits<double>::quiet_NaN();
   int u_mid_exhausted = 0;        // times the U_mid fallback fired
   int u_mut_need_col  = -1;       // first column index past the buffer, or -1
 
+  arma::mat z_cur = z_mat;   // whitened shocks of the current cloud (e = L_e z)
+  double    step_s = 1.0;    // mutation step, see .tpf_next_step() in R
+
   for (int stage = 0; stage < max_stages; ++stage) {
 
-    double phi_next  = next_phi_cpp(log_liks, phi_curr, ess_target, N);
+    bool step_ok = true;
+    double phi_next  = next_phi_cpp(log_liks, phi_curr, ess_target, N, step_ok);
+    if (step_ok && phi_next >= 1.0 - 1e-10) phi_next = 1.0;
+    if (!step_ok || !(phi_next > phi_curr)) {
+      // F5: no strictly larger phi is attainable. Never apply a zero
+      // increment; report and stop.
+      tempering_ok = false;
+      fail_reason  = "no_progress";
+      ess_last     = ess_from_logw(log_w);
+      break;
+    }
     double delta_phi = phi_next - phi_curr;
 
     arma::vec log_w_new = log_w + delta_phi * log_liks;
@@ -512,10 +615,13 @@ List tpf_run_period_cpp(
       break;
     }
 
-    // ---- Mid-stage resample if ESS below threshold -------------------------
+    // ---- Mid-stage resample ------------------------------------------------
+    // At every stage that mutates (H&S 2019 Algorithm 1), else only when the
+    // ESS is below threshold. The phi search keeps the INCREMENTAL ESS just
+    // above the target, so an ESS trigger alone mutated every other stage.
     bool resampled = false;
     double ess_val = ess_from_logw(log_w);
-    if (ess_val < ess_target * (double)N) {
+    if ((n_mh > 0 && N > 1) || ess_val < ess_target * (double)N) {
       arma::uvec idx;
       if (has_u_mid && u_mid_idx < (int)u_mid_vec.n_elem) {
         // Legacy CPM path: sorted systematic resample with pre-drawn z_k
@@ -534,6 +640,7 @@ List tpf_run_period_cpp(
       }
       particles = particles.cols(idx);
       shocks    = shocks.cols(idx);
+      z_cur     = z_cur.cols(idx);
       log_liks  = log_liks.elem(idx);
       log_w.fill(0.0);
       w_norm.fill(1.0 / (double)N);
@@ -542,11 +649,11 @@ List tpf_run_period_cpp(
 
     // ---- RWMH mutation (Invariant B: only immediately after resample) ------
     // Herbst & Schorfheide (2019): mutate ONLY the period-t shock e_t with
-    // the ancestor state s_{t-1} FIXED. An independence proposal e' ~
-    // N(0, Sigma_e) (the shock prior, via L_e below) has acceptance ratio
-    // exactly phi_curr * (loglik(e') - loglik(e)) -- the formula already in
-    // use here. Moving the state s_{t-1} in a random walk (the old
-    // behaviour) drops the filtering density p(s_{t-1}|Y_{1:t-1}) that
+    // the ancestor state s_{t-1} FIXED. The proposal is fitted to the cloud
+    // in whitened units (e = L_e z), see mutation_fit(); the acceptance ratio
+    // is phi_curr * (loglik(e') - loglik(e)) plus the prior/proposal
+    // correction. Moving the state s_{t-1} in a
+    // random walk (the old behaviour) drops the filtering density p(s_{t-1}|Y_{1:t-1}) that
     // lives only in the resampled cloud, breaking invariance and biasing
     // the likelihood estimate upward. z_s is still drawn/consumed below
     // (RNG/CPM stream compatibility) but is deliberately unused.
@@ -560,9 +667,18 @@ List tpf_run_period_cpp(
       // Using N(0,1) z's (transformed to log-uniform via log(Phi(z_u))) preserves
       // the AR(1) CRN structure: correlated z_u across theta/theta' gives
       // correlated accept/reject decisions when the log-ratio is similar.
+      const arma::uword n_s = ZZ.n_cols;
+      const MutationFit fit = mutation_fit(
+          z_cur, ZZ * (particles.rows(0, n_s - 1) +
+                       particles.rows(n_s, 2 * n_s - 1)));
+      const double s_used = std::min(step_s, fit.cap);
+      const double keep   = std::sqrt(1.0 - s_used * s_used);
+      arma::uword n_acc = 0;
       for (arma::uword i = 0; i < N; ++i) {
         arma::vec s_i(particles.col(i));
         arma::vec e_i(shocks.col(i));
+        arma::vec z_i(z_cur.col(i));
+        const arma::vec m_i(fit.M.col(i));
 
         arma::mat s_mat(s_i.memptr(), n_2s, 1, false);
         arma::mat e_mat(e_i.memptr(), n_e,  1, false);
@@ -605,7 +721,10 @@ List tpf_run_period_cpp(
           // Ancestor state fixed (H&S 2019); z_sv drawn above but unused --
           // keeps the mutation-buffer layout / RNG stream bit-identical.
           arma::vec s_prop = s_i;
-          arma::vec e_prop = L_e * z_ev;
+          arma::vec z_prop = m_i + keep * (z_i - m_i) + s_used * (fit.L * z_ev);
+          const double log_ratio = mutation_log_q(z_prop, m_i, fit.Linv) -
+                                   mutation_log_q(z_i, m_i, fit.Linv);
+          arma::vec e_prop = L_e * z_prop;
 
           arma::mat sp_mat(s_prop.memptr(), n_2s, 1, false);
           arma::mat ep_mat(e_prop.memptr(), n_e,  1, false);
@@ -614,16 +733,23 @@ List tpf_run_period_cpp(
                              d_obs, ghss_obs, me_variance, 1.0,
                              hxx_obs, hxu_obs, huu_obs)(0);
 
-          if (std::isfinite(tlp_p) && log_u < tlp_p - tlp_i) {
+          if (std::isfinite(tlp_p) && log_u < tlp_p - tlp_i + log_ratio) {
             s_i   = s_prop;
             e_i   = e_prop;
+            z_i   = z_prop;
             tlp_i = tlp_p;
+            ++n_acc;
           }
         }  // end mutation steps
 
         particles.col(i) = s_i;
         shocks.col(i)    = e_i;
+        z_cur.col(i)     = z_i;
       }  // end per-particle loop
+
+      const double acc = (double)n_acc / ((double)N * (double)n_mh);
+      step_s = std::min(fit.cap,
+                        std::max(1e-4, s_used * std::exp(2.0 * (acc - 0.4))));
 
       // Recompute full log-likelihoods after mutation
       log_liks = tpf_lw_inline(particles, y_t, ZZ, DD, shocks,
@@ -632,6 +758,16 @@ List tpf_run_period_cpp(
       log_w.fill(0.0);   // reset to uniform: temper from phi_curr next iter
     }
   }  // end phi loop
+
+  // F5: the loop must END at phi = 1. Falling out of it by the stage cap
+  // (or by a stalled step above) used to propagate and return a finite
+  // log-lik that scored none of the observation.
+  if (tempering_ok && !(phi_curr >= 1.0 - 1e-10)) {
+    tempering_ok = false;
+    fail_reason  = "stage_cap";
+    ess_last     = ess_from_logw(log_w);
+  }
+  if (!tempering_ok) log_lik_contrib = -arma::datum::inf;
 
   // ---- Step 3: propagate (s_{t-1}, e_t) -> s_t ----------------------------
   arma::mat particles_new = tpf_propagate_particles(
@@ -660,7 +796,14 @@ List tpf_run_period_cpp(
       _["u_mid_exhausted"]  = u_mid_exhausted,   // times the U_mid fallback fired
       _["u_mid_slots"]      = (int)(has_u_mid ? u_mid_vec.n_elem : 0),
       _["u_mut_need_col"]   = u_mut_need_col,    // first column past the buffer, -1 = none
-      _["u_mut_have_cols"]  = (int)u_mut_ncols
+      _["u_mut_have_cols"]  = (int)u_mut_ncols,
+      // F5 diagnostic channel: tempering must reach phi = 1 or the period
+      // is reported unscored (log_lik_contrib = -Inf) with the reason.
+      _["tempering_ok"]     = tempering_ok,
+      _["fail_reason"]      = fail_reason,
+      _["phi_last"]         = phi_curr,
+      _["ess_last"]         = ess_last,
+      _["n_stages"]         = (int)phi_sched.size()
   );
 }
 

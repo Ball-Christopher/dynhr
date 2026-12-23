@@ -39,17 +39,6 @@
 ## --------------------------------------------------------------------------
 
 
-## Internal: lower-Cholesky impact factor of Sigma_e, matching compute_irfs().
-## @noRd
-.ms_irf_impact_factor <- function(Sigma_e, n_exo) {
-  tryCatch(
-    t(chol(Sigma_e)),
-    error = function(e)
-      diag(sqrt(pmax(diag(Sigma_e), 0)), nrow = n_exo)
-  )
-}
-
-
 ## Internal: build the per-regime IRF ingredients (ghx, ghu, Sigma_e) for
 ## either an ms_dsge_spec (shock-variance switching, common decision rules)
 ## or an MsDecisionRules object (structural switching).
@@ -59,7 +48,11 @@
     h    <- length(dr$dr)
     dr1  <- dr$dr[[1L]]
     exo  <- dr1$exo_names
-    Se   <- .resolve_sigma_e(dr1, model, params)
+    ## each regime's own shock covariance: the solver's (params = NULL), else
+    ## the switching entries of params_by_regime on top of `params`
+    Se_list <- if (is.null(params))
+      lapply(dr$dr, .resolve_sigma_e, model = model)
+    else .ms_regime_shock_cov(dr, model, exo, params)
     list(
       h         = h,
       P         = dr$P,
@@ -71,9 +64,7 @@
       state_idx = dr1$state_idx,
       ghx       = lapply(dr$dr, `[[`, "ghx"),
       ghu       = lapply(dr$dr, `[[`, "ghu"),
-      ## Per-regime Sigma_e: the structural solver switches the decision rules,
-      ## not the shock block, so the common Sigma_e is used for every regime.
-      Sigma_e   = replicate(h, Se, simplify = FALSE),
+      Sigma_e   = unname(Se_list),
       sub_dr    = dr$dr
     )
   } else {
@@ -165,7 +156,7 @@
 #' @param shock_size  Shock size in standard-deviation units (default 1).
 #' @param params Named numeric parameter vector, or \code{NULL} (default).
 #'   The (base) shock covariance comes from \code{params} when supplied, else
-#'   from \code{dr$Sigma_e} (the first regime's, for an
+#'   from \code{dr$Sigma_e} (each regime's own, for an
 #'   \code{MsDecisionRules}), else from the model's shocks block at
 #'   \code{model$param_values}.
 #'
@@ -201,7 +192,7 @@ ms_irf <- function(dr, model, ms_spec = NULL, n_periods = 40L,
   n_exo     <- length(exo)
 
   ## Per-regime impact factors (Dynare convention, matching compute_irfs()).
-  L_list <- lapply(reg$Sigma_e, .ms_irf_impact_factor, n_exo = n_exo)
+  L_list <- lapply(reg$Sigma_e, .sigma_e_chol_lower)
 
   ## Impact response y_1 for (regime r, shock k).
   impact <- array(0, c(n_endo, n_exo, h))

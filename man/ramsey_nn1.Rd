@@ -27,8 +27,7 @@ If NULL, uses the \code{planner_objective(...)} block from the model.}
 \item{n}{Approximation order: 1 (LQ), 2 (QC), 3, ...}
 
 \item{ramsey_result}{Optional \code{dynhr_ramsey_result2} from
-\code{\link{ramsey_model}} (Phase B). If provided, it supplies the
-steady-state multipliers and serves as a validation reference.}
+\code{\link{ramsey_model}} (Phase B), reported in \code{comparison}.}
 
 \item{order}{Alias for n (for compatibility with ramsey_model).
 If set, overrides n.}
@@ -42,8 +41,8 @@ debugging.}
 when none exists.}
 
 \item{orig_ss}{Optional pre-computed steady state list (from
-\code{\link{solve_steady}}).  When \code{NULL} (default) the steady state
-is solved internally.}
+\code{\link{solve_steady}}), used as the starting point of the Ramsey
+steady state.}
 
 \item{compiled}{Optional pre-compiled \code{dynhr_compiled}
 (from \code{\link{compile_model}}).  When \code{NULL} (default) the model
@@ -52,15 +51,21 @@ is compiled internally.}
 \item{verbose}{Print progress messages.}
 
 \item{...}{Additional arguments passed to
-\code{\link{solve_perturbation}} (e.g., \code{Sigma_e}, \code{h}).}
+  \code{\link{solve_perturbation}} (e.g., \code{Sigma_e}, \code{h}).
+
+The model must leave one instrument free per policy instrument (fewer
+equations than variables).  The rule is the order-\code{n} solution of the
+Ramsey first-order conditions, so its states include the lagged
+multipliers.  \code{n} is at most 3.}
 }
 \value{
 An object of class \code{dynhr_nn1_result} containing:
   \item{n}{Approximation order used.}
   \item{multipliers}{Steady-state Lagrange multipliers.}
   \item{modified_objective}{Polynomial coefficients of \eqn{W_t^{(n,n+1)}}.}
-  \item{dr}{Decision rules from the optimal policy (original dimension).}
-  \item{ss}{Steady state (same as competitive equilibrium).}
+  \item{dr}{Decision rules of the optimal policy (variables and
+    multipliers).}
+  \item{ss}{Ramsey steady state of the model's variables.}
   \item{bk_ok}{Logical: Blanchard-Kahn condition satisfied?}
   \item{welfare}{Welfare metrics (unconditional, steady-state).}
   \item{comparison}{Comparison with Phase B (if \code{ramsey_result} provided).}

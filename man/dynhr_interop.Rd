@@ -82,7 +82,9 @@ A multi-chain \code{dynhr_chains} (\code{$chain_list} present, as
 \code{run_full_estimation()} / \code{run_posterior_estimation()} build
 for \code{n_chains > 1}) keeps its chains: iterations x chains x
 variables, in chain order. A single sampler run is one chain; a DIME
-ensemble is one chain (its walkers are coupled, not independent chains).
+ensemble gives one chain per walker, as in
+\code{\link{sampler_diagnostics}} (the walkers are coupled, so R-hat compares
+walkers, not independent runs, and the ESS is an approximation).
 An SMC particle set is exported as one "chain" too, but its particles are
 not a Markov chain: R-hat / ESS computed on it are meaningless.
 A \code{dynhr_posterior_result} exports every stored chain of every method

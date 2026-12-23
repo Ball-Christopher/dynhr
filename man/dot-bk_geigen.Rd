@@ -7,8 +7,9 @@
 .bk_geigen(D, E, finite_tol = 1e-09)
 }
 \description{
-Solves \eqn{E x = \lambda D x} and \eqn{y^H E = \lambda y^H D}. Returns
-FINITE eigenvalues only (infinite generalized eigenvalues, \eqn{\beta \approx
-0}, are the pencil's static/redundant directions and never the BK wall).
+Solves \eqn{E x = \lambda D x} and \eqn{y^H E = \lambda y^H D}. Returns all
+eigenvalues and a logical \code{finite}. Infinite generalized eigenvalues
+(\eqn{\beta \approx 0}) are never the BK wall, but they do count as unstable
+roots in the Blanchard-Kahn condition.
 }
 \keyword{internal}

@@ -14,7 +14,8 @@ ramsey_steady(
   planner_objective = NULL,
   prefix = "MULT",
   refine = TRUE,
-  verbose = FALSE
+  verbose = FALSE,
+  discount = NULL
 )
 }
 \arguments{
@@ -38,6 +39,9 @@ parsed \code{planner_objective(...)} from \code{model}.}
 \item{refine}{If TRUE, run one Newton step for refinement.}
 
 \item{verbose}{Print progress messages.}
+
+\item{discount}{Numeric discount factor, or \code{NULL} (default)
+to resolve it as \code{\link{ramsey_model}} does.}
 }
 \value{
 A list with:

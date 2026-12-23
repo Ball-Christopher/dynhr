@@ -35,8 +35,10 @@ columns named by \code{obs_vars}; see
 \item{obs_vars}{Character vector of observed variable names.}
 
 \item{Sigma_e_by_regime}{Optional list of length h giving per-regime
-shock covariance matrices. If \code{NULL}, a common
-\eqn{\Sigma_e} from \code{params} is used for all regimes.}
+shock covariance matrices. If \code{NULL}, each regime's
+covariance is built from \code{params}, with the entries of
+\code{params_by_regime} that differ across regimes taking
+the regime's value.}
 
 \item{me_variance}{Scalar variance of TRUE i.i.d. measurement error
 \eqn{u_t \sim N(0, \code{me\_variance} \cdot I)} added
@@ -144,9 +146,10 @@ extracted from an \code{MsDecisionRules} object (output of
 \code{\link{solve_ms_perturbation}}).
 }
 \details{
-The shock covariance \eqn{\Sigma_e} is per-regime from the decision rules;
-for shared-\eqn{\Sigma_e} with only structural params switching, supply the
-same \code{Sigma_e} for all regimes (the common case).
+Each regime has its own shock covariance \eqn{\Sigma_e}: a shock standard
+deviation that depends on a switching parameter, or that is listed per
+regime in \code{params_by_regime} under the shock's name, is that regime's
+own.
 }
 \section{The law}{
 

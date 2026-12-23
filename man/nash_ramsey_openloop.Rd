@@ -11,11 +11,15 @@ nash_ramsey_openloop(
   order = 1L,
   method = c("augmented", "nn1"),
   verbose = FALSE,
+  instruments = NULL,
+  discount = NULL,
+  planner_benchmarks = FALSE,
   ...
 )
 }
 \arguments{
-\item{model}{A dynhr_mod object.}
+\item{model}{A dynhr_mod object with one free instrument per policy
+instrument (fewer equations than variables).}
 
 \item{objectives}{A named list of player objective expressions. Elements
 should be character strings (e.g., \code{list(fiscal = "log(c)",
@@ -26,27 +30,49 @@ monetary = "-pi^2")}).}
 
 \item{order}{Perturbation order (default 1).}
 
-\item{method}{Solution method: \code{"augmented"} or \code{"nn1"}.}
+\item{method}{Only \code{"augmented"} is implemented.}
 
 \item{verbose}{Print progress messages.}
 
-\item{...}{Additional arguments passed to \code{\link{ramsey_model}}.}
+\item{instruments}{Named list, one entry per player: the variable name(s)
+that player controls.  Together they must be exactly the model's free
+instruments.  Required.}
+
+\item{discount}{Common discount factor; defaults as in
+\code{\link{ramsey_model}}.}
+
+\item{planner_benchmarks}{If \code{TRUE}, also solve, for every player,
+the Ramsey problem in which that player sets all instruments
+(\code{player_results}, \code{welfare_matrix}).  Each player's objective
+must then determine every instrument.  Default \code{FALSE}.}
+
+\item{...}{Additional arguments passed to
+\code{\link{solve_perturbation}}.}
 }
 \value{
 An object of class \code{dynhr_nash_ramsey_openloop} containing:
-  \item{player_results}{A named list of Ramsey results, one per player.}
+  \item{equilibrium}{The Nash equilibrium: the stacked model, its steady
+    state (\code{ramsey_steady}) and decision rules (\code{ramsey_dr}).}
+  \item{welfare}{Each player's steady-state welfare in the equilibrium.}
+  \item{player_results}{Per-player sole-planner \code{\link{ramsey_model}}
+    results (\code{NULL} without \code{planner_benchmarks}).}
+  \item{welfare_matrix}{Steady-state welfare of player \code{i} (row) when
+    player \code{j} (column) sets all instruments.}
   \item{objectives}{The original player objectives.}
   \item{meta}{Metadata.}
 }
 \description{
-Solves the open-loop Nash equilibrium where each player j maximises their
-own objective f_j(y) taking the other players' policies as given.  Builds
-separate augmented systems for each player (using their individual
-objective as the planner objective) and solves them independently.
+Each player \eqn{j} chooses the whole path of its own instruments at time 0
+to maximise its objective \eqn{f_j}, taking the other players' instrument
+paths as given.  The equilibrium stacks, in one system, the model equations
+and every player's first-order conditions: player \eqn{j} has its own
+Lagrange multiplier on every model equation and a first-order condition for
+every variable except the other players' instruments.  With one player, or
+with identical objectives, this is the Ramsey solution.
 }
 \details{
-In the open-loop Nash concept, each player chooses a policy plan at time 0
-and commits to it, under the belief that other players' plans are fixed.
-The equilibrium is a fixed point where no player has an incentive to
-deviate unilaterally, given the other players' committed plans.
+A game may have no stable equilibrium.  Players who give the variables they
+share different weights can push their instruments against each other ever
+harder, along a path that grows without bound; the function then stops with
+an error of class \code{dynhr_error_nash_no_solution}.
 }

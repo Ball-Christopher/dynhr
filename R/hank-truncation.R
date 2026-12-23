@@ -141,6 +141,9 @@ hank_coarse_anchored <- function(a_grid, Pi, e, beta, eis, r, w, A_target,
 hank_ks_coarse_anchored <- function(ks, n_a = 24L, a_grid = NULL) {
   if (!inherits(ks, "hank_ks"))
     stop("hank_ks_coarse_anchored(): `ks` must be a hank_ks object.")
+  ## A taxed economy is anchored on the taxed household problem.
+  if (inherits(ks, "hank_ks_taxed"))
+    return(hank_ks_taxed_coarse_anchored(ks, n_a = n_a, a_grid = a_grid))
   fine_grid <- ks$block$a_grid
   if (is.null(a_grid))
     a_grid <- hank_asset_grid(amax = max(fine_grid), n = as.integer(n_a),
@@ -310,6 +313,7 @@ hank_reiter_statespace <- function(x, rho_z, sigma_z = 0.01,
 hank_reiter_linearize <- function(ks, delta_fd = 1e-6) {
   if (!inherits(ks, "hank_ks"))
     stop("hank_reiter_linearize(): `ks` must be a hank_ks object.")
+  .hank_refuse_tax(ks, "hank_reiter_linearize")
   blk <- ks$block
   n_e <- blk$n_e; n_a <- blk$n_a; n <- n_e * n_a
   Pi <- blk$Pi; e <- blk$e
@@ -559,6 +563,8 @@ hank_reiter_kalman_loglik <- function(data, rss, obs_vars = "A",
     stop("hank_reiter_kalman_loglik(): T is not strictly stable; build the ",
          "state space with drop_dist_coord = TRUE.")
   data <- .hank_orient_data(data, obs_vars, "hank_reiter_kalman_loglik")
+  me_variance <- .hank_me_variance(me_variance, "hank_reiter_kalman_loglik",
+                                   obs_vars)
 
   TT <- rss$T_mat
   RR <- rss$R_mat
@@ -640,6 +646,8 @@ hank_reiter_pskf_loglik <- function(data, rss, alpha_z = 0, obs_vars = "A",
   if (!is.numeric(alpha_z) || length(alpha_z) != 1L || !is.finite(alpha_z))
     stop("hank_reiter_pskf_loglik(): `alpha_z` must be a finite scalar.")
   data <- .hank_orient_data(data, obs_vars, "hank_reiter_pskf_loglik")
+  me_variance <- .hank_me_variance(me_variance, "hank_reiter_pskf_loglik",
+                                   obs_vars)
 
   ZZ <- rss$Z_mat[obs_vars, , drop = FALSE]
   lift <- .csn_state_noise_lift(
@@ -754,6 +762,8 @@ hank_reiter_kalman_grad <- function(data, rss_fn, theta, obs_vars = "A",
   if (is.null(names(theta)) || any(!nzchar(names(theta))))
     stop("hank_reiter_kalman_grad(): `theta` must be a NAMED numeric vector.")
   data <- .hank_orient_data(data, obs_vars, "hank_reiter_kalman_grad")
+  me_variance <- .hank_me_variance(me_variance, "hank_reiter_kalman_grad",
+                                   obs_vars)
   if (anyNA(data))
     stop("hank_reiter_kalman_grad(): Y must not contain missing values ",
          "(the adjoint path has no univariate/NA dispatch; use ",
@@ -799,7 +809,15 @@ hank_reiter_kalman_grad <- function(data, rss_fn, theta, obs_vars = "A",
       dSigma_e = (ss_p$Sigma_e - ss_m$Sigma_e) / (2 * h))
   }
 
-  out <- .kf_loglik_adjoint(t(data), ss0, d_ss_list, me_variance = me_variance)
+  ## The adjoint kernel takes ONE scalar variance; per-observable values go
+  ## in as a time-constant me_extra (as .kf_univariate_dispatch does).
+  me_extra <- NULL
+  if (length(me_variance) > 1L) {
+    me_extra <- matrix(me_variance, length(obs_vars), nrow(data))
+    me_variance <- 0
+  }
+  out <- .kf_loglik_adjoint(t(data), ss0, d_ss_list, me_variance = me_variance,
+                            me_extra = me_extra)
   names(out$grad) <- par_names
   out
 }

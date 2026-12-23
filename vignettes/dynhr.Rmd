@@ -266,6 +266,7 @@ diags <- run_diagnostics(
 Write a structured report (LLM-optimised or plain Markdown):
 
 ```{r report, eval = FALSE}
+dir.create("output", showWarnings = FALSE)
 write_report(diags, file = "output/report.md")
 ```
 

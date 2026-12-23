@@ -114,8 +114,8 @@
 #'
 #' @return A list:
 #' \describe{
-#'   \item{ok}{Logical. \code{TRUE} if a full Hessian was constructed (all
-#'     coordinates had at least a one-sided feasible stencil).}
+#'   \item{ok}{Logical. \code{TRUE} if a full Hessian was constructed: every
+#'     entry, cross terms included, was computed from feasible evaluations.}
 #'   \item{H}{The \code{n x n} Hessian matrix (named rows/cols) if
 #'     \code{ok = TRUE}; \code{NULL} if \code{ok = FALSE}.}
 #'   \item{step_used}{Named numeric vector, the step size finally used for
@@ -205,6 +205,12 @@ fd_safe_hessian <- function(fn, theta,
 
       ok_p <- h_p > 0 && feasible(f_p)
       ok_m <- h_m > 0 && feasible(f_m)
+      ## A parameter almost ON a bound leaves a room of e.g. 1e-12 on that
+      ## side: a central difference with that step is pure rounding noise, so
+      ## difference away from the bound instead.
+      if (ok_p && ok_m && min(h_p, h_m) < h / 10) {
+        if (h_p > h_m) ok_m <- FALSE else ok_p <- FALSE
+      }
       last_plus_ok <- ok_p; last_minus_ok <- ok_m
 
       if (ok_p && ok_m) {
@@ -304,87 +310,80 @@ fd_safe_hessian <- function(fn, theta,
     Hm <- matrix(NA_real_, nrow = n, ncol = n, dimnames = list(pnames, pnames))
     for (i in seq_len(n)) {
       if (one_sided[i]) {
-        ## one-sided second difference using a midpoint at h/2 (first-order
-        ## accurate): H_ii ~= 2*(f(x+-h) - f(x) - h*g)/h^2 is unavailable
-        ## without the gradient, so use the standard 3-point one-sided
-        ## formula with an extra evaluation at h/2 in the feasible direction.
-        dir <- one_sided_direction[i]
-        h_i <- h_vec[i]
-        sgn <- if (identical(dir, "forward")) 1 else -1
-        th_half <- theta; th_half[i] <- theta[i] + sgn * h_i / 2
+        ## one-sided 3-point second difference with an extra evaluation at h/2
+        ## in the feasible direction (first-order accurate):
+        ## f(x + s*h) = f0 + s*h*g + h^2 g''/2 + O(h^3); using s*h/2 and s*h:
+        ## [[i]] drops the name: identical(c(b = "forward"), "forward") is FALSE,
+        ## which sent every forward stencil backwards across the lower bound.
+        forward <- one_sided_direction[[i]] == "forward"
+        h_i <- h_vec[[i]]
+        th_half <- theta
+        th_half[i] <- theta[i] + (if (forward) 1 else -1) * h_i / 2
         f_half <- safe_fn(th_half)
-        f_full <- if (identical(dir, "forward")) fp_vec[i] else fm_vec[i]
-        ## f(x + s*h) = f0 + s*h*g + s^2 h^2 g''/2 + O(h^3)
-        ## Using s=1/2 and s=1: solve for second derivative.
-        Hm[i, i] <- 4 * (f_full - 2 * f_half + f0_val) / (h_i^2)
+        f_full <- if (forward) fp_vec[[i]] else fm_vec[[i]]
+        if (feasible(f_half) && feasible(f_full))
+          Hm[i, i] <- 4 * (f_full - 2 * f_half + f0_val) / (h_i^2)
       } else {
-        Hm[i, i] <- (fp_vec[i] - 2 * f0_val + fm_vec[i]) / h_vec[i]^2
+        Hm[i, i] <- (fp_vec[[i]] - 2 * f0_val + fm_vec[[i]]) / h_vec[[i]]^2
       }
     }
     for (i in seq_len(n - 1L)) {
       for (j in (i + 1L):n) {
-        h_i <- h_vec[i]; h_j <- h_vec[j]
-        if (one_sided[i] || one_sided[j]) {
-          ## one-sided cross difference: use whichever direction is feasible
-          ## for each involved coordinate (falls back to forward/backward
-          ## consistently with that coordinate's chosen direction; for a
-          ## coordinate that is NOT one-sided, use its central +h side).
-          si <- if (one_sided[i]) (if (identical(one_sided_direction[i], "forward")) 1 else -1) else 1
-          sj <- if (one_sided[j]) (if (identical(one_sided_direction[j], "forward")) 1 else -1) else 1
-
-          th_ij <- theta; th_ij[i] <- theta[i] + si * h_i; th_ij[j] <- theta[j] + sj * h_j
-          th_i0 <- theta; th_i0[i] <- theta[i] + si * h_i
-          th_0j <- theta; th_0j[i] <- theta[i]; th_0j[j] <- theta[j] + sj * h_j
-
-          f_ij <- safe_fn(th_ij)
-          f_i0 <- if (si > 0 && !one_sided[i]) fp_vec[i] else if (si < 0 && !one_sided[i]) fm_vec[i] else safe_fn(th_i0)
-          f_0j <- if (sj > 0 && !one_sided[j]) fp_vec[j] else if (sj < 0 && !one_sided[j]) fm_vec[j] else safe_fn(th_0j)
-
-          ## mixed partial via forward/backward difference of differences:
-          ## d2f/didj ~= (f(x+si*hi+sj*hj) - f(x+si*hi) - f(x+sj*hj) + f(x)) / (si*hi*sj*hj)
-          Hm[i, j] <- Hm[j, i] <-
-            (f_ij - f_i0 - f_0j + f0_val) / (si * h_i * sj * h_j)
-        } else {
-          th_pp <- th_pm <- th_mp <- th_mm <- theta
-          th_pp[i] <- theta[i] + h_i; th_pp[j] <- theta[j] + h_j
-          th_pm[i] <- theta[i] + h_i; th_pm[j] <- theta[j] - h_j
-          th_mp[i] <- theta[i] - h_i; th_mp[j] <- theta[j] + h_j
-          th_mm[i] <- theta[i] - h_i; th_mm[j] <- theta[j] - h_j
-
-          f_pp <- safe_fn(th_pp); f_pm <- safe_fn(th_pm)
-          f_mp <- safe_fn(th_mp); f_mm <- safe_fn(th_mm)
-
-          if (!all(vapply(list(f_pp, f_pm, f_mp, f_mm), feasible, logical(1)))) {
-            ## an off-diagonal corner crossed the boundary even though both
-            ## marginal coordinates were individually feasible -- shrink this
-            ## pair's steps by half and retry once; if still infeasible,
-            ## fall back to the smaller of the two one-sided-consistent
-            ## corners actually evaluated (best-effort, not a refusal: the
-            ## diagonal terms driving the condition number are already
-            ## feasibility-verified; a single bad corner is logged via NA
-            ## replaced by 0 cross-curvature only as a last resort)
-            h_i2 <- h_i / 2; h_j2 <- h_j / 2
-            th_pp[i] <- theta[i] + h_i2; th_pp[j] <- theta[j] + h_j2
-            th_pm[i] <- theta[i] + h_i2; th_pm[j] <- theta[j] - h_j2
-            th_mp[i] <- theta[i] - h_i2; th_mp[j] <- theta[j] + h_j2
-            th_mm[i] <- theta[i] - h_i2; th_mm[j] <- theta[j] - h_j2
-            f_pp2 <- safe_fn(th_pp); f_pm2 <- safe_fn(th_pm)
-            f_mp2 <- safe_fn(th_mp); f_mm2 <- safe_fn(th_mm)
-            if (all(vapply(list(f_pp2, f_pm2, f_mp2, f_mm2), feasible, logical(1)))) {
-              Hm[i, j] <- Hm[j, i] <- (f_pp2 - f_pm2 - f_mp2 + f_mm2) / (4 * h_i2 * h_j2)
-            } else {
-              Hm[i, j] <- Hm[j, i] <- (fp_vec[i] - f0_val) * 0  ## 0, documented best-effort
-            }
-          } else {
-            Hm[i, j] <- Hm[j, i] <- (f_pp - f_pm - f_mp + f_mm) / (4 * h_i * h_j)
-          }
-        }
+        Hm[i, j] <- Hm[j, i] <- cross_diff(i, j, h_vec[[i]], h_vec[[j]], f0_val)
       }
     }
     Hm
   }
 
+  ## Mixed partial d2f/di dj from feasible points only; NA when there are none.
+  ## Both coordinates central: the 4-corner formula. Otherwise (or when a
+  ## corner crosses the boundary) the forward/backward difference of
+  ## differences in a feasible quadrant, keeping a one-sided coordinate's own
+  ## direction. Steps are halved while nothing is feasible.
+  cross_diff <- function(i, j, h_i, h_j, f0_val) {
+    at <- function(di, dj) {
+      th <- theta
+      th[i] <- theta[i] + di
+      th[j] <- theta[j] + dj
+      if (th[i] < lo[i] || th[i] > hi[i] || th[j] < lo[j] || th[j] > hi[j])
+        return(NA_real_)
+      v <- safe_fn(th)
+      if (feasible(v)) v else NA_real_
+    }
+    signs <- function(k) {
+      if (!one_sided[[k]]) c(1, -1)
+      else if (one_sided_direction[[k]] == "forward") 1 else -1
+    }
+    for (shrink in 0:min(max_shrink, 10L)) {
+      a <- h_i / 2^shrink
+      b <- h_j / 2^shrink
+      if (!one_sided[[i]] && !one_sided[[j]]) {
+        d <- at(a, b) - at(a, -b) - at(-a, b) + at(-a, -b)
+        if (is.finite(d)) return(d / (4 * a * b))
+      }
+      for (si in signs(i)) for (sj in signs(j)) {
+        d <- at(si * a, sj * b) - at(si * a, 0) - at(0, sj * b) + f0_val
+        if (is.finite(d)) return(d / (si * a * sj * b))
+      }
+    }
+    NA_real_
+  }
+
   H <- build_H(step_used, fp_cache, fm_cache, f0)
+
+  if (any(!is.finite(H))) {
+    bad <- which(!is.finite(H) & upper.tri(H, diag = TRUE), arr.ind = TRUE)
+    msg <- sprintf(
+      "fd_safe_hessian: no feasible stencil for the Hessian entr(ies) %s. Refusing to return a Hessian with made-up entries.",
+      paste(sprintf("(%s, %s)", pnames[bad[, 1L]], pnames[bad[, 2L]]),
+            collapse = ", "))
+    return(list(
+      ok = FALSE, H = NULL,
+      step_used = step_used, one_sided = one_sided,
+      one_sided_direction = one_sided_direction,
+      diagnosis = diagnosis, message = msg
+    ))
+  }
 
   ## ---- Step 3: optional spectrum-stability verification -----------------
   if (verify_spectrum && n >= 1L && all(is.finite(H))) {

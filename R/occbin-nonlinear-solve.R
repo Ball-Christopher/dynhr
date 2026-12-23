@@ -230,7 +230,8 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
 .occbin_build_stacked_system <- function(Y, y0_num, y_ss_num, eps_mat,
                                           pf_meta, col_meta,
                                           regime_fns, regime_path,
-                                          params, T, n_endo) {
+                                          params, T, n_endo,
+                                          exo_terminal = NULL) {
   n_total <- T * n_endo
 
   # Pre-allocate residual vector
@@ -252,7 +253,9 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
     col_off <- (t - 1L) * n_endo
 
     # Build dy vector for this period (same as pf_newton_solve)
-    dy <- .pf_make_dy(pf_meta, Y, y0_num, y_ss_num, eps_mat[t, ], t, T)
+    ## with the exogenous leads and lags (a shock lead e(+1))
+    dy <- .pf_make_dy_exo(pf_meta, Y, y0_num, y_ss_num, eps_mat, t, T,
+                           ncol(eps_mat), exo_terminal = exo_terminal)
 
     # Get regime functions for this period
     r_idx <- regime_path[t] + 1L  # 1-based indexing
@@ -266,7 +269,7 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
 
     # Store residual
     R[row_off + seq_len(n_endo)] <- Rt
-    mag[row_off + seq_len(n_endo)] <- as.numeric(abs(Jt) %*% abs(dy))
+    mag[row_off + seq_len(n_endo)] <- .pf_term_mag(Jt, dy)
 
     # Route Jacobian columns to global sparse entries
     # Lag columns -> block (t, t-1)
@@ -672,6 +675,12 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
 #' exact parity with Dynare's OccBin output.  When
 #' \code{method = "nonlinear"} (default), the original Newton solver is used.
 #'
+#' \strong{Timing of the shocks.} With \code{method = "nonlinear"} the path
+#' is a perfect-foresight path: every shock of \code{shock_path} is known in
+#' period 1. With \code{method = "pwlinear"} every shock is a surprise, as in
+#' Dynare's OccBin: the path is solved again from each period with a non-zero
+#' shock. The two agree for a single shock in period 1 of a linear model.
+#'
 #' Unlike pf_newton_solve(), this solver handles models where n_eq > n_endo
 #' (i.e., models with bind/relax equation pairs).  The regime selects which
 #' equation variant is active per endogenous variable per period.
@@ -684,6 +693,10 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
 #'                       (varexo_names; missing shocks are zero); an unnamed
 #'                       matrix must have exactly n_exo columns (an unnamed
 #'                       n_exo x T or square matrix is an error).
+#'                       NULL (default): \code{n_periods} of the path the .mod
+#'                       file describes, as in
+#'                       \code{\link{perfect_foresight_solve}}; an explicit
+#'                       path wins.
 #' @param params         Named numeric parameter vector
 #' @param constraints    Constraint list from occbin_parse_bind_relax(); if NULL
 #'                       or zero-length, solves the unrestricted path (all slack)
@@ -705,6 +718,8 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
 #' @param max_regime_iter Maximum outer regime-switching iterations (default 30)
 #' @param step_size      Newton step-length (default 1.0; ignored for pwlinear)
 #' @param line_search    Logical: perform backtracking line search (default TRUE; ignored for pwlinear)
+#' @param n_periods Number of periods when \code{shock_path} is NULL (default
+#'   100).
 #' @return List with:
 #'   $Y           T × n_endo solution matrix
 #'   $regime_path Integer vector (length T): final per-period regime bitmask
@@ -723,7 +738,7 @@ occbin_build_regime_fns <- function(compiled, regime_map) {
 occbin_solve_path <- function(compiled,
                                y0,
                                y_ss,
-                               shock_path,
+                               shock_path        = NULL,
                                params,
                                constraints       = NULL,
                                regime_path_init  = NULL,
@@ -732,7 +747,8 @@ occbin_solve_path <- function(compiled,
                                tol               = 1e-8,
                                max_regime_iter   = 30L,
                                step_size         = 1.0,
-                               line_search       = TRUE) {
+                               line_search       = TRUE,
+                               n_periods         = 100L) {
   method <- match.arg(method)
 
   dyn    <- compiled$dynamic
@@ -743,18 +759,22 @@ occbin_solve_path <- function(compiled,
   # rows = periods rule (R/time-orientation.R): named columns may be a subset
   # (missing shocks are zero); an unnamed matrix must carry one column per
   # shock (an n_exo x T matrix is refused, not read as an n_exo-period path).
-  eps_mat <- .kf_time_in(shock_path, dyn$exo_names, "shock_path",
-                         "occbin_solve_path", subset = TRUE, fill = 0)
+  # NULL: the path the .mod file describes, as in perfect_foresight_solve().
+  eps_mat <- .pf_exo_or_model(compiled, shock_path, n_periods,
+                              "occbin_solve_path")
   T <- nrow(eps_mat)
 
   # Align y0 and y_ss.
   # Keep names on y_ss_num so steady_state(X) → ss["X"] look-ups in compiled
   # residual/Jacobian functions resolve correctly for equations like
   # iv = PHI*steady_state(iv) or ivhat = 100*(iv/steady_state(iv)-1).
-  y0_num   <- as.numeric(y0[dyn$endo_names])
-  y_ss_num <- y_ss[dyn$endo_names]
-  if (!is.numeric(y_ss_num)) y_ss_num <- as.numeric(y_ss_num)
-  names(y_ss_num) <- dyn$endo_names
+  y0_num   <- as.numeric(.pf_match_state(y0, dyn$endo_names, dyn$exo_names,
+                                         "y0", "occbin_solve_path"))
+  y_ss_num <- .pf_match_state(y_ss, dyn$endo_names, dyn$exo_names,
+                              "y_ss", "occbin_solve_path")
+  ## the value of a shock lead after the last period
+  exo_term <- .pf_exo_term(compiled, params, y_ss_num, eps_mat, shock_path,
+                           "occbin_solve_path")
 
   # Precompute column metadata
   cmap_meta <- .occbin_col_meta(dyn)
@@ -823,10 +843,6 @@ occbin_solve_path <- function(compiled,
 
   n_constraints <- length(constraints)
 
-  # Initialise path at steady state
-  Y <- matrix(rep(y_ss_num, T), nrow = T, byrow = TRUE)
-  colnames(Y) <- dyn$endo_names
-
   # Initialise regime path
   if (!is.null(regime_path_init) && length(regime_path_init) == T) {
     regime_path <- as.integer(regime_path_init)
@@ -835,11 +851,6 @@ occbin_solve_path <- function(compiled,
   } else {
     regime_path <- integer(T)  # all slack (regime 0)
   }
-
-  converged      <- FALSE
-  n_outer_iter   <- 0L
-  n_newton_iter  <- 0L
-  max_res_final  <- Inf
 
   # ==========================================================================
   # Piecewise-linear path: build DRs before outer loop
@@ -860,200 +871,266 @@ occbin_solve_path <- function(compiled,
     }
   }
 
-  # ==========================================================================
-  # Outer regime-switching loop
-  # ==========================================================================
-  for (outer_iter in seq_len(max_regime_iter)) {
-    n_outer_iter <- outer_iter
+  # One regime iteration from a start state and a shock path known from its
+  # first period on.
+  solve_regimes <- function(y0_num, eps_mat, regime_path) {
+    Y <- matrix(rep(y_ss_num, T), nrow = T, byrow = TRUE)
+    colnames(Y) <- dyn$endo_names
+    converged     <- FALSE
+    n_outer_iter  <- 0L
+    n_newton_iter <- 0L
+    max_res_final <- Inf
 
-    if (method == "pwlinear" && !is.null(pwl_drs)) {
-      # ------------------------------------------------------------------
-      # Piecewise-linear DR-recursive solve (Dynare OccBin method)
-      # Uses precomputed slack + binding DRs; propagates period by period.
-      # ------------------------------------------------------------------
-      pwl_res <- .occbin_pwlinear_solve(
-        pwl_drs, y0_num, y_ss_num, eps_mat, regime_path,
-        T, n_endo, dyn$endo_names
-      )
-      Y                <- pwl_res$Y
-      newton_converged <- pwl_res$converged
-      n_newton_iter    <- 0L
-      max_res_final    <- 0
-    } else {
-      # ------------------------------------------------------------------
-      # Inner Newton loop for the current regime path
-      # ------------------------------------------------------------------
-      newton_converged <- FALSE
+    # ==========================================================================
+    # Outer regime-switching loop
+    # ==========================================================================
+    for (outer_iter in seq_len(max_regime_iter)) {
+      n_outer_iter <- outer_iter
 
-      for (newton_iter in seq_len(max_iter)) {
-        n_newton_iter <- newton_iter
-
-        # Build stacked system
-        sys <- .occbin_build_stacked_system(
-          Y, y0_num, y_ss_num, eps_mat, meta, cmap_meta,
-          regime_fns, regime_path, params, T, n_endo
+      if (method == "pwlinear" && !is.null(pwl_drs)) {
+        # ------------------------------------------------------------------
+        # Piecewise-linear DR-recursive solve (Dynare OccBin method)
+        # Uses precomputed slack + binding DRs; propagates period by period.
+        # ------------------------------------------------------------------
+        pwl_res <- .occbin_pwlinear_solve(
+          pwl_drs, y0_num, y_ss_num, eps_mat, regime_path,
+          T, n_endo, dyn$endo_names
         )
+        Y                <- pwl_res$Y
+        newton_converged <- pwl_res$converged
+        n_newton_iter    <- 0L
+        max_res_final    <- 0
+      } else {
+        # ------------------------------------------------------------------
+        # Inner Newton loop for the current regime path
+        # ------------------------------------------------------------------
+        newton_converged <- FALSE
+        res_hist         <- numeric(0)
 
-        max_res <- max(abs(sys$R))
-        max_res_final <- max_res
-        ## RELATIVE stop: every stacked equation's residual within tol
-        ## times the magnitude of its own terms (sum |J| |dy|, as
-        ## .obc_mult_keeps() does with M), plus a round-off floor relative to
-        ## the largest one (an equation whose terms are all round-off).
-        ## Absolute before (max|R| < tol): in small units the shock's own
-        ## residual passed at the steady-state start and the path stayed at
-        ## the steady state; in large units round-off never passed.
-        res_tol <- tol * sys$mag + 64 * .Machine$double.eps * max(sys$mag)
+        for (newton_iter in seq_len(max_iter)) {
+          n_newton_iter <- newton_iter
 
-        if (all(abs(sys$R) <= res_tol)) {
-          newton_converged <- TRUE
-          break
-        }
+          # Build stacked system
+          sys <- .occbin_build_stacked_system(
+            Y, y0_num, y_ss_num, eps_mat, meta, cmap_meta,
+            regime_fns, regime_path, params, T, n_endo,
+            exo_terminal = exo_term
+          )
 
-        # Solve J * delta = -R via sparse QR
-        delta_vec <- {
-          # Use Matrix's sparse solve
-          as.numeric(Matrix::solve(sys$J, -sys$R))
-        }
+          max_res <- max(abs(sys$R))
+          max_res_final <- max_res
+          ## RELATIVE stop: every stacked equation's residual within tol
+          ## times the magnitude of its own terms (sum |J| |dy|, as
+          ## .obc_mult_keeps() does with M), plus a round-off floor relative to
+          ## the largest one (an equation whose terms are all round-off).
+          ## Absolute before (max|R| < tol): in small units the shock's own
+          ## residual passed at the steady-state start and the path stayed at
+          ## the steady state; in large units round-off never passed.
+          res_tol <- tol * sys$mag + 64 * .Machine$double.eps * max(sys$mag)
 
-        if (anyNA(delta_vec)) {
-          .dynhr_warn("occbin_solve_path: singular Jacobian at Newton iter ", newton_iter,
-                  "; aborting Newton for current regime.")
-          break
-        }
+          ## or below tol and no longer falling: round-off of the equation's
+          ## constants, which `mag` does not see (.pf_newton_stop())
+          if (all(abs(sys$R) <= res_tol) ||
+              (max_res < tol && .pf_newton_stalled(max_res, res_hist))) {
+            newton_converged <- TRUE
+            break
+          }
+          res_hist <- c(res_hist, max_res)
 
-        # Line search (backtracking)
-        alpha <- step_size
-        if (line_search) {
-          # Evaluate residual norm at current point
-          norm_R0 <- max_res
-          for (ls_iter in seq_len(10L)) {
-            # Trial point
-            Y_trial <- Y
-            for (t in seq_len(T)) {
-              idx_t <- (t - 1L) * n_endo + seq_len(n_endo)
-              Y_trial[t, ] <- Y[t, ] + alpha * delta_vec[idx_t]
+          # Solve J * delta = -R via sparse QR
+          delta_vec <- {
+            # Use Matrix's sparse solve
+            as.numeric(Matrix::solve(sys$J, -sys$R))
+          }
+
+          if (anyNA(delta_vec)) {
+            .dynhr_warn("occbin_solve_path: singular Jacobian at Newton iter ", newton_iter,
+                    "; aborting Newton for current regime.")
+            break
+          }
+
+          # Line search (backtracking)
+          alpha <- step_size
+          if (line_search) {
+            # Evaluate residual norm at current point
+            norm_R0 <- max_res
+            for (ls_iter in seq_len(10L)) {
+              # Trial point
+              Y_trial <- Y
+              for (t in seq_len(T)) {
+                idx_t <- (t - 1L) * n_endo + seq_len(n_endo)
+                Y_trial[t, ] <- Y[t, ] + alpha * delta_vec[idx_t]
+              }
+              # Evaluate residual at trial point
+              trial_res <- .occbin_eval_residual(
+                Y_trial, y0_num, y_ss_num, eps_mat, meta,
+                regime_fns, regime_path, params, T, n_endo,
+                exo_terminal = exo_term
+              )
+              norm_R1 <- max(abs(trial_res))
+              # Armijo condition: norm_R1 <= (1 - alpha/2) * norm_R0, or the
+              # trial point already passes the (relative) stop above
+              if (norm_R1 <= (1 - alpha * 0.5) * norm_R0 ||
+                  all(abs(trial_res) <= res_tol))
+                break
+              alpha <- alpha * 0.5
             }
-            # Evaluate residual at trial point
-            trial_res <- .occbin_eval_residual(
-              Y_trial, y0_num, y_ss_num, eps_mat, meta,
-              regime_fns, regime_path, params, T, n_endo
-            )
-            norm_R1 <- max(abs(trial_res))
-            # Armijo condition: norm_R1 <= (1 - alpha/2) * norm_R0, or the
-            # trial point already passes the (relative) stop above
-            if (norm_R1 <= (1 - alpha * 0.5) * norm_R0 ||
-                all(abs(trial_res) <= res_tol))
-              break
-            alpha <- alpha * 0.5
+          }
+
+          # Update path
+          for (t in seq_len(T)) {
+            idx_t <- (t - 1L) * n_endo + seq_len(n_endo)
+            Y[t, ] <- Y[t, ] + alpha * delta_vec[idx_t]
           }
         }
+      }
 
-        # Update path
-        for (t in seq_len(T)) {
-          idx_t <- (t - 1L) * n_endo + seq_len(n_endo)
-          Y[t, ] <- Y[t, ] + alpha * delta_vec[idx_t]
+      if (n_constraints == 0L) {
+        # No constraints: done after first solve
+        converged <- newton_converged
+        break
+      }
+
+      # ------------------------------------------------------------------
+      # Complementarity check (regime flipping)
+      # ------------------------------------------------------------------
+      # For each constraint and period, check if the current regime is consistent
+      # with the solved path.  Use the parsed bind condition from the
+      # occbin_constraints block (via .occbin_eval_bind_condition) instead of
+      # the previous hardcoded heuristic.
+      #
+      # Y is in LEVELS; the evaluator handles steady_state(X) resolution and
+      # parameter substitution in the bound expression.
+
+      # Evaluate which constraint/period pairs should be binding.
+      #
+      # The complementarity check must use the NOTIONAL value of each constrained
+      # variable (what it would be under the relax/slack equation), NOT the realized
+      # Y. For a SLACK period the realized var already IS the notional (relax eq
+      # active), so Y is fine. For a BINDING period the realized var is pinned to the
+      # bound (e.g. r = r_lb), so `Y[t,var] < bound` is ALWAYS false → the period
+      # would immediately relax, re-violate, and the outer loop oscillates forever
+      # (the Phase-2 bug: nk_zlb hit max_regime_iter with 0 binding). The notional is
+      # recovered from the slack-regime residual of the relax equation:
+      #   relax_eq residual = var - notional  (equation_to_residual is lhs - rhs,
+      #   relax eq is `var = <expr>`), so  notional = Y[t,var] - relax_resid.
+      # Evaluating the all-slack residual at the current path gives relax_resid for
+      # every period; for slack periods relax_resid ~ 0 (eq satisfied) so the notional
+      # equals Y (no-op). We then run the SAME bind-condition evaluator on this
+      # notional path, so the bound/direction logic is shared and sign-robust.
+      #
+      # The same holds for pwlinear: the relax residual is evaluated on the
+      # piecewise-linear path itself.  (Previously pwlinear took
+      # the notional from the ALL-SLACK path -- the slack-policy prediction --
+      # which ignores how the binding periods themselves move the path.)
+      Y_notional <- Y
+      any_binding <- any(regime_path != 0L)
+      if (any_binding) {
+        # For slack periods: Y_notional = Y (relax eq is satisfied).
+        # For binding periods: Y_notional[t, bind_var] = what the bind var
+        # would be if not constrained, from the all-slack residual of the RELAX
+        # equation on the current path:
+        #   relax_eq residual = var - notional, so notional = var - residual.
+        R_slack <- .occbin_eval_residual(
+          Y, y0_num, y_ss_num, eps_mat, meta,
+          regime_fns, integer(T), params, T, n_endo,
+          exo_terminal = exo_term
+        )
+        slack_eq_indices <- regime_fns[[1L]]$eq_indices   # regime 0 = all slack
+        for (j in seq_len(n_constraints)) {
+          bind_bit <- 2L^(j - 1L)
+          vj   <- match(constraints[[j]]$var_name, dyn$endo_names)
+          posj <- match(constraints[[j]]$eq_relax, slack_eq_indices)
+          if (is.na(vj) || is.na(posj)) next
+          for (t in seq_len(T)) {
+            if (bitwAnd(regime_path[t], bind_bit) != 0L) {
+              relax_resid <- R_slack[(t - 1L) * n_endo + posj]
+              Y_notional[t, vj] <- Y[t, vj] - relax_resid
+            }
+          }
         }
       }
-    }
 
-    if (n_constraints == 0L) {
-      # No constraints: done after first solve
-      converged <- newton_converged
-      break
-    }
+      bind_mat <- .occbin_eval_bind_condition(Y_notional, dyn, y_ss_num, constraints, params)
 
-    # ------------------------------------------------------------------
-    # Complementarity check (regime flipping)
-    # ------------------------------------------------------------------
-    # For each constraint and period, check if the current regime is consistent
-    # with the solved path.  Use the parsed bind condition from the
-    # occbin_constraints block (via .occbin_eval_bind_condition) instead of
-    # the previous hardcoded heuristic.
-    #
-    # Y is in LEVELS; the evaluator handles steady_state(X) resolution and
-    # parameter substitution in the bound expression.
+      new_regime <- regime_path
+      any_flip   <- FALSE
 
-    # Evaluate which constraint/period pairs should be binding.
-    #
-    # The complementarity check must use the NOTIONAL value of each constrained
-    # variable (what it would be under the relax/slack equation), NOT the realized
-    # Y. For a SLACK period the realized var already IS the notional (relax eq
-    # active), so Y is fine. For a BINDING period the realized var is pinned to the
-    # bound (e.g. r = r_lb), so `Y[t,var] < bound` is ALWAYS false → the period
-    # would immediately relax, re-violate, and the outer loop oscillates forever
-    # (the Phase-2 bug: nk_zlb hit max_regime_iter with 0 binding). The notional is
-    # recovered from the slack-regime residual of the relax equation:
-    #   relax_eq residual = var - notional  (equation_to_residual is lhs - rhs,
-    #   relax eq is `var = <expr>`), so  notional = Y[t,var] - relax_resid.
-    # Evaluating the all-slack residual at the current path gives relax_resid for
-    # every period; for slack periods relax_resid ~ 0 (eq satisfied) so the notional
-    # equals Y (no-op). We then run the SAME bind-condition evaluator on this
-    # notional path, so the bound/direction logic is shared and sign-robust.
-    #
-    # The same holds for pwlinear: the relax residual is evaluated on the
-    # piecewise-linear path itself.  (Previously pwlinear took
-    # the notional from the ALL-SLACK path -- the slack-policy prediction --
-    # which ignores how the binding periods themselves move the path.)
-    Y_notional <- Y
-    any_binding <- any(regime_path != 0L)
-    if (any_binding) {
-      # For slack periods: Y_notional = Y (relax eq is satisfied).
-      # For binding periods: Y_notional[t, bind_var] = what the bind var
-      # would be if not constrained, from the all-slack residual of the RELAX
-      # equation on the current path:
-      #   relax_eq residual = var - notional, so notional = var - residual.
-      R_slack <- .occbin_eval_residual(
-        Y, y0_num, y_ss_num, eps_mat, meta,
-        regime_fns, integer(T), params, T, n_endo
-      )
-      slack_eq_indices <- regime_fns[[1L]]$eq_indices   # regime 0 = all slack
       for (j in seq_len(n_constraints)) {
         bind_bit <- 2L^(j - 1L)
-        vj   <- match(constraints[[j]]$var_name, dyn$endo_names)
-        posj <- match(constraints[[j]]$eq_relax, slack_eq_indices)
-        if (is.na(vj) || is.na(posj)) next
+
         for (t in seq_len(T)) {
-          if (bitwAnd(regime_path[t], bind_bit) != 0L) {
-            relax_resid <- R_slack[(t - 1L) * n_endo + posj]
-            Y_notional[t, vj] <- Y[t, vj] - relax_resid
+          is_binding  <- bitwAnd(regime_path[t], bind_bit) != 0L
+          should_bind <- bind_mat[j, t]
+
+          if (should_bind && !is_binding) {
+            # Should bind but currently slack → flip to binding
+            new_regime[t] <- bitwOr(new_regime[t], bind_bit)
+            any_flip <- TRUE
+          } else if (!should_bind && is_binding) {
+            # Currently binding but should be slack → flip to slack
+            new_regime[t] <- bitwAnd(new_regime[t], bitwNot(bind_bit))
+            any_flip <- TRUE
           }
         }
       }
-    }
 
-    bind_mat <- .occbin_eval_bind_condition(Y_notional, dyn, y_ss_num, constraints, params)
-
-    new_regime <- regime_path
-    any_flip   <- FALSE
-
-    for (j in seq_len(n_constraints)) {
-      bind_bit <- 2L^(j - 1L)
-
-      for (t in seq_len(T)) {
-        is_binding  <- bitwAnd(regime_path[t], bind_bit) != 0L
-        should_bind <- bind_mat[j, t]
-
-        if (should_bind && !is_binding) {
-          # Should bind but currently slack → flip to binding
-          new_regime[t] <- bitwOr(new_regime[t], bind_bit)
-          any_flip <- TRUE
-        } else if (!should_bind && is_binding) {
-          # Currently binding but should be slack → flip to slack
-          new_regime[t] <- bitwAnd(new_regime[t], bitwNot(bind_bit))
-          any_flip <- TRUE
-        }
+      if (!any_flip) {
+        # Regime path converged
+        converged <- newton_converged
+        break
       }
+
+      regime_path <- new_regime
     }
 
-    if (!any_flip) {
-      # Regime path converged
-      converged <- newton_converged
-      break
-    }
-
-    regime_path <- new_regime
+    list(Y = Y, regime_path = regime_path, converged = converged,
+         outer_iter = n_outer_iter, n_iter = n_newton_iter,
+         max_res = max_res_final)
   }
+
+  ## Timing of the shocks. "nonlinear": perfect foresight, the whole path is
+  ## known in period 1. "pwlinear": each shock is a surprise, as in Dynare's
+  ## OccBin -- solve again from every period with a shock, with that shock
+  ## only, and keep the path until the next one arrives.
+  starts <- 1L
+  if (method == "pwlinear" && !is.null(pwl_drs))
+    starts <- sort(unique(c(1L, which(rowSums(abs(eps_mat)) > 0))))
+  if (length(starts) == 1L) {
+    res <- solve_regimes(y0_num, eps_mat, regime_path)
+  } else {
+    ends <- c(starts[-1L] - 1L, T)
+    res  <- list(Y = matrix(NA_real_, T, n_endo,
+                            dimnames = list(NULL, dyn$endo_names)),
+                 regime_path = integer(T), converged = TRUE, outer_iter = 0L,
+                 n_iter = 0L, max_res = 0)
+    y_prev   <- y0_num
+    expected <- regime_path        # regimes expected from period `a` on
+    for (k in seq_along(starts)) {
+      a <- starts[k]
+      n_keep <- ends[k] - a + 1L
+      eps_k <- eps_mat * 0
+      eps_k[1L, ] <- eps_mat[a, ]
+      seg <- solve_regimes(y_prev, eps_k, expected)
+      res$Y[a:ends[k], ]      <- seg$Y[seq_len(n_keep), ]
+      res$regime_path[a:ends[k]] <- seg$regime_path[seq_len(n_keep)]
+      res$converged  <- res$converged && seg$converged
+      res$outer_iter <- max(res$outer_iter, seg$outer_iter)
+      y_prev   <- seg$Y[n_keep, ]
+      expected <- c(seg$regime_path[seq_len(T - n_keep) + n_keep],
+                    integer(n_keep))
+    }
+  }
+  Y             <- res$Y
+  regime_path   <- res$regime_path
+  converged     <- res$converged
+  n_outer_iter  <- res$outer_iter
+  n_newton_iter <- res$n_iter
+  max_res_final <- res$max_res
+  if (!converged)
+    .pf_warn_noconv("occbin_solve_path", max_res_final,
+                    if (n_constraints > 0L)
+                      " The regime path or the Newton iteration did not settle.")
 
   # Build output
   y_ss_mat <- matrix(rep(y_ss_num, T), nrow = T, byrow = TRUE)
@@ -1082,12 +1159,13 @@ occbin_solve_path <- function(compiled,
 #' @noRd
 .occbin_eval_residual <- function(Y, y0_num, y_ss_num, eps_mat,
                                    meta, regime_fns, regime_path,
-                                   params, T, n_endo) {
+                                   params, T, n_endo, exo_terminal = NULL) {
   R <- numeric(T * n_endo)
 
   for (t in seq_len(T)) {
     row_off <- (t - 1L) * n_endo
-    dy <- .pf_make_dy(meta, Y, y0_num, y_ss_num, eps_mat[t, ], t, T)
+    dy <- .pf_make_dy_exo(meta, Y, y0_num, y_ss_num, eps_mat, t, T,
+                           ncol(eps_mat), exo_terminal = exo_terminal)
     r_idx <- regime_path[t] + 1L
     rf <- regime_fns[[r_idx]]
     R[row_off + seq_len(n_endo)] <- rf$res_fn(dy, params, y_ss_num)
@@ -1181,7 +1259,7 @@ occbin_compute_irfs <- function(compiled, y_ss, model, params = NULL,
     shock_seq <- matrix(0, nrow = n_exo, ncol = n_periods)
     shock_seq[, 1L] <- E_imp[, k]
 
-    res <- occbin_solve_path(
+    res <- .pf_quiet_noconv(occbin_solve_path(
       compiled     = compiled,
       y0           = y0_num,
       y_ss         = y0_num,
@@ -1190,7 +1268,7 @@ occbin_compute_irfs <- function(compiled, y_ss, model, params = NULL,
       constraints  = constraints,
       method       = method,
       ...
-    )
+    ))
 
     # Use res$irf (deviation from SS) not res$Y (absolute levels).
     # res$irf = Y - y_ss_mat is computed inside occbin_solve_path.
@@ -1201,6 +1279,11 @@ occbin_compute_irfs <- function(compiled, y_ss, model, params = NULL,
     regime_paths[[k]] <- res$regime_path
     converged_v[[k]]  <- isTRUE(res$converged)
   }
+
+  if (!all(converged_v))
+    .dynhr_warn("occbin_compute_irfs: the path for shock(s) ",
+                paste(exo[!converged_v], collapse = ", "), " did not converge; ",
+                "see attr(., \"converged\").", class = "dynhr_warning_pf_noconv")
 
   class(irfs) <- "IRFCollection"
   attr(irfs, "n_periods")    <- n_periods

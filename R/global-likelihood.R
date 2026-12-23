@@ -221,6 +221,8 @@ make_log_posterior_global_pf <- function(model, data, prior_spec, obs_vars,
   force(poly_degree); force(n_quad); force(n_nodes)
   force(solve_tol); force(solve_max_iter); force(ess_frac)
 
+  .refuse_shock_skew(model, NULL, prior_spec$name,
+                     "make_log_posterior_global_pf")
   power <- .dynhr_opt("power_posterior", power, default = 1)
   if (!is.numeric(power) || length(power) != 1L || !is.finite(power) ||
       power <= 0)
@@ -314,9 +316,8 @@ make_log_posterior_global_pf <- function(model, data, prior_spec, obs_vars,
       if (anyNA(obs_idx)) return(NULL)
 
       Sigma_e <- .get_shock_cov(model, g$shock_names, params)
-      Le <- tryCatch(t(chol(Sigma_e)), error = function(e)
-        .tpf_psd_sqrt(Sigma_e))
-      if (is.null(Le) || !all(is.finite(Le))) return(NULL)
+      Le <- .global_shock_root(Sigma_e)
+      if (is.null(Le)) return(NULL)
 
       ## Stationary initialisation of the state LAG from the first-order
       ## solution -- the same P0 kalman_filter(lik_init = "stationary") uses,
@@ -386,7 +387,7 @@ make_log_posterior_global_pf <- function(model, data, prior_spec, obs_vars,
     stop("make_log_posterior_global_pf: the model has no state variables, so ",
          "there is no projection policy to filter with.", call. = FALSE)
 
-  .global_shock_pairing(compiled, params, ss_vals, state_names,
+  .global_shock_pairing(compiled, ss$params %||% params, ss_vals, state_names,
                         context = "make_log_posterior_global_pf")
   invisible(TRUE)
 }

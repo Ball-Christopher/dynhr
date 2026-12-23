@@ -1,6 +1,6 @@
 Package: dynhr
 Title: DSGE Modelling Toolkit (Parsing, Solving, Estimating, Diagnosing)
-Version: 0.9.4.81
+Version: 0.9.4.91
 Authors@R: c(
     person("Chris", "Ball", role = c("aut", "cre"),
            email = "chrispball1@gmail.com"))
@@ -414,6 +414,7 @@ Collate:
     'run-full-estimation.R'
     'options.R'
     'conditions.R'
+    'match-names.R'
     'run-record.R'
     'estimation-spec.R'
     'spec-serialize.R'

@@ -162,7 +162,8 @@
 #'   \code{"html"}, \code{"pdf"}, \code{"md"}.  Ignored for the low-level API.
 #' @param report_file     File path stem for the report (without extension).
 #' @param output_dir      Directory for report outputs.
-#' @param ...             Additional arguments (reserved).
+#' @param ...             Not used: an unknown argument is an error. With a
+#'   posterior result, \code{bayesian_irf = TRUE} adds posterior IRF bands.
 #' @return A named list of \code{dynhr_diagnostic} objects with class
 #'   \code{"dynhr_diagnostic_suite"}.
 #' @noRd
@@ -224,8 +225,27 @@ run_all_diagnostics <- function(model            = NULL,
                                 output_dir      = ".",
                                 ...) {
 
+  ## `...` takes nothing but the posterior path's `bayesian_irf`: a misspelt
+  ## argument name used to be dropped without a word.
+  from_posterior <- inherits(model, "dynhr_posterior_result")
+  dots <- list(...)
+  known <- if (from_posterior) "bayesian_irf" else character(0)
+  unknown <- setdiff(names(dots) %||% rep("", length(dots)), known)
+  if (length(unknown))
+    .dynhr_abort("run_diagnostics: unknown argument(s): ",
+                 paste(ifelse(nzchar(unknown), unknown, "<unnamed>"),
+                       collapse = ", "), ".",
+                 class = "dynhr_error_unknown_argument")
+
   # ---- Auto-dispatch: if first arg is dynhr_posterior_result ----
-  if (inherits(model, "dynhr_posterior_result")) {
+  if (from_posterior) {
+    ## Every argument the caller gave is forwarded (they match formals of this
+    ## function, so none of them is in `...`).
+    supplied <- setdiff(names(match.call(expand.dots = FALSE))[-1L],
+                        c("model", "report", "report_file", "output_dir",
+                          "verbose", "halt_on_identification_fail", "..."))
+    supplied <- mget(supplied, envir = environment())
+    supplied <- supplied[!vapply(supplied, is.null, logical(1))]
     return(.run_diagnostics_from_posterior(
       posterior    = model,
       report       = match.arg(report),
@@ -233,7 +253,8 @@ run_all_diagnostics <- function(model            = NULL,
       output_dir   = output_dir,
       verbose      = verbose,
       halt_on_identification_fail = halt_on_identification_fail,
-      ...
+      bayesian_irf = dots$bayesian_irf %||% FALSE,
+      supplied     = supplied
     ))
   }
 
@@ -245,6 +266,15 @@ run_all_diagnostics <- function(model            = NULL,
   d20_weighting <- match.arg(d20_weighting)
 
   results <- list()
+
+  ## The caller's parameter point on top of the calibration: whatever rebuilds
+  ## the model below starts here, never from the .mod values alone.
+  params_full <- if (!is.null(params) && !is.null(model))
+    .diag_full_params(model, params) else params
+  ## Parameters computed in steady_state_model belong to the point too.
+  if (!is.null(params_full) && !is.null(model))
+    params_full <- .params_at_ss(model, params_full,
+                                 if (is.list(ss)) ss$params else params)
 
   .msg <- function(txt) if (verbose) .dynhr_inform("[dynhr] ", txt)
 
@@ -399,7 +429,8 @@ run_all_diagnostics <- function(model            = NULL,
     ## Without those inputs D23 reports INFO (rank not checked).
     results$d23 <- .safe_diag("D23", function() {
       if (!is.null(model) && !is.null(compiled) && length(obs_names) > 0L) {
-        d23_fn <- .d23_state_space_solve_fn(model, compiled, obs_names)
+        d23_fn <- .d23_state_space_solve_fn(model, compiled, obs_names,
+                                            params = params_full)
         d23_dr <- d23_fn(params_id)
         if (is.null(d23_dr))
           .dynhr_abort("the model does not solve at params.")
@@ -445,6 +476,7 @@ run_all_diagnostics <- function(model            = NULL,
     results$d25 <- .safe_diag("D25", function()
       d25_higher_order_identification(
         params = params_id, model = model, compiled = compiled,
+        base_params = params_full,
         obs_names = if (length(obs_names) > 0L) obs_names,
         Sigma_e = sigma_e, param_names = names(params_id),
         meta = meta, verbose = verbose))
@@ -496,8 +528,18 @@ run_all_diagnostics <- function(model            = NULL,
         if (!is.null(data) && all(obs_names %in% colnames(data))) {
           d26_Om <- .d20_moment_sampling_cov(
             as.matrix(data[, obs_names, drop = FALSE]), max_lag = 4L)
-          d26_W <- crossprod(.robust_Omega_inv_sqrt(d26_Om))
-          dimnames(d26_W) <- dimnames(d26_Om)
+          ## Redundant or too many moments for the sample: weight the largest
+          ## usable subset (as D20 does) instead of failing.
+          d26_use <- .d20_usable_moments(d26_Om)
+          if (is.null(d26_use$names))
+            .dynhr_abort("D26: no usable set of data moments (", d26_use$why,
+                         ").")
+          d26_W <- crossprod(d26_use$Wh)
+          dimnames(d26_W) <- list(d26_use$names, d26_use$names)
+          if (!is.null(d26_use$why)) {
+            d26_all <- d26_fn
+            d26_fn <- function(theta) d26_all(theta)[d26_use$names]
+          }
         }
       }
       d26_missing <- setdiff(c(param_names_c, param_names_e), names(params))
@@ -527,7 +569,7 @@ run_all_diagnostics <- function(model            = NULL,
   if (!is.null(model_solve_fn) && !is.null(prior_draw_fn) && !is.null(data_moments)) {
     .msg("D4: Prior predictive checks...")
     # The posterior path hands data_moments as list(sigma_y, mean_y) (the D9
-    # form); its model_solve_fn returns sd_<var>/vd_<var>_<shock>. D4 needs a
+    # form); its model_solve_fn returns sd_<obs> and (auto)covariances. D4 needs a
     # named numeric vector, so compare the observables' sample SDs by name.
     # (Passing the list straight through skipped all 500 draws -> always NA.)
     d4_data_moments <- data_moments
@@ -645,7 +687,8 @@ run_all_diagnostics <- function(model            = NULL,
       cn12 <- colnames(shocks)
       if (is.matrix(shocks) && !is.null(model) && !is.null(cn12) &&
           all(cn12 %in% model$varexo_names)) {
-        p12 <- apply_theta_to_params(model, params %||% numeric(0))
+        p12 <- params_full %||%
+          .params_at_ss(model, model$param_values, model$param_values)
         sd12 <- sqrt(diag(as.matrix(.get_shock_cov(model, cn12, p12))))
         names(sd12) <- cn12
       }
@@ -685,10 +728,19 @@ run_all_diagnostics <- function(model            = NULL,
     # (scalar = same for all); the time-varying me_extra is NOT included --
     # D13 compares stationary second moments.
     d13_me <- .d13_me_var_from_mode(mode_result, obs_names %||% colnames(data))
-    results$d13 <- .safe_diag("D13", function()
+    results$d13 <- .safe_diag("D13", function() {
+      if (.diag_has_gaps(data, obs_names))
+        return(.make_result(pass = NA, summary = paste(
+          "D13: data contain missing or non-finite values; the VAR needs a",
+          "balanced sample.")))
+      ## D13 takes no `params`: hand it the shock covariance at the caller's
+      ## point (without one it would fall back to dr$Sigma_e or the .mod file).
+      if (is.null(sigma_e) && !is.null(params) && !is.null(model))
+        sigma_e <- .resolve_sigma_e(dr, model, params_full)
       d13_cross_equation_restrictions(
         dr = dr, data = data, obs_names = obs_names,
-        sigma_e = sigma_e, model = model, me_var = d13_me, meta = meta))
+        sigma_e = sigma_e, model = model, me_var = d13_me, meta = meta)
+    })
   } else {
     .msg("D13: Cross-equation restrictions (placeholder -- dr or data not provided)...")
     results$d13 <- .safe_diag("D13", function() d13_cross_equation_restrictions())
@@ -816,7 +868,11 @@ run_all_diagnostics <- function(model            = NULL,
   if (!is.null(params) && d29_obs_ok && !is.null(d29_fn)) {
     .msg("D29: Data constraints (Stock-Wright S test, INFO)...")
     results$d29 <- .safe_diag("D29", function()
-      d29_data_driven_constraints(
+      if (.diag_has_gaps(data, obs_names))
+        .make_result(pass = NA, summary = paste(
+          "D29: data contain missing or non-finite values; the moment tests",
+          "need a balanced sample."))
+      else d29_data_driven_constraints(
         data = as.matrix(data[, obs_names, drop = FALSE]), model_solve_fn = d29_fn,
         theta = params_id, param_names = param_names, max_lag = 4L,
         model_acov_fn = d29_acov,
@@ -862,7 +918,9 @@ run_all_diagnostics <- function(model            = NULL,
     results$d32 <- .safe_diag("D32", function() {
       sys32 <- if (!is.null(dr)) dr$sys_mat else NULL
       ss32  <- if (is.list(ss)) ss$values else ss
-      p32   <- params %||% (if (!is.null(model)) model$param_values)
+      p32   <- params_full %||% (if (!is.null(model)) model$param_values)
+      if (!is.null(model) && !is.null(p32))
+        p32 <- .params_at_ss(model, p32, if (is.list(ss)) ss$params)
       if (is.null(sys32) && !is.null(compiled) && !is.null(ss32) &&
           !is.null(p32))
         sys32 <- extract_system_matrices_fast(
@@ -870,9 +928,11 @@ run_all_diagnostics <- function(model            = NULL,
       Se32 <- sigma_e
       if (is.null(Se32) && !is.null(model) && !is.null(dr) && !is.null(p32))
         Se32 <- .get_shock_cov(model, dr$exo_names, p32)
+      specs32 <- if (is.null(p32)) obc_specs else
+        .obc_specs_at(obc_specs, p32) %||% obc_specs
       d32_obc_binding_summary(
         sys = sys32, dr_slack = dr, Sigma_e = Se32,
-        obc_specs = obc_specs, obs_idx = if (!is.null(dr)) dr$obs_idx else NULL,
+        obc_specs = specs32, obs_idx = if (!is.null(dr)) dr$obs_idx else NULL,
         model = model, meta = meta)
     })
   } else {
@@ -939,7 +999,8 @@ run_all_diagnostics <- function(model            = NULL,
   if (!is.null(model)) {
     .msg("D33: structural-vs-reduced-form...")
     results$d33 <- .safe_diag("D33", function()
-      d33_structural_vs_reduced_form(model = model, meta = meta))
+      d33_structural_vs_reduced_form(model = model, param_values = params_full,
+                                     meta = meta))
   }
 
   # --- Deep-Parameter Passport: synthesis over the identification block ---
@@ -1090,7 +1151,10 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
 #' @param report_file File path stem (without extension).
 #' @param output_dir  Output directory.
 #' @param verbose     Print progress.
-#' @param ...         Additional arguments forwarded to \code{run_all_diagnostics()}.
+#' @param supplied    Named list of the other \code{run_all_diagnostics()}
+#'   arguments the caller gave; each overrides what the posterior result
+#'   provides. Arguments that would mix a second parameter point or solution
+#'   into the posterior-mean one are refused.
 #' @return A \code{dynhr_diagnostic_suite} object, invisibly.  When
 #'   \code{report != "none"}, also writes the report file.
 #' @noRd
@@ -1101,8 +1165,17 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
                                              verbose      = TRUE,
                                              halt_on_identification_fail = FALSE,
                                              bayesian_irf = FALSE,
-                                             ...) {
+                                             supplied     = list()) {
   report <- match.arg(report)
+
+  refused <- intersect(names(supplied), c("compiled", "dr", "ss", "params",
+                                          "solved", "mode_result"))
+  if (length(refused))
+    .dynhr_abort("run_diagnostics: `", paste(refused, collapse = "`, `"),
+                 "` cannot be supplied with a posterior result, which is ",
+                 "described at its own posterior mean. Call run_diagnostics() ",
+                 "with model, compiled, dr and params to evaluate elsewhere.",
+                 class = "dynhr_error_posterior_argument")
 
   mode_res <- posterior$mode_result
   solved   <- mode_res$solved
@@ -1112,7 +1185,7 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
   dr         <- solved$dr
   ss         <- if (!is.null(solved$ss)) solved$ss$values else NULL
   params     <- posterior$posterior_mean
-  priors     <- mode_res$prior_spec
+  priors     <- supplied$priors %||% mode_res$prior_spec
 
   ## ---- ONE point: the posterior-mean re-solve (0.9.4) ---------
   ## Until 0.9.4 this wrapper mixed two points: `dr` and `ss` were the
@@ -1152,10 +1225,10 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
     for (nm in names(params))
       if (!nm %in% names(params_post)) params_post[[nm]] <- params[[nm]]
   }
-  data       <- mode_res$data
-  obs_names  <- mode_res$obs_vars
+  data       <- supplied$data %||% mode_res$data
+  obs_names  <- supplied$obs_names %||% mode_res$obs_vars
   param_names <- priors$name
-  draws      <- posterior$pooled_draws
+  draws      <- supplied$draws %||% posterior$pooled_draws
   ## Provenance (0.9.4 report review D3): run_all_diagnostics() reads the
   ## sampler settings off attributes of `draws`; the posterior result keeps
   ## them in $meta, so hand them over here rather than reporting "not
@@ -1305,16 +1378,14 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
     ms_cache <- cache_system_structure(compiled)
     ms_state <- new.env(parent = emptyenv())
     ms_state$ss_warm <- NULL
+    ## Second moments of the OBSERVABLES, up to the autocovariance lag of the
+    ## data-moment function D20 / D26 / D29 use. Until 0.9.4.88 this returned
+    ## standard deviations and variance shares only, so persistence and shock
+    ## size could not be told apart and identified models failed D1 / D20.
+    ms_obs <- obs_names %||% model$var_names
     ms_moments <- function(sol) {
-      moments  <- compute_moments(sol$dr, model, params = sol$params)
-      sd_named <- moments$std_dev
-      names(sd_named) <- paste0("sd_", names(sd_named))
-      vd       <- moments$var_decomp_pct
-      vd_named <- as.numeric(vd)
-      names(vd_named) <- paste0("vd_",
-                                 rep(rownames(vd), ncol(vd)), "_",
-                                 rep(colnames(vd), each = nrow(vd)))
-      c(sd_named, vd_named)
+      .diag_obs_moments(compute_moments(sol$dr, model, n_ar = 4L,
+                                        params = sol$params), ms_obs)
     }
     ms_names <- names(ms_moments(post_sol))
     ms_na    <- stats::setNames(rep(NA_real_, length(ms_names)), ms_names)
@@ -1376,13 +1447,18 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
 
   # Chains list for multi-chain convergence
   chains_list <- NULL
-  if (!is.null(posterior$chains)) {
+  ## supplied draws are not the posterior result's chains
+  if (!is.null(posterior$chains) && is.null(supplied$draws)) {
     chains_list <- list()
     for (m in names(posterior$chains)) {
       if (!is.null(posterior$chains[[m]]$chains)) {
         for (ch in posterior$chains[[m]]$chains) {
           if (!is.null(ch$chain))
-            chains_list <- c(chains_list, list(ch$chain))
+            ## one DIME result holds many walkers: each is a chain
+            chains_list <- c(chains_list,
+              if (identical(ch$sampler, "dime"))
+                .dime_walker_chains(ch$chain, ch$n_walkers)
+              else list(ch$chain))
         }
       }
     }
@@ -1394,6 +1470,7 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
   if (!is.null(model$source_file) && !is.na(model$source_file)) {
     model_name <- tools::file_path_sans_ext(basename(model$source_file))
   }
+  model_name <- supplied$model_name %||% model_name
 
   # Collect Ramsey result if present
   ramsey_result <- solved$ramsey
@@ -1426,10 +1503,11 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
     mode_result      = mode_res,
     ramsey_result    = ramsey_result,
     obc_specs        = mode_res$obc_specs,
+    model_name       = model_name,
     verbose          = verbose,
-    halt_on_identification_fail = halt_on_identification_fail,
-    ...
+    halt_on_identification_fail = halt_on_identification_fail
   )
+  diag_args[names(supplied)] <- supplied
   if (is.null(diag_args$param_bounds) && !is.null(param_bounds))
     diag_args$param_bounds <- param_bounds
   results <- do.call(run_all_diagnostics, diag_args)
@@ -1627,4 +1705,16 @@ run_model_diagnostics <- function(model, dr = NULL, ss = NULL, verbose = TRUE) {
     if (is.finite(w) && w > 0) out[[priors$name[i]]] <- w
   }
   out
+}
+
+
+## Missing / non-finite observations among the observables. Data problems are
+## reported by the data diagnostic; a check that needs a balanced sample has
+## then not run (INFO), it has not failed.
+#' @noRd
+.diag_has_gaps <- function(data, obs_names = NULL) {
+  m <- as.matrix(data)
+  if (!is.null(obs_names) && all(obs_names %in% colnames(m)))
+    m <- m[, obs_names, drop = FALSE]
+  !all(is.finite(m))
 }

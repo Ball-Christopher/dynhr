@@ -244,6 +244,7 @@ solve_third_cumulant <- function(dr3, compiled, ss, params, sigma3 = NULL) {
   if (!inherits(dr3, "DecisionRules3")) {
     stop("dr3 must be a DecisionRules3 object from solve_perturbation_order3().")
   }
+  .refuse_loglinear_rule(dr3, "solve_third_cumulant")
 
   n         <- length(dr3$endo_names)
   n_u       <- length(dr3$exo_names)
@@ -542,6 +543,8 @@ solve_sigma_cross <- function(dr3, compiled, ss, params, Sigma_e = NULL) {
   if (!inherits(dr3, "DecisionRules3")) {
     stop("dr3 must be a DecisionRules3 from solve_perturbation_order3().")
   }
+  .refuse_loglinear_rule(dr3, "solve_sigma_cross")
+  Sigma_e <- .check_sigma_e(Sigma_e, dr3$exo_names, "solve_sigma_cross")
   compiled_order <- compiled$dynamic$max_order
   if (!is.null(compiled_order) && compiled_order < 2L) {
     stop(sprintf(

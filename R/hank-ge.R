@@ -24,6 +24,33 @@
 ## --------------------------------------------------------------------------
 
 
+## Long-run income-state shares reached from equal shares (the lazy chain, so a
+## periodic Pi converges too). Unlike an eigenvector it is well defined when Pi
+## is reducible, e.g. diag(2) for permanent types.
+#' @noRd
+.hank_income_weights <- function(Pi) {
+  M <- (diag(nrow(Pi)) + as.matrix(Pi)) / 2
+  for (i in 1:50) {
+    M <- M %*% M
+    M <- M / rowSums(M)
+  }
+  colMeans(M)
+}
+
+
+## The firm block takes aggregate labour to be 1 (K(r), w(r), output and every
+## Jacobian), so the income states must have stationary mean 1.
+#' @noRd
+.hank_check_unit_labour <- function(Pi, e, caller) {
+  L <- sum(.hank_income_weights(Pi) * e)
+  if (!is.finite(L) || abs(L - 1) > 1e-8)
+    .dynhr_abort(caller, "(): the income states must have stationary mean 1 ",
+                 "(aggregate labour is 1); E[e] = ", format(L, digits = 8),
+                 ". Pass e / sum(pi * e), as hank_income_rouwenhorst() does.",
+                 class = "dynhr_error_invalid_argument")
+}
+
+
 #' Krusell-Smith general-equilibrium steady state
 #'
 #' Solves for the equilibrium interest rate \eqn{r^*} at which household
@@ -40,6 +67,9 @@
 #' @return A list of class \code{hank_ks} with \code{r}, \code{w}, \code{K},
 #'   \code{Z}, the calibration, and the steady-state \code{block}
 #'   (\code{\link{hank_het_block}}).
+#'   The list also carries \code{goods_gap}, \code{(Y - C - delta K) / Y}: it
+#'   is nonzero when households save beyond the top of the asset grid, and
+#'   above 1 percent in size a warning is raised.
 #' @seealso \code{\link{hank_income_rouwenhorst}}, \code{\link{hank_asset_grid}},
 #'   \code{\link{hank_het_block}}, \code{\link{hank_ks_model}},
 #'   \code{\link{hank_het_jacobian}}
@@ -47,7 +77,7 @@
 #' ## Small grids keep the example quick; production calibrations use
 #' ## n = 7 income states and 500+ asset points.
 #' inc    <- hank_income_rouwenhorst(rho = 0.95, sigma = 0.5, n = 3)
-#' a_grid <- hank_asset_grid(amax = 50, n = 100, amin = 0)
+#' a_grid <- hank_asset_grid(amax = 200, n = 100, amin = 0)
 #'
 #' ks <- hank_ks_steady(a_grid, inc$Pi, inc$e, beta = 0.98, eis = 1,
 #'                      alpha = 0.36, delta = 0.025)
@@ -58,6 +88,7 @@
 #' @export
 hank_ks_steady <- function(a_grid, Pi, e, beta, eis, alpha, delta, Z = 1,
                            r_bracket = NULL) {
+  .hank_check_unit_labour(Pi, e, "hank_ks_steady")
   K_of_r <- function(r) ((r + delta) / (alpha * Z))^(1 / (alpha - 1))
   w_of_r <- function(r) (1 - alpha) * Z * K_of_r(r)^alpha
   A_of_r <- function(r) {
@@ -71,12 +102,30 @@ hank_ks_steady <- function(a_grid, Pi, e, beta, eis, alpha, delta, Z = 1,
   sol <- stats::uniroot(f, interval = r_bracket, tol = 1e-10)
   r <- sol$root; w <- w_of_r(r); K <- K_of_r(r)
   blk <- hank_het_block(a_grid, Pi, e, beta = beta, eis = eis, r = r, w = w)
+  goods_gap <- .hank_goods_gap(Z * K^alpha, blk$C, delta * K, a_grid,
+                               "hank_ks_steady")
   structure(list(r = r, w = w, K = K, Z = Z, alpha = alpha, delta = delta,
                  beta = beta, eis = eis, block = blk,
-                 mkt_residual = blk$A - K),
+                 mkt_residual = blk$A - K, goods_gap = goods_gap),
             class = c("hank_ks", "hank_block"))
 }
 
+
+#' Goods-market gap of a steady state, as a share of output
+#'
+#' The goods market is the check on the asset grid: mass saving past the top
+#' gridpoint is held there, so those savings vanish from the accounts.  Warns
+#' above 1 percent.
+#' @noRd
+.hank_goods_gap <- function(Y, C, investment, a_grid, caller) {
+  gap <- (Y - C - investment) / Y
+  if (abs(gap) > 0.01)
+    .dynhr_warn(caller, "(): the goods market misses clearing by ",
+                format(100 * gap, digits = 2), "% of output: households ",
+                "save beyond the top of the asset grid (amax = ",
+                format(max(a_grid)), "). Raise amax.")
+  gap
+}
 
 #' Krusell-Smith general-equilibrium steady state with a MIXTURE household
 #'
@@ -112,7 +161,8 @@ hank_ks_steady <- function(a_grid, Pi, e, beta, eis, alpha, delta, Z = 1,
 #'   \code{blocks} (list of \code{K} \code{\link{hank_het_block}} objects, all
 #'   solved at the clearing \code{(r, w)}), and \code{mkt_residual}
 #'   (\code{Sum_k omega_k*blocks[[k]]$A - K}, the mixture analog of
-#'   \code{hank_ks}'s \code{mkt_residual}).
+#'   \code{hank_ks}'s \code{mkt_residual}), and \code{goods_gap}, as in
+#'   \code{hank_ks_steady}.
 #' @export
 hank_mixture_ks_steady <- function(a_grid, Pi, e, betas, omega, eis = 1,
                                    alpha, delta, Z = 1, r_bracket = NULL) {
@@ -125,6 +175,7 @@ hank_mixture_ks_steady <- function(a_grid, Pi, e, betas, omega, eis = 1,
   if (abs(sum(omega) - 1) > 1e-8)
     stop(sprintf(
       "hank_mixture_ks_steady(): 'omega' must sum to 1 (sum = %.6f).", sum(omega)))
+  .hank_check_unit_labour(Pi, e, "hank_mixture_ks_steady")
   K_of_r <- function(r) ((r + delta) / (alpha * Z))^(1 / (alpha - 1))
   w_of_r <- function(r) (1 - alpha) * Z * K_of_r(r)^alpha
   A_of_r <- function(r) {
@@ -185,9 +236,12 @@ hank_mixture_ks_steady <- function(a_grid, Pi, e, betas, omega, eis = 1,
     hank_het_block(a_grid, Pi, e, beta = betas[k], eis = eis, r = r, w = w))
   A_mix <- sum(vapply(seq_along(blocks), function(k) omega[k] * blocks[[k]]$A,
                        numeric(1)))
+  C_mix <- sum(vapply(seq_along(blocks), function(k) omega[k] * blocks[[k]]$C,
+                       numeric(1)))
+  goods_gap <- .hank_goods_gap(Z * K^alpha, C_mix, delta * K, a_grid, "hank_mixture_ks_steady")
   structure(list(r = r, w = w, K = K, Z = Z, alpha = alpha, delta = delta,
                  betas = betas, omega = omega, eis = eis, blocks = blocks,
-                 mkt_residual = A_mix - K),
+                 mkt_residual = A_mix - K, goods_gap = goods_gap),
             class = c("hank_mixture_ks", "hank_block"))
 }
 
@@ -245,7 +299,8 @@ hank_mixture_ks_steady <- function(a_grid, Pi, e, betas, omega, eis = 1,
 #'   \code{alpha}, \code{delta}), the per-type steady-state \code{blocks}
 #'   (list of \code{K} \code{\link{hank_het_block}} objects, each built from
 #'   its OWN \code{Pi}/\code{e}, all solved at the clearing \code{(r, w)}),
-#'   and \code{mkt_residual}.
+#'   \code{mkt_residual}, and \code{goods_gap}, as in
+#'   \code{\link{hank_ks_steady}}.
 #' @export
 hank_mixture_ks_steady_hetinc <- function(a_grid, types, omega, eis = 1,
                                           alpha, delta, Z = 1,
@@ -267,6 +322,14 @@ hank_mixture_ks_steady_hetinc <- function(a_grid, types, omega, eis = 1,
     stop(sprintf(
       "hank_mixture_ks_steady_hetinc(): 'omega' must sum to 1 (sum = %.6f).",
       sum(omega)))
+  ## Aggregate labour is the omega-weighted mean income over the types.
+  L <- sum(omega * vapply(types, function(tt)
+    sum(.hank_income_weights(tt$Pi) * tt$e), numeric(1)))
+  if (!is.finite(L) || abs(L - 1) > 1e-8)
+    .dynhr_abort("hank_mixture_ks_steady_hetinc(): aggregate labour is 1, but ",
+                 "the omega-weighted stationary mean of the types' income ",
+                 "states is ", format(L, digits = 8), ". Rescale the `e`.",
+                 class = "dynhr_error_invalid_argument")
 
   K_of_r <- function(r) ((r + delta) / (alpha * Z))^(1 / (alpha - 1))
   w_of_r <- function(r) (1 - alpha) * Z * K_of_r(r)^alpha
@@ -321,9 +384,12 @@ hank_mixture_ks_steady_hetinc <- function(a_grid, types, omega, eis = 1,
   blocks <- lapply(types, type_block, r = r, w = w)
   A_mix <- sum(vapply(seq_along(blocks), function(k) omega[k] * blocks[[k]]$A,
                        numeric(1)))
+  C_mix <- sum(vapply(seq_along(blocks), function(k) omega[k] * blocks[[k]]$C,
+                       numeric(1)))
+  goods_gap <- .hank_goods_gap(Z * K^alpha, C_mix, delta * K, a_grid, "hank_mixture_ks_steady_hetinc")
   structure(list(r = r, w = w, K = K, Z = Z, alpha = alpha, delta = delta,
                  betas = betas, omega = omega, eis = eis, blocks = blocks,
-                 mkt_residual = A_mix - K),
+                 mkt_residual = A_mix - K, goods_gap = goods_gap),
             class = c("hank_mixture_ks", "hank_block"))
 }
 
@@ -411,6 +477,7 @@ hank_mixture_ks_assemble <- function(a_grid, types, omega, r, w,
 #'   Jacobian blocks \code{Jr_K, Jr_Z, Jw_K, Jw_Z}, and \code{expectations}.
 #' @export
 hank_ks_ge_jacobian <- function(ks, T_h, expectations = NULL) {
+  .hank_refuse_tax(ks, "hank_ks_ge_jacobian")
   alpha <- ks$alpha; delta <- ks$delta; Z <- ks$Z; K <- ks$K
   ## Firm simple-block Jacobians (K_{t-1} predetermined -> lag = subdiagonal).
   dr_dKlag <- alpha * (alpha - 1) * Z * K^(alpha - 2)
@@ -499,6 +566,7 @@ hank_ks_linear_irf <- function(ks, dZ, ge = NULL, expectations = NULL) {
 hank_ks_nonlinear_irf <- function(ks, Z_path, ge = NULL, tol = 1e-9,
                                   maxit = 50L) {
   T_h <- length(Z_path)
+  .hank_refuse_tax(ks, "hank_ks_nonlinear_irf")
   if (is.null(ge)) ge <- hank_ks_ge_jacobian(ks, T_h)
   if (!is.null(ge$expectations))
     .dynhr_abort("hank_ks_nonlinear_irf: `ge` was built with behavioural ",
@@ -612,6 +680,7 @@ hank_steady_state_scan <- function(a_grid = NULL, Pi = NULL, e = NULL,
                    "calibration or 'excess_fn'; missing: ",
                    paste(missing_args, collapse = ", "), ".",
                    class = "dynhr_error_input")
+    .hank_check_unit_labour(Pi, e, "hank_steady_state_scan")
     K_of_r <- function(r) ((r + delta) / (alpha * Z))^(1 / (alpha - 1))
     w_of_r <- function(r) (1 - alpha) * Z * K_of_r(r)^alpha
     excess_fn <- function(r)

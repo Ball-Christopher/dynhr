@@ -43,9 +43,12 @@
 #' @param jump_vars  Character vector: names of jump (non-predetermined) variables.
 #' @param dyn_col_map Data frame with columns name, lead_lag, col.
 #' @param ss       Numeric vector: steady state (for SS-oracle arg).
+#' @param xpp      Numeric vector (length nx): the states one period after
+#'   \code{xp}, from the local state policy. Used for a variable that has both a
+#'   lead and a lag (a state that also appears at t+1); only needed then.
 #' @return Named numeric vector `dy` suitable for jacobian_fn / residuals_fn.
 #' @noRd
-.dp_build_dy <- function(xp, y, xt, yp, state_vars, jump_vars, dyn_col_map, ss) {
+.dp_build_dy <- function(xp, y, xt, yp, state_vars, jump_vars, dyn_col_map, ss, xpp) {
   n_cols <- nrow(dyn_col_map)
   dy <- numeric(n_cols)
   names(dy) <- character(n_cols)  # will be named below
@@ -69,8 +72,8 @@
         idx <- match(nm, state_vars)
         dy[k] <- xp[idx]
       } else {
-        # state at t+n (n>=1): approximate via ss (should not occur in standard models)
-        dy[k] <- if (nm %in% names(ss)) ss[[nm]] else 0
+        # a state with a lead (mixed variable): x at t+1 = hhat(xp)
+        dy[k] <- xpp[match(nm, state_vars)]
       }
     } else if (nm %in% jump_vars) {
       if (ll == 0L) {
@@ -118,9 +121,13 @@
 #'   of f w.r.t. xp picks up a chain-rule term J[, jump@+1] \%*\% gg_df that is
 #'   added to the xp block of Eaa.  Omitting it zeroes the forward-looking
 #'   jumps' response and gives the wrong IFT local rule.
+#' @param hh_df Numeric matrix (nx x nx): slope of the current local state
+#'   policy, d x(t+1) / d xp. Required when a variable has both a lead and a
+#'   lag, for the same reason as \code{gg_df}:
+#'   a variable with both a lead and a lag appears at t+1 through hhat(xp).
 #' @return List with Eaa (n_eq x (nx+ny)) and Ebb (n_eq x nx).
 #' @noRd
-.dp_split_jacobian <- function(J, state_vars, jump_vars, dyn_col_map, gg_df) {
+.dp_split_jacobian <- function(J, state_vars, jump_vars, dyn_col_map, gg_df, hh_df) {
   nx <- length(state_vars)
   ny <- length(jump_vars)
 
@@ -145,23 +152,26 @@
     if (length(k) == 1L) Eaa[, nx + j] <- J[, k]
   }
 
-  ## Chain-rule correction for the xp block.  The next-period jumps are not
-  ## free: yp = ghat(xp) = gg$f0 + gg_df %*% (xp - gg$x0), so dyp/dxp = gg_df.
-  ## jacobian_fn reports df/dxp (state@0) and df/dyp (jump@+1) as if
-  ## independent; the TOTAL derivative w.r.t. xp is
-  ##   df/dxp|_total = J[, state@0] + (df/dyp) %*% (dyp/dxp)
-  ##                 = J[, state@0] + J[, jump@+1] %*% gg_df.
-  ## Without this term the forward-looking jumps' response is dropped and the
-  ## IFT yields the wrong local rule (paper ZLB-NK interior error 1e-4 -> 2e-8
-  ## once included).
-  if (ny > 0L && nx > 0L) {
-    J_yp <- matrix(0, nrow(J), ny)
-    for (j in seq_along(jump_vars)) {
-      nm <- jump_vars[j]
-      k  <- which(dcm$name == nm & dcm$lead_lag == 1L)
-      if (length(k) == 1L) J_yp[, j] <- J[, k]
+  ## Chain-rule correction for the xp block.  Nothing dated t+1 is free: jumps
+  ## are yp = ghat(xp) and mixed variables are xpp = hhat(xp), so
+  ##   df/dxp|_total = J[, state@0] + J[, jump@+1] %*% gg_df
+  ##                               + J[, state@+1] %*% hh_df.
+  ## Without these terms the forward-looking response is dropped and the IFT
+  ## yields the wrong local rule (paper ZLB-NK interior error 1e-4 -> 2e-8 for
+  ## the jump term).
+  lead_block <- function(vars) {
+    out <- matrix(0, nrow(J), length(vars))
+    for (j in seq_along(vars)) {
+      k <- which(dcm$name == vars[j] & dcm$lead_lag == 1L)
+      if (length(k) == 1L) out[, j] <- J[, k]
     }
-    Eaa[, seq_len(nx)] <- Eaa[, seq_len(nx)] + J_yp %*% gg_df
+    out
+  }
+  if (nx > 0L) {
+    Eaa[, seq_len(nx)] <- Eaa[, seq_len(nx)] + lead_block(jump_vars) %*% gg_df
+    ## hh_df is only evaluated (and only required) with a mixed variable.
+    if (any(dcm$name %in% state_vars & dcm$lead_lag == 1L))
+      Eaa[, seq_len(nx)] <- Eaa[, seq_len(nx)] + lead_block(state_vars) %*% hh_df
   }
 
   # Ebb: [xt block (states at -1)]

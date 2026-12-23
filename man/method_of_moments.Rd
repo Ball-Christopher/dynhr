@@ -72,11 +72,16 @@ when absent.}
 \item{order}{Perturbation order used for the moment map (1 or 2).
 Defaults to 2 when \code{orders} includes 3 or 4, else 1.}
 
-\item{me_variance}{Measurement-error variance added to the diagonal of the
-model-implied contemporaneous covariance (default 0).  Being i.i.d. it
-does not enter \eqn{\Gamma(h)} for \eqn{h \ge 1}.}
+\item{me_variance}{Measurement-error variance (default 0): a scalar, or one
+per observable (matched by name when named).  It is added to the diagonal
+of the model-implied contemporaneous covariance, for GMM and SMM alike.
+Being Gaussian and i.i.d. it enters neither \eqn{\Gamma(h)} for
+\eqn{h \ge 1} nor the cumulants of order 3 and 4.}
 
-\item{lower, upper}{Optional named numeric bounds for the optimiser.}
+\item{lower, upper}{Optional numeric bounds, named by estimated quantities.
+The criterion is infinite outside them and \code{start} must lie inside.
+The \code{"nmkb"} and \code{"cmaes_nmkb"} optimisers need at least one
+finite bound.}
 
 \item{optimizer}{Mode-finder passed to the package optimiser stack
 (default \code{"newrat"}; see \code{\link{find_mode}}).}

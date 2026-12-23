@@ -828,6 +828,8 @@ make_log_posterior_obc_ppf <- function(model, data, prior_spec, obs_vars,
   force(prior_spec); force(me_variance); force(N); force(seed)
   ## Resolve zeta ONCE here, not per draw (see .resolve_power_posterior).
   power <- .resolve_power_posterior(power, "make_log_posterior_obc_ppf")
+  .refuse_shock_skew(model, NULL, prior_spec$name,
+                     "make_log_posterior_obc_ppf")
   proposal     <- match.arg(proposal)
   regime_guess <- match.arg(regime_guess)
   N <- .check_particle_count(N, "make_log_posterior_obc_ppf", "N")
@@ -872,6 +874,9 @@ make_log_posterior_obc_ppf <- function(model, data, prior_spec, obs_vars,
     model, data, prior_spec, obs_vars, compiled,
     stationarity = "eigen",
     loglik_fn = function(sol, params, ss, theta, me_floor_check, ...) {
+      ## bounds written in terms of parameters move with theta
+      specs <- .obc_specs_at(specs, params)
+      if (is.null(specs)) return(NULL)
       ## FRESH regime_cache per draw (theta-dependent matrices)
       regime_cache <- new.env(parent = emptyenv(), hash = TRUE)
       obc_ensure_policy(0L, regime_cache, sol$sys, sol$dr, specs, obs_idx)

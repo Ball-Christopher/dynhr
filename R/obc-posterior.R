@@ -90,6 +90,9 @@ make_log_posterior_obc <- function(model, data, prior_spec, obs_vars,
       .obc_warn_me_floor_lock(
         dr_slack, model, params, obs_vars, obs_idx, me_variance,
         check = me_floor_check)
+      ## bounds written in terms of parameters move with theta
+      specs <- .obc_specs_at(specs, params)
+      if (is.null(specs)) return(NULL)
 
       # OccBin PKF: regime path and log-likelihood
       gv <- obc_guess_verify(
@@ -184,6 +187,9 @@ make_log_posterior_obc_pkf <- function(model, data, prior_spec, obs_vars,
       .obc_warn_me_floor_lock(
         dr_slack, model, params, obs_vars, obs_idx, me_variance,
         check = me_floor_check)
+      ## bounds written in terms of parameters move with theta
+      specs <- .obc_specs_at(specs, params)
+      if (is.null(specs)) return(NULL)
 
       # Seed the regime cache with the slack policy
       regime_cache <- new.env(parent = emptyenv(), hash = TRUE)

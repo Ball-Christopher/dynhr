@@ -328,6 +328,7 @@ hank_reweighting_loss <- function(dD_hat, JD_mix, dZ, W = NULL) {
   inputs <- names(JD_mix)
   T_h    <- dim(JD_mix[[1L]])[1L]
   n_cell <- dim(JD_mix[[1L]])[3L]
+  .hank_check_response_dZ(dZ, inputs, T_h, "hank_reweighting_loss")
 
   ## Model-implied net reweighting at every date t: sum over inputs/shock dates.
   dD_mod_mat <- matrix(0, n_cell, T_h)
@@ -1020,6 +1021,26 @@ hank_phase1_joint_gate <- function(betas = c(0.95, 0.98),
 ## --------------------------------------------------------------------------
 
 
+## A shock path under a name the Jacobian does not have would contribute
+## nothing: refuse it.
+#' @noRd
+.hank_check_response_dZ <- function(dZ, inputs, T_h, caller) {
+  nm <- names(dZ)
+  if (!is.list(dZ) || is.null(nm))
+    .dynhr_abort(caller, "(): `dZ` must be a list named by the inputs (",
+                 paste(inputs, collapse = ", "), ").",
+                 class = "dynhr_error_names")
+  problem <- .label_problem(nm, inputs, partial = TRUE)
+  if (!is.null(problem)) .abort_labels(problem, inputs, "dZ", caller)
+  bad <- nm[vapply(dZ, function(v) !is.null(v) && length(v) != T_h,
+                   logical(1))]
+  if (length(bad))
+    .dynhr_abort(caller, "(): every path in `dZ` must have length ", T_h,
+                 " (", paste(bad, collapse = ", "), ").",
+                 class = "dynhr_error_invalid_argument")
+}
+
+
 #' Contract a mixture distribution Jacobian against a shock into a net reweighting
 #'
 #' Convenience contraction shared by the reweighting losses: given a mixture
@@ -1043,6 +1064,7 @@ hank_dist_response <- function(JD_mix, dZ) {
   inputs <- names(JD_mix)
   T_h    <- dim(JD_mix[[1L]])[1L]
   n_cell <- dim(JD_mix[[1L]])[3L]
+  .hank_check_response_dZ(dZ, inputs, T_h, "hank_dist_response")
   dD <- numeric(n_cell)
   for (i in inputs) {
     dz <- dZ[[i]]
@@ -1081,6 +1103,7 @@ hank_dist_response_snapshot <- function(JD_mix, dZ, t_star) {
     stop(sprintf(
       "hank_dist_response_snapshot(): t_star must be a single integer in 1..%d.",
       T_h))
+  .hank_check_response_dZ(dZ, inputs, T_h, "hank_dist_response_snapshot")
   dD <- numeric(n_cell)
   for (i in inputs) {
     dz <- dZ[[i]]
@@ -1103,7 +1126,8 @@ hank_dist_response_snapshot <- function(JD_mix, dZ, t_star) {
 #' standardised-wealth power basis both fail).
 #'
 #' The bounded coordinate is the \code{D0}-weighted (midpoint) empirical CDF of
-#' wealth mapped to \code{[-1, 1]}: with cells sorted by \code{a_cell},
+#' wealth mapped to \code{[-1, 1]}: with \code{D0} summed over the cells of each
+#' distinct wealth level and the levels sorted,
 #' \code{Fc = cumsum(D0) - 0.5 D0} and \code{u = 2 Fc - 1}. Monomials
 #' \code{u^1, ..., u^degree} are then orthonormalised under the \code{D0} inner
 #' product \code{<f, g> = Sum_c D0_c f_c g_c} (via a QR of
@@ -1115,8 +1139,8 @@ hank_dist_response_snapshot <- function(JD_mix, dZ, t_star) {
 #' @param a_cell Length-\code{n_cell} numeric: the wealth (ordinating)
 #'   coordinate of each distribution cell, in the SAME cell order as \code{D0}
 #'   and the distribution Jacobian (asset-fast; see
-#'   \code{\link{hank_mixture_dist}}). Income enters only through the tie
-#'   ordering of equal-wealth cells -- the basis is a deliberate low-
+#'   \code{\link{hank_mixture_dist}}). Income does not enter (cells with equal
+#'   wealth get equal basis values) -- the basis is a deliberate low-
 #'   dimensional projection onto smooth functions of WEALTH, where the
 #'   discount-factor-spread signal lives.
 #' @param D0 Length-\code{n_cell} reference (e.g. pre-shock stationary)
@@ -1146,26 +1170,29 @@ hank_reweight_functional_basis <- function(a_cell, D0, degree = 11L, tail_trim =
       tail_trim < 0 || tail_trim >= 0.5)
     stop("hank_reweight_functional_basis(): 'tail_trim' must be a single number in [0, 0.5).")
 
-  ord    <- order(a_cell)
-  Fc     <- cumsum(D0[ord]) - 0.5 * D0[ord]    # D0-weighted midpoint CDF in [0, 1]
-  u      <- numeric(n_cell)
-  u[ord] <- 2 * Fc - 1                          # bounded coordinate in [-1, 1]
+  ## The basis is a function of WEALTH: built on the distinct wealth levels
+  ## with their total mass, so that cells with equal wealth get equal values
+  ## whatever the order of the income states.
+  levels <- sort(unique(a_cell))
+  level  <- match(a_cell, levels)
+  mass   <- as.numeric(rowsum(D0, level))
+  Fc     <- cumsum(mass) - 0.5 * mass           # D0-weighted midpoint CDF in [0, 1]
+  u      <- 2 * Fc - 1                          # bounded coordinate in [-1, 1]
+  core   <- if (tail_trim > 0) Fc >= tail_trim & Fc <= (1 - tail_trim)
+            else rep(TRUE, length(levels))
+  if (sum(core & mass > 0) <= degree)
+    stop(sprintf(paste0("hank_reweight_functional_basis(): 'degree' = %d needs ",
+                        "more than %d distinct wealth levels carrying mass; ",
+                        "there are %d."), degree, degree, sum(core & mass > 0)))
 
-  if (tail_trim > 0) {
-    core        <- logical(n_cell)
-    core[ord]   <- Fc >= tail_trim & Fc <= (1 - tail_trim)   # CORE cells only
-  } else {
-    core <- rep(TRUE, n_cell)
-  }
-
-  B <- matrix(0, n_cell, degree)
+  B <- matrix(0, length(levels), degree)
   raw_core <- vapply(0:degree, function(p) u[core]^p, numeric(sum(core)))  # core x (degree+1), incl constant
-  sq_core  <- sqrt(D0[core])
+  sq_core  <- sqrt(mass[core])
   Q_core   <- qr.Q(qr(sq_core * raw_core))
   B_core   <- Q_core / sq_core
-  B_core[!is.finite(B_core)] <- 0               # D0 == 0 cells: no mass, zero basis value
-  B[core, ] <- B_core[, -1L, drop = FALSE]      # drop the constant column; trimmed cells stay 0
-  B
+  B_core[!is.finite(B_core)] <- 0               # massless levels: zero basis value
+  B[core, ] <- B_core[, -1L, drop = FALSE]      # drop the constant column; trimmed levels stay 0
+  B[level, , drop = FALSE]
 }
 
 

@@ -84,7 +84,8 @@ Two built-in cases:
     (default 800-point grid) of prior x exact diffuse-KF likelihood, built
     from the SAME \code{\link{kalman_filter}}/prior-density primitives the
     pipeline uses, independent of \code{run_mode_finding()}'s internal
-    wiring. This is the rung that exercises the real estimation
+    wiring. Truth and every estimate use the prior renormalised to its bounds
+    [\code{prior_lower}, \code{prior_upper}]. This is the rung that exercises the real estimation
     machinery rather than hand-rolled closures. Supports a \code{T_obs} VECTOR
     (sample-size ladder, for showing the Laplace residual shrink with T)
     and/or a \code{prior_sd} vector (prior-scale sensitivity ladder); the two

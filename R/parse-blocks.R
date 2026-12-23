@@ -50,7 +50,18 @@
   "sinh", "cosh", "tanh", "min", "max", "sum", "prod", "mean",
   "round", "floor", "ceiling", "trunc",
   "gamma", "lgamma", "beta", "lbeta", "digamma", "factorial", "choose",
-  "pnorm", "qnorm", "dnorm"
+  "pnorm", "qnorm", "dnorm",
+  "ln", "cbrt", "erf", "erfc", "normcdf", "normpdf"
+)
+
+## Model-language functions that base R / stats do not have under these names.
+.dynhr_sandbox_alias_fns <- list(
+  ln      = function(x) log(x),
+  cbrt    = function(x) sign(x) * abs(x)^(1/3),
+  erf     = function(x) sign(x) * stats::pgamma(x^2, 0.5),
+  erfc    = function(x) 2 * stats::pnorm(x * sqrt(2), lower.tail = FALSE),
+  normcdf = function(x, mu = 0, sigma = 1) stats::pnorm(x, mu, sigma),
+  normpdf = function(x, mu = 0, sigma = 1) stats::dnorm(x, mu, sigma)
 )
 
 .dynhr_safe_matrix_fn_names <- c(
@@ -80,6 +91,10 @@
   for (fn in fns) {
     if (identical(fn, ".mtimes")) {
       assign(".mtimes", .mtimes, envir = env)
+      next
+    }
+    if (fn %in% names(.dynhr_sandbox_alias_fns)) {
+      assign(fn, .dynhr_sandbox_alias_fns[[fn]], envir = env)
       next
     }
     ## A handful of the allowlisted maths functions live in stats, not base.
@@ -451,6 +466,8 @@ extract_ramsey_instruments <- function(txt) {
 #' @return Text with all blocks replaced by whitespace.
 #' @noRd
 remove_blocks <- function(txt) {
+  ## Quoted text is never scanned: `fprintf('a = 6;');` assigns nothing.
+  txt <- gsub(.dynhr_quoted_re, "''", txt, perl = TRUE)
   # Paired blocks: the SAME list the declaration scan strips (parse-lexer.R).
   txt <- .dynhr_strip_paired_blocks(txt)
   decl_kw <- c("var", "varexo_det", "varexo", "varobs", "parameters",
@@ -559,16 +576,8 @@ parse_declaration_names <- function(decl_text) {
   pieces <- pieces[-length(pieces)]          # unterminated remainder
   out <- list()
   for (st in pieces) {
-    lines <- strsplit(st, "\n", fixed = TRUE)[[1]]
-    lines <- lines[nzchar(trimws(lines))]
-    if (length(lines) == 0L) next
-    last <- lines[length(lines)]
-    m <- regmatches(last, regexec("([A-Za-z_][A-Za-z0-9_]*)\\s*=(?!=)(.*)$",
-                                  last, perl = TRUE))[[1]]
-    if (length(m) == 3L && nzchar(trimws(m[3]))) {
-      out[[length(out) + 1L]] <- c(m[2], trimws(m[3]))
-      next
-    }
+    ## The assigned name STARTS a line: `xx.a = 3;` and `M_.params(1) = 4;`
+    ## are MATLAB statements about something else, not the parameter `a`.
     starts <- gregexpr("(?m)^[ \\t]*[A-Za-z_][A-Za-z0-9_]*\\s*=(?!=)", st,
                        perl = TRUE)[[1]]
     if (starts[1L] < 0L) next
@@ -589,9 +598,12 @@ parse_declaration_names <- function(decl_text) {
 #'
 #' @param txt         Cleaned .mod text with blocks removed.
 #' @param param_names Declared parameter names.
+#' @param constants_env Optional environment that receives every assignment to
+#'   a name that is NOT a declared parameter (helper constants).
 #' @return Named numeric vector of parameter values.
 #' @noRd
-parse_calibration <- function(txt, param_names, seed_env = NULL, quiet = FALSE) {
+parse_calibration <- function(txt, param_names, seed_env = NULL, quiet = FALSE,
+                              constants_env = NULL) {
   values <- numeric(0)
 
   # Statements of the form  IDENT = expression ;  -- split on `;`, so an
@@ -642,6 +654,8 @@ parse_calibration <- function(txt, param_names, seed_env = NULL, quiet = FALSE) 
       # Only record in the output vector when it is a declared parameter.
       if (name %in% param_names)
         values[name] <- val
+      else if (!is.null(constants_env))
+        assign(name, val, envir = constants_env)
     }
   }
 
@@ -686,32 +700,103 @@ parse_calibration <- function(txt, param_names, seed_env = NULL, quiet = FALSE) 
 }
 
 
+#' Statements of a `keyword; ... end;` block body
+#'
+#' Split on `;`, NOT on newlines: a statement may span lines.
+#' @noRd
+.dynhr_block_statements <- function(body) {
+  st <- trimws(strsplit(body, ";", fixed = TRUE)[[1]])
+  st[nzchar(st) & !grepl("^end$", st, ignore.case = TRUE)]
+}
+
+#' Identifiers a .mod expression reads (function names excluded)
+#' @noRd
+.dynhr_value_ids <- function(expr) {
+  unique(regmatches(expr, gregexpr(
+    "(?<![0-9A-Za-z_.])[A-Za-z_][A-Za-z0-9_]*+(?!\\s*\\()", expr,
+    perl = TRUE))[[1]])
+}
+
+#' Value of one initval / endval / histval entry
+#'
+#' @return A finite number, or NULL (with a warning) when the only thing
+#'   missing is the value of a declared parameter (`unvalued`: estimated, or
+#'   set by a steady-state file) or an entry that itself had to be left out.
+#'   Everything else that cannot be evaluated is an error.
+#' @noRd
+.dynhr_block_value <- function(expr, name, env, block, declared, unvalued,
+                               skipped) {
+  bad <- function(...) .dynhr_abort(
+    "parse_mod: ", block, ": could not evaluate the value for '", name,
+    "' ('", expr, "'): ", ..., class = "dynhr_error_mod_syntax")
+  ids <- .dynhr_value_ids(expr)
+  missing_value <- intersect(ids, c(unvalued, skipped))
+  unset <- setdiff(intersect(ids, declared),
+                   c(ls(env, all.names = TRUE)[vapply(
+                     mget(ls(env, all.names = TRUE), envir = env),
+                     is.numeric, logical(1))], missing_value))
+  ## `pi` is bound to the constant, so a variable called pi needs its own test
+  if ("pi" %in% declared && "pi" %in% ids && identical(env$pi, base::pi))
+    unset <- union(unset, "pi")
+  if (length(unset) > 0L)
+    bad("it uses ", paste0("`", unset, "`", collapse = ", "), " before the ",
+        "block gives a value.")
+  if (length(missing_value) > 0L) {
+    .dynhr_warn("parse_mod: ", block, ": the entry for '", name, "' is left ",
+                "out because ", paste(missing_value, collapse = ", "),
+                " has no value at parse time.", call. = FALSE)
+    return(NULL)
+  }
+  val <- .dynhr_sandbox_eval(expr, env, .dynhr_safe_matrix_fn_names,
+                             context = paste("the", block, "assignment"))
+  if (is.null(val)) {
+    unknown <- ids[!vapply(ids, exists, logical(1), envir = env)]
+    if (length(unknown) > 0L)
+      bad("unknown symbol ", paste0("`", unknown, "`", collapse = ", "), ".")
+    bad("not a readable expression (entries end with `;`).")
+  }
+  if (!is.numeric(val) || length(val) != 1L || !is.finite(val))
+    bad("it is not a single finite number.")
+  as.numeric(val)
+}
+
 #' Parse an initval or endval block into a named numeric vector
 #'
-#' Expects lines of the form:  var_name = value ;
-#' v0.3: Now handles multiline expressions by collapsing whitespace.
+#' Statements are  var_name = expression ;  and may span lines.  An expression
+#' may use parameters and variables given a value earlier (exogenous variables
+#' not yet set are 0, as `env` binds them).
 #'
-#' @param body Body text of the initval/endval block.
+#' @param body     Body text of the initval/endval block.
+#' @param env      Evaluation environment; each entry is assigned into it.
+#' @param declared Declared variable names; NULL accepts any name.
+#' @param unvalued Declared parameters without a value.
+#' @param block    Block name, for messages.
 #' @return Named numeric vector.
 #' @noRd
-parse_initval_block <- function(body, env = parent.frame()) {
+parse_initval_block <- function(body, env = .dynhr_sandbox_env(
+                                  fns = .dynhr_safe_matrix_fn_names),
+                                declared = NULL, unvalued = character(0),
+                                block = "initval") {
   values <- numeric(0)
-  # Use [^;\\n] to prevent cross-line greedy consumption (same fix as
-  # parse_calibration).  Assign each result back to env so that subsequent
-  # statements can reference earlier ones (e.g. Y=1.05; NX=exp(Y)-...).
-  pat <- "([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([^;\\n]+)\\s*;"
-  matches <- gregexpr(pat, body, perl = TRUE)
-  all_matches <- regmatches(body, matches)[[1]]
-
-  for (m in all_matches) {
-    parts <- regmatches(m, regexec(pat, m, perl = TRUE))[[1]]
+  skipped <- character(0)
+  for (st in .dynhr_block_statements(body)) {
+    parts <- regmatches(st, regexec(
+      "(?s)^([A-Za-z_][A-Za-z0-9_]*)\\s*=(?!=)\\s*(.+)$", st, perl = TRUE))[[1]]
+    if (length(parts) != 3L)
+      .dynhr_abort("parse_mod: ", block, ": cannot read the entry `", st,
+                   "`; the form is `VARIABLE = EXPRESSION;`.",
+                   class = "dynhr_error_mod_syntax")
     name <- parts[2]
-    expr_text <- parts[3]
-    # v0.3: collapse multiline expressions to a single line
-    expr_text <- gsub("\\s+", " ", trimws(expr_text))
-    val <- .dynhr_sandbox_eval(expr_text, env, .dynhr_safe_matrix_fn_names,
-                               context = "the initval/endval assignment")
-    if (is.numeric(val) && length(val) == 1) {
+    if (!is.null(declared) && !(name %in% declared))
+      .dynhr_abort("parse_mod: ", block, ": `", name, "` is not a declared ",
+                   "variable (var / varexo / varexo_det).",
+                   class = "dynhr_error_mod_syntax")
+    expr <- gsub("\\s+", " ", trimws(parts[3]))
+    val <- .dynhr_block_value(expr, name, env, block, declared, unvalued,
+                              skipped)
+    if (is.null(val)) {
+      skipped <- c(skipped, name)
+    } else {
       values[name] <- val
       assign(name, val, envir = env)
     }
@@ -736,20 +821,26 @@ parse_initval_block <- function(body, env = parent.frame()) {
 #' \code{histval[[v]][1]} is the initial condition \code{y0} of a one-lag
 #' model.  Missing intermediate lags are \code{NA}.
 #'
-#' @param body Body text of the histval block.
-#' @param env  Environment used to evaluate the right-hand sides (usually
-#'   seeded with the calibrated parameter values).
+#' A bare name in an expression is the value of an earlier entry, when that
+#' variable has exactly one.
+#'
+#' @inheritParams parse_initval_block
 #' @return Named list: variable name -> numeric vector indexed by lag.
 #' @noRd
-parse_histval_block <- function(body, env = parent.frame()) {
+parse_histval_block <- function(body, env = .dynhr_sandbox_env(
+                                  fns = .dynhr_safe_matrix_fn_names),
+                                declared = NULL, unvalued = character(0)) {
   out <- list()
-  pat <- paste0("([A-Za-z_][A-Za-z0-9_]*)\\s*",       # name
+  skipped <- character(0)
+  pat <- paste0("(?s)^([A-Za-z_][A-Za-z0-9_]*)\\s*",   # name
                 "(?:\\(\\s*([+-]?[0-9]+)\\s*\\))?",   # optional (index)
-                "\\s*=\\s*([^;\\n]+)\\s*;")
-  all_matches <- regmatches(body, gregexpr(pat, body, perl = TRUE))[[1]]
-
-  for (m in all_matches) {
-    parts <- regmatches(m, regexec(pat, m, perl = TRUE))[[1]]
+                "\\s*=(?!=)\\s*(.+)$")
+  for (st in .dynhr_block_statements(body)) {
+    parts <- regmatches(st, regexec(pat, st, perl = TRUE))[[1]]
+    if (length(parts) != 4L)
+      .dynhr_abort("parse_mod: histval: cannot read the entry `", st, "`; the ",
+                   "form is `VARIABLE(PERIOD) = EXPRESSION;`.",
+                   class = "dynhr_error_mod_syntax")
     name  <- parts[2]
     idx_s <- parts[3]
     idx   <- if (is.na(idx_s) || !nzchar(idx_s)) 0L else as.integer(idx_s)
@@ -759,19 +850,27 @@ parse_histval_block <- function(body, env = parent.frame()) {
                           "simulation period, so the index must be <= 0 ",
                           "(y(0) is lag 1, y(-1) is lag 2)."),
                    name, idx), call. = FALSE)
+    if (!is.null(declared) && !(name %in% declared))
+      .dynhr_abort("parse_mod: histval: `", name, "` is not a declared ",
+                   "variable (var / varexo / varexo_det).",
+                   class = "dynhr_error_mod_syntax")
     lag <- 1L - idx
-    expr_text <- gsub("\\s+", " ", trimws(parts[4]))
-    val <- .dynhr_sandbox_eval(expr_text, env, .dynhr_safe_matrix_fn_names,
-                               context = "the histval assignment")
-    if (!is.numeric(val) || length(val) != 1L)
-      stop(sprintf(paste0("histval: could not evaluate the value for '%s' ",
-                          "('%s') to a single number."), name, expr_text),
-           call. = FALSE)
+    expr <- gsub("\\s+", " ", trimws(parts[4]))
+    val <- .dynhr_block_value(expr, name, env, "histval", declared, unvalued,
+                              skipped)
+    if (is.null(val)) {
+      skipped <- c(skipped, name)
+      next
+    }
     v <- out[[name]]
     if (is.null(v)) v <- numeric(0)
     if (length(v) < lag) v <- c(v, rep(NA_real_, lag - length(v)))
     v[lag] <- val
     out[[name]] <- v
+    ## a name with two lags no longer says which one is meant
+    if (sum(!is.na(v)) == 1L) assign(name, val, envir = env)
+    else if (exists(name, envir = env, inherits = FALSE))
+      rm(list = name, envir = env)
   }
   out
 }
@@ -811,6 +910,11 @@ parse_shock_groups_block <- function(body, shock_names = NULL,
   pat <- paste0("(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][A-Za-z0-9_]*))",
                 "\\s*=\\s*([^;]*);")
   all_matches <- regmatches(body, gregexpr(pat, body, perl = TRUE))[[1]]
+
+  rest <- trimws(gsub(pat, "", body, perl = TRUE))
+  if (nzchar(rest))
+    stop(where, ": cannot read `", rest, "`; the form is ",
+         "`'group' = shock, shock;`.", call. = FALSE)
 
   for (m in all_matches) {
     parts <- regmatches(m, regexec(pat, m, perl = TRUE))[[1]]
@@ -923,7 +1027,10 @@ parse_steady_state_model <- function(body, var_names, param_names) {
 
   for (stmt in stmts) {
     if (grepl("^\\s*end\\s*$", stmt, ignore.case = TRUE)) next
-    if (!grepl("=", stmt)) next
+    if (!grepl("=", stmt))
+      .dynhr_abort("parse_mod: steady_state_model: cannot read the statement `",
+                   stmt, "`; the form is `NAME = EXPRESSION;`.",
+                   class = "dynhr_error_mod_syntax")
 
     # Clean the statement text for eval: remove comments and collapse
     # multi-line expressions (Dynare continuation via ^).
@@ -1322,20 +1429,27 @@ parse_shocks_block <- function(body, param_env = NULL) {
   stmts <- trimws(gsub("\\s+", " ", stmts))
   stmts <- stmts[nchar(stmts) > 0]
 
-  # Helper: expand period tokens like "1:4 2 5" -> integer vector
-  .parse_periods <- function(text) {
-    tokens <- strsplit(trimws(text), "[[:space:],]+")[[1]]
-    tokens <- tokens[nchar(tokens) > 0]
-    result <- integer(0)
-    for (tok in tokens) {
-      rng <- regmatches(tok, regexec("^([0-9]+):([0-9]+)$", tok))[[1]]
-      if (length(rng) == 3) {
-        result <- c(result, seq(as.integer(rng[2]), as.integer(rng[3])))
-      } else {
-        result <- c(result, as.integer(tok))
-      }
-    }
-    result
+  ## `periods` / `values` lists: split on commas and blanks OUTSIDE
+  ## parentheses, so a value may be an expression, `(1 + rho)`.
+  .split_list <- function(text) {
+    chars <- strsplit(text, "")[[1]]
+    depth <- cumsum(chars %in% c("(", "[")) - cumsum(chars %in% c(")", "]"))
+    chars[depth == 0L & grepl("[[:space:],]", chars)] <- "\n"
+    out <- strsplit(paste(chars, collapse = ""), "\n", fixed = TRUE)[[1]]
+    out[nzchar(out)]
+  }
+
+  ## One entry per period token: a single period or a range `a:b`.
+  .parse_periods <- function(text, vname) {
+    lapply(.split_list(gsub("\\s*:\\s*", ":", text)), function(tok) {
+      r <- if (grepl("^[0-9]+(:[0-9]+)?$", tok))
+        as.integer(strsplit(tok, ":", fixed = TRUE)[[1]]) else NA_integer_
+      if (anyNA(r) || r[1L] < 1L || r[length(r)] < r[1L])
+        bad_shocks("`var ", vname, "; periods`: cannot read `", tok, "`; a ",
+                   "period is a positive integer or a range `a:b` with ",
+                   "a <= b (dates are not supported).")
+      seq(r[1L], r[length(r)])
+    })
   }
 
   deterministic <- data.frame(name   = character(0),
@@ -1411,23 +1525,12 @@ parse_shocks_block <- function(body, param_env = NULL) {
           mv <- regmatches(s3, regexec(
             "^\\s*values\\s+(.+)$", s3, perl = TRUE))[[1]]
           if (length(mv) > 0 && nchar(mv[1]) > 0) {
-            ## Parse periods into per-ENTRY groups: each comma/space-separated
-            ## token is one entry; a range `a:b` is a single entry spanning
-            ## several periods. This preserves the entry<->value pairing Dynare
-            ## uses for the grouped syntax `periods 1:12, 13:24; values 2.1, 0.66`
-            ## (one value per period GROUP), which a flat period vector loses.
-            p_tokens <- strsplit(trimws(mp[2]), "[[:space:],]+")[[1]]
-            p_tokens <- p_tokens[nchar(p_tokens) > 0]
-            token_periods <- lapply(p_tokens, function(tok) {
-              rng <- regmatches(tok, regexec("^([0-9]+):([0-9]+)$", tok))[[1]]
-              if (length(rng) == 3)
-                seq(as.integer(rng[2]), as.integer(rng[3]))
-              else as.integer(tok)
-            })
+            ## One group per period ENTRY: a range `a:b` is a single entry
+            ## spanning several periods. This preserves the entry<->value pairing
+            ## Dynare uses for `periods 1:12, 13:24; values 2.1, 0.66`.
+            token_periods <- .parse_periods(mp[2], vname)
             periods_vec <- unlist(token_periods)
-            val_tokens  <- strsplit(trimws(mv[2]), "[[:space:],]+")[[1]]
-            val_tokens  <- val_tokens[nchar(val_tokens) > 0]
-            values_vec  <- vapply(val_tokens, safe_eval, numeric(1))
+            values_vec  <- vapply(.split_list(mv[2]), safe_eval, numeric(1))
             ## Map values to periods (Dynare semantics):
             ##   1 value           -> recycled to all periods;
             ##   #values==#periods -> one value per period (a range with several
@@ -2068,7 +2171,7 @@ parse_controlled_paths_blocks <- function(blocks, endo_names, exo_names,
 #' @return data.frame with columns: type, name, name2, prior, p1, p2, p3, p4,
 #'   init, lb, ub.
 #' @noRd
-parse_estimated_params_block <- function(body) {
+parse_estimated_params_block <- function(body, values = NULL) {
   empty <- data.frame(
     type  = character(0),
     name  = character(0),
@@ -2085,7 +2188,19 @@ parse_estimated_params_block <- function(body) {
   stmts <- stmts[nchar(stmts) > 0]
 
   rows <- list()
-  num <- function(x) suppressWarnings(as.numeric(x))
+  ## A number, or an expression in numbers, parameters and helper constants
+  ## with a value (`1/3`, `2*c0`); NA when empty or anything else (a prior
+  ## shape name).
+  num <- function(x) vapply(x, function(v) {
+    out <- suppressWarnings(as.numeric(v))
+    if (!is.na(out) || !nzchar(v)) return(out)
+    ev <- .dynhr_sandbox_eval(v, .dynhr_sandbox_env(values), context =
+                                "an estimated_params value")
+    if (is.numeric(ev) && length(ev) == 1L) as.numeric(ev) else NA_real_
+  }, numeric(1), USE.NAMES = FALSE)
+  unreadable <- function(s, why) .dynhr_abort(
+    "parse_mod: estimated_params: cannot read the entry `", s, "`: ", why,
+    class = "dynhr_error_mod_syntax")
 
   for (s in stmts) {
     if (grepl("^\\s*end\\s*$", s, ignore.case = TRUE)) next
@@ -2107,7 +2222,8 @@ parse_estimated_params_block <- function(body) {
       )
       next
     }
-    if (length(parts) < 2) next
+    if (length(parts) < 2)
+      unreadable(s, "it has no value and no prior.")
     ename2 <- NA_character_
     value_parts <- parts[-1]
 
@@ -2128,8 +2244,15 @@ parse_estimated_params_block <- function(body) {
     }
 
     # Locate the prior shape: the first non-numeric value token.
-    is_num <- !is.na(num(value_parts))
+    is_num <- !is.na(num(value_parts)) | !nzchar(value_parts)
     shape_idx <- which(!is_num)[1]
+    ## Exactly one non-numeric field (the prior shape); anything else is a typo
+    ## or a missing `;` that has glued two entries together.  `NA` is what the
+    ## Ramsey augmentation writes for a value not given.
+    odd <- value_parts[!is_num & !(value_parts %in% c("NA", "NaN"))]
+    if (length(odd) > 1L || !all(grepl("^[A-Za-z_][A-Za-z0-9_]*$", odd)))
+      unreadable(s, paste0("`", paste(odd, collapse = "`, `"), "` is not a ",
+                           "number (is a `;` missing?)."))
 
     init <- NA_real_; lb <- NA_real_; ub <- NA_real_
     prior_name <- NA_character_
@@ -2185,7 +2308,19 @@ parse_estimated_params_block <- function(body) {
   }
 
   if (length(rows) == 0L) return(empty)
-  do.call(rbind, rows)
+  out <- do.call(rbind, rows)
+  ## `corr a, b` and `corr b, a` are one correlation: both were accepted, as
+  ## two parameters of which one had no effect on the likelihood.
+  key <- paste(out$type, ifelse(is.na(out$name2), out$name,
+    paste(pmin(out$name, out$name2), pmax(out$name, out$name2), sep = ", ")))
+  if (anyDuplicated(key))
+    .dynhr_abort(
+      "parse_mod: estimated_params: more than one entry for `",
+      paste(sub("^parameter ", "", unique(key[duplicated(key)])),
+            collapse = "`, `"),
+      "` (`corr a, b` and `corr b, a` are the same correlation).",
+      class = "dynhr_error_mod_syntax")
+  out
 }
 
 
@@ -2221,7 +2356,12 @@ parse_occbin_constraints_block <- function(body) {
   # Strategy: find all `name '...' ;` positions, then slice between them.
   name_pat <- "(?si)\\bname\\s+['\"]([^'\"]+)['\"]\\s*;"
   name_pos  <- gregexpr(name_pat, body, perl = TRUE)[[1]]
-  if (name_pos[1] == -1L) return(specs)   # no constraints found
+  before <- if (name_pos[1] == -1L) body else substr(body, 1L, name_pos[1] - 1L)
+  if (nzchar(trimws(before)))
+    .dynhr_abort("parse_mod: occbin_constraints: cannot read `", trimws(before),
+                 "`; each constraint starts with `name '...';`.",
+                 class = "dynhr_error_mod_syntax")
+  if (name_pos[1] == -1L) return(specs)   # empty block
 
   name_starts  <- as.integer(name_pos)
   name_lengths <- attr(name_pos, "match.length")

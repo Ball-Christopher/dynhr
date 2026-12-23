@@ -116,17 +116,26 @@ n_bins}.
 \strong{Diagnostics (per parameter).}
 \describe{
   \item{\code{mean_rank_z}}{\code{z = (mean(rank)/L - 0.5) *
-    sqrt(12 * n_repl)}. Under uniformity, \code{rank/L} has mean 0.5 and
-    variance \code{1/12}, so this is (asymptotically) a standard normal
+    sqrt(12 * L * n_repl / (L + 2))}. Under uniformity the rank is
+    discrete uniform on \code{0:L}, so \code{rank/L} has mean 0.5 and
+    variance \code{(L + 2) / (12 L)} (\code{1/12} only as
+    \code{L -> Inf}), and this is (asymptotically) a standard normal
     statistic sensitive to a SHIFTED posterior (elevated or depressed mean
     rank) -- a signature the chi-squared statistic, which only sees
     squared per-bin deviations, is not targeted at.}
-  \item{\code{tail_asym_z}}{With \code{n_top} / \code{n_bottom} the counts
-    in the last/first bin, \code{z = (n_top - n_bottom) /
-    sqrt(n_top + n_bottom)} (0 if \code{n_top + n_bottom == 0}). Large
-    \code{|z|} indicates a ONE-SIDED tail excess (consistent with a shift);
-    a symmetric U-shape (both tails inflated) gives \code{z ~ 0} even
-    though the chi-squared statistic flags it.}
+  \item{\code{tail_asym_z}}{Tails are the \code{w} lowest and \code{w}
+    highest INTEGER ranks, \code{w = max(1, floor((L + 1) / n_bins))}:
+    equal-size, nonempty, and independent of the histogram binning (with
+    \code{L = 18} and 20 bins the last bin is empty, but rank 18 is still
+    a tail). With \code{n_top} / \code{n_bottom} the tail counts, the
+    reported \code{z = (n_top - n_bottom) / sqrt(n_top + n_bottom)} (0 if
+    both are 0) is descriptive; its p-value \code{p_tail_asym} is EXACT:
+    conditional on the total tail count, \code{n_top ~ Binomial(m, 1/2)}
+    under uniformity (two-sided \code{binom.test}). It is reflection
+    symmetric (\code{r -> L - r}) and valid for sparse counts. Large
+    \code{|z|} indicates a ONE-SIDED tail excess (consistent with a
+    shift); a symmetric U-shape gives \code{z ~ 0} even though the
+    chi-squared statistic flags it.}
   \item{\code{extreme_frac}}{Fraction of ranks exactly equal to 0 or
     \code{L} -- saturated ranks, a symptom of chain ESS much smaller than
     \code{L} (ESS << L collapses the rank distribution onto the
@@ -134,17 +143,22 @@ n_bins}.
 }
 
 \strong{Verdict logic (family-wise).} Each parameter contributes up to
-three statistics: the chi-squared p-value and two-sided normal p-values
-for \code{mean_rank_z} and \code{tail_asym_z} (table columns
+three statistics: the chi-squared p-value, a two-sided normal p-value for
+\code{mean_rank_z}, and the EXACT conditional-binomial tail p-value (table columns
 \code{p_mean_rank}, \code{p_tail_asym}). The headline \code{verdict}
 applies a Bonferroni correction over ALL \code{n_tests} (up to
 \code{3 * d}) statistics: \code{"miscalibrated"} if any p-value is at or
 below \code{alpha / n_tests} (\code{alpha = 0.05}), \code{"suspect"} if
 none is but one is at or below \code{alpha_suspect / n_tests}
-(\code{alpha_suspect = 0.20}), else \code{"calibrated"}. A calibrated
-sampler is therefore called \code{"miscalibrated"} about 5\% of the time
-and \code{"suspect"} or worse about 20\%, whatever the number of
-parameters. The table's \code{flag} column marks the parameters
+(\code{alpha_suspect = 0.20}), else \code{"calibrated"}. By the Bonferroni
+inequality the false-\code{"miscalibrated"} probability on a calibrated
+sampler is AT MOST \code{alpha} (and \code{"suspect"} or worse at most
+\code{alpha_suspect}) only insofar as each p-value is valid: the tail
+p-value is exact (conservative, since discrete), but the chi-squared and
+mean-rank p-values are asymptotic, so with few replications (small
+expected bin counts) or small \code{L} the nominal levels are
+approximate, not guaranteed, and the actual rates are typically below
+nominal because of Bonferroni and discreteness. The table's \code{flag} column marks the parameters
 responsible.
 
 \strong{Unadjusted screen.} \code{verdict_unadjusted} is the rule used up

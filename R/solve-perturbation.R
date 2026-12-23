@@ -84,69 +84,148 @@
 # Loglinear (log-deviation) transform for first-order decision rules
 # =====================================================================
 
-#' Apply the loglinear (log-deviation) transform to a first-order DR.
+#' Rewrite a decision rule in logs (`loglinear = TRUE`).
 #'
-#' Converts ghx and ghu from level deviations to log-deviations for all
-#' variables with strictly positive steady state. Variables with non-positive
-#' SS are kept in levels (matching Dynare's loglinear option).
+#' A change of variables applied to the finished LEVELS rule, orders 1 to 3:
+#' for a logged variable yhat = log(y) - log(ys), for a logged state
+#' x = xs * exp(xhat).  With w = (xhat, u, sigma) and h(w) the levels rule
+#' evaluated at x(w), the rule of yhat is log(1 + h(w) / ys), whose derivatives
+#' up to order 3 follow from the chain rule.  The result is the rule of the
+#' same model written by hand with every logged variable replaced by exp():
+#' every gh* block is transformed and dr$ys holds log(ys) for the logged
+#' variables (dr$ys_levels keeps the levels).
 #'
-#' Derivation: if y_t = y_ss + delta_y_t (levels) then
-#'   yhat_t = delta_y_t / y_ss  (log-deviation for small deviations)
-#' So:
-#'   yhat_t = (ghx_lev * delta_x_{t-1} + ghu_lev * e_t) / ys[i]
-#'   yhat_t = ghx_lev * ys[j] * xhat_{t-1} / ys[i] + ghu_lev * e_t / ys[i]
-#' i.e.  ghx_log[i,j] = ghx_lev[i,j] * ys[j] / ys[i]   (both log-transformed)
-#'       ghu_log[i,j] = ghu_lev[i,j] / ys[i]            (row i log-transformed)
-#' Column scaling by ys[j] only applies when the state variable j has positive SS.
+#' Every endogenous variable of the model must have a steady state above 1e-8;
+#' otherwise the call is refused.  Variables the parser added (AUX_*) stay in
+#' levels when theirs is not, and the LOG_* variables of `var(log)` always do.
 #'
-#' @param dr   DecisionRules object (order=1) from .solve_from_system.
-#' @param ss   Named numeric steady state (all endogenous variables).
-#' @return dr with ghx and ghu replaced by log-deviation versions; adds
-#'         field dr$loglinear_vars naming the log-transformed variables.
+#' @param dr    DecisionRules, DecisionRules2 or DecisionRules3 in levels.
+#' @param model dynhr_mod.
 #' @noRd
-.apply_loglinear_transform <- function(dr, ss) {
-  endo  <- dr$endo_names   # n_endo names (rows of ghx/ghu)
-  state <- dr$state_vars   # n_state names (cols of ghx)
-  exo   <- dr$exo_names    # n_exo names  (cols of ghu)
+.apply_loglinear_transform <- function(dr, model) {
+  endo <- dr$endo_names
+  n    <- length(endo)
+  sidx <- dr$state_idx
+  n_s  <- length(sidx)
+  n_u  <- length(dr$exo_names)
+  ys   <- dr$ys[endo]
 
-  ## ys values aligned to endo and state (by name).
-  ys_endo  <- ss[endo]          # n_endo
-  ys_state <- ss[state]         # n_state
+  positive <- is.finite(ys) & ys > 1e-8
+  log_aux  <- endo %in% unname(unlist(model$log_vars))
+  bad <- !positive & !log_aux & !startsWith(endo, "AUX_")
+  if (any(bad))
+    .dynhr_abort("solve_perturbation: loglinear = TRUE takes the log of every ",
+                 "endogenous variable, which needs a positive steady state. ",
+                 "Zero (below 1e-8) or negative: ",
+                 paste0(endo[bad], " = ", signif(ys[bad], 3), collapse = ", "),
+                 ".", class = "dynhr_error_loglinear")
+  lg <- unname(positive & !log_aux)
 
-  ## Flag which variables are log-transformed (strictly positive SS).
-  ## Variables with SS <= 0 stay in levels (Dynare convention).
-  log_endo  <- is.finite(ys_endo)  & (ys_endo  > 0)
-  log_state <- is.finite(ys_state) & (ys_state > 0)
+  order <- if (!is.null(dr$ghxxx)) 3L else if (!is.null(dr$ghxx)) 2L else 1L
+  layout <- .mixed_layout(dr)
+  if (order > 1L) dr <- .with_mixed_layout(dr, "u_slow")  # state modes fastest
 
-  ghx <- dr$ghx  # n_endo x n_state
-  ghu <- dr$ghu  # n_endo x n_exo
+  ix <- seq_len(n_s)
+  iu <- n_s + seq_len(n_u)
+  iz <- n_s + n_u + 1L                                    # sigma
+  s  <- c(ifelse(lg[sidx], ys[sidx], 1), rep(1, n_u + 1L))  # dx/dw
+  cv <- c(ifelse(lg[sidx], ys[sidx], 0), rep(0, n_u + 1L))  # d2x, d3x / dw
+  s  <- unname(s); cv <- unname(cv)
 
-  ## --- Scale ghx ---
-  ## ghx_log[i,j] = ghx_lev[i,j] * ys[j] / ys[i]
-  ## Only scale row i by 1/ys[i] when log_endo[i] is TRUE.
-  ## Only scale col j by ys[j]  when log_state[j] is TRUE.
-  if (ncol(ghx) > 0L) {
-    ## Column scaling: multiply each col j by ys_state[j] when log_state[j].
-    ## (sweep over cols)
-    col_scale <- ifelse(log_state, ys_state, 1.0)
-    ghx <- sweep(ghx, 2L, col_scale, `*`)
+  for (i in seq_len(n)) {
+    g1 <- numeric(iz)
+    g1[ix] <- dr$ghx[i, ]
+    g1[iu] <- dr$ghu[i, ]
+    h1 <- g1 * s
+    y  <- if (lg[i]) ys[[i]] else 1
+    if (order >= 2L) {
+      g2 <- matrix(0, iz, iz)
+      g2[ix, ix] <- dr$ghxx[i, ]
+      g2[ix, iu] <- dr$ghxu[i, ]
+      g2[iu, ix] <- t(g2[ix, iu, drop = FALSE])
+      g2[iu, iu] <- dr$ghuu[i, ]
+      g2[iz, iz] <- dr$ghss[[i]]
+      h2 <- g2 * outer(s, s) + diag(cv * g1, iz)
+      H2 <- if (lg[i]) h2 / y - outer(h1, h1) / y^2 else h2
+      dr$ghxx[i, ] <- H2[ix, ix]
+      dr$ghxu[i, ] <- H2[ix, iu]
+      dr$ghuu[i, ] <- H2[iu, iu]
+      dr$ghss[i]   <- H2[iz, iz]
+    }
+    if (order >= 3L) {
+      g3 <- array(0, c(iz, iz, iz))
+      g3[ix, ix, ix] <- dr$ghxxx[i, ]
+      g3[iu, iu, iu] <- dr$ghuuu[i, ]
+      xxu <- array(dr$ghxxu[i, ], c(n_s, n_s, n_u))
+      g3[ix, ix, iu] <- xxu
+      g3[ix, iu, ix] <- aperm(xxu, c(1L, 3L, 2L))
+      g3[iu, ix, ix] <- aperm(xxu, c(3L, 1L, 2L))
+      xuu <- array(dr$ghxuu[i, ], c(n_s, n_u, n_u))
+      g3[ix, iu, iu] <- xuu
+      g3[iu, ix, iu] <- aperm(xuu, c(2L, 1L, 3L))
+      g3[iu, iu, ix] <- aperm(xuu, c(2L, 3L, 1L))
+      if (!is.null(dr$ghxss))
+        g3[ix, iz, iz] <- g3[iz, ix, iz] <- g3[iz, iz, ix] <- dr$ghxss[i, ]
+      if (!is.null(dr$ghuss))
+        g3[iu, iz, iz] <- g3[iz, iu, iz] <- g3[iz, iz, iu] <- dr$ghuss[i, ]
+      if (!is.null(dr$ghs3)) g3[iz, iz, iz] <- dr$ghs3[[i]]
 
-    ## Row scaling: divide each row i by ys_endo[i] when log_endo[i].
-    row_scale <- ifelse(log_endo, ys_endo, 1.0)
-    ghx <- sweep(ghx, 1L, row_scale, `/`)
+      h3 <- g3 * as.vector(outer(outer(s, s), s))
+      for (a in which(cv != 0)) {
+        add <- cv[a] * s * g2[a, ]
+        h3[a, a, ] <- h3[a, a, ] + add
+        h3[a, , a] <- h3[a, , a] + add
+        h3[, a, a] <- h3[, a, a] + add
+        h3[a, a, a] <- h3[a, a, a] + cv[a] * g1[a]
+      }
+      if (lg[i]) {
+        b <- outer(h2, h1)                       # [a,b,c] = h2[a,b] h1[c]
+        h3 <- h3 / y -
+          (b + aperm(b, c(1L, 3L, 2L)) + aperm(b, c(3L, 1L, 2L))) / y^2 +
+          2 * outer(outer(h1, h1), h1) / y^3
+      }
+      dr$ghxxx[i, ] <- h3[ix, ix, ix]
+      dr$ghxxu[i, ] <- h3[ix, ix, iu]
+      dr$ghxuu[i, ] <- h3[ix, iu, iu]
+      dr$ghuuu[i, ] <- h3[iu, iu, iu]
+      if (!is.null(dr$ghxss)) dr$ghxss[i, ] <- h3[ix, iz, iz]
+      if (!is.null(dr$ghuss)) dr$ghuss[i, ] <- h3[iu, iz, iz]
+      if (!is.null(dr$ghs3))  dr$ghs3[i]    <- h3[iz, iz, iz]
+    }
+    dr$ghx[i, ] <- h1[ix] / y
+    dr$ghu[i, ] <- h1[iu] / y
   }
 
-  ## --- Scale ghu ---
-  ## ghu_log[i,j] = ghu_lev[i,j] / ys[i]
-  ## Only scale row i by 1/ys[i] when log_endo[i] is TRUE.
-  row_scale <- ifelse(log_endo, ys_endo, 1.0)
-  ghu <- sweep(ghu, 1L, row_scale, `/`)
-
-  dr$ghx            <- ghx
-  dr$ghu            <- ghu
+  if (order > 1L) dr <- .with_mixed_layout(dr, layout)
+  dr$ys_levels      <- dr$ys
+  dr$ys[endo[lg]]   <- log(ys[lg])
   dr$loglinear      <- TRUE
-  dr$loglinear_vars <- endo[log_endo]
+  dr$loglinear_vars <- endo[lg]
   dr
+}
+
+## The higher-order solvers build on a LEVELS rule.
+## @noRd
+.refuse_loglinear_rule <- function(dr, caller) {
+  if (isTRUE(dr$loglinear))
+    .dynhr_abort(caller, ": the decision rule is already in logs ",
+                 "(loglinear = TRUE). Ask solve_perturbation() for the order ",
+                 "you want with loglinear = TRUE.",
+                 class = "dynhr_error_loglinear")
+}
+
+## A user's `Sigma_e`: matched by name to the shocks, symmetric and positive
+## semidefinite.  NULL stays NULL.
+## @noRd
+.check_sigma_e <- function(Sigma_e, exo_names, caller) {
+  if (is.null(Sigma_e) || !length(exo_names)) return(Sigma_e)
+  S <- .match_cov_by_name(Sigma_e, exo_names, "Sigma_e", caller)
+  ev <- eigen(S, symmetric = TRUE, only.values = TRUE)$values
+  if (min(ev) < -1e-8 * max(abs(S)))
+    .dynhr_abort(caller, ": `Sigma_e` must be positive semidefinite (smallest ",
+                 "eigenvalue ", signif(min(ev), 3), ").",
+                 class = "dynhr_error_bad_argument")
+  S
 }
 
 # =====================================================================
@@ -297,20 +376,19 @@
 #'                 \code{dynhr_error_order45_nongaussian}, because the
 #'                 odd-sigma cross terms and fourth-cumulant terms such shocks
 #'                 require at those orders are not formed.
-#' @param loglinear Logical (default FALSE). When TRUE, returns the first-order
-#'                 decision rule expressed in log-deviations, matching Dynare's
-#'                 \code{loglinear} option. Each variable with a strictly positive
-#'                 steady state is log-transformed (y -> exp(yhat) where
-#'                 yhat = log(y) - log(y_ss)), so ghx and ghu give percentage
-#'                 deviations from steady state. Variables with non-positive
-#'                 steady state are kept in levels. The transform is a simple
-#'                 Jacobian scaling of the first-order rule:
-#'                 ghx_log[i,j] = ghx_lev[i,j] * ys[j] / ys[i],
-#'                 ghu_log[i,j] = ghu_lev[i,j] / ys[i],
-#'                 where the scaling only applies to rows/columns corresponding
-#'                 to log-transformed variables (positive SS). Currently scoped
-#'                 to order=1. The FALSE default path is byte-identical to the
-#'                 previous behaviour.
+#' @param loglinear Logical (default FALSE). When TRUE, the decision rule is that
+#'                 of the model in logs, as Dynare's \code{loglinear} option:
+#'                 every endogenous variable y is replaced by
+#'                 \code{log(y)}, at every order from 1 to 3 (all \code{gh*}
+#'                 blocks, including the risk terms). Deviations returned by
+#'                 the IRF and simulation functions are log deviations, and
+#'                 \code{ys} holds \code{log(y_ss)} (\code{ys_levels} keeps the
+#'                 levels), so data for a filter are in logs too. Every
+#'                 endogenous variable needs a positive steady state (the
+#'                 parser's auxiliary variables excepted); otherwise the call
+#'                 is refused with an error of class
+#'                 \code{dynhr_error_loglinear}, as are orders 4 and 5 and
+#'                 \code{center}.
 #' @param center  Optional named numeric vector giving the point at which the
 #'                 model equations are linearised. Defaults to \code{NULL}
 #'                 (the steady state \code{ss}); supply a non-steady centre to
@@ -387,6 +465,11 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
     }
   }
 
+  if (isTRUE(loglinear) && (order > 3L || !is.null(center)))
+    .dynhr_abort("solve_perturbation: loglinear = TRUE is implemented for ",
+                 "order 1 to 3 at the steady state (no `center`).",
+                 class = "dynhr_error_loglinear")
+
   # Guard: the compiled model must carry symbolic derivatives deep enough for
   # `order`. compile_model(max_order=) builds derivatives one past its value
   # for the 2/3 case (max_order>=2 yields BOTH Hessian and 3rd derivatives;
@@ -415,6 +498,7 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
   #   dynhr_steady   → extract $values
   #   numeric vector → use directly
   # ------------------------------------------------------------------
+  solved_params <- NULL   # parameters recorded by a steady-state solve
   if (is.null(ss)) {
     if (verbose) .dynhr_cat("  Solving steady state (ss=NULL)...\n")
     ss_result <- solve_steady(compiled, params,
@@ -423,6 +507,7 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
                                verbose = verbose)
     if (isTRUE(ss_result$converged)) {
       ss <- ss_result$values
+      solved_params <- ss_result$params
       if (verbose) .dynhr_cat(sprintf("  Steady state solved (max|ss| = %.6e)\n",
                                max(abs(ss))))
     } else {
@@ -442,14 +527,7 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
         "starting values before perturbing around it."),
         format(signif(ss$max_residual %||% NA_real_, 3))),
         class = "dynhr_error_steady_not_converged")
-    # If ss_result has updated params (from analytical SS filling in NAs),
-    # merge them before extracting system matrices
-    if (!is.null(ss[["params"]])) {
-      for (nm in names(ss[["params"]])) {
-        val <- ss[["params"]][[nm]]
-        if (is.finite(val)) params[[nm]] <- val
-      }
-    }
+    solved_params <- ss[["params"]]
     ss <- ss$values
   }
 
@@ -516,14 +594,16 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
   ##   (a) computed only in an external *_steadystate.m (dynhr cannot run it);
   ##   (b) computed in a steady_state_model block but that block did not run
   ##       (e.g. model(linear) with a degenerate SSM path).
-  ## This check fires AFTER the ss$params merge above (line ~190) so that
-  ## legitimate SSM-computed params that were absent from the initial param_values
-  ## but returned by solve_steady() via ss$params are present by this point.
+  ## This check fires AFTER .params_at_ss() so that legitimate SSM-computed
+  ## params that were absent from the initial param_values are present by this
+  ## point. The same call replaces calibrated placeholders, however `ss` was
+  ## supplied.
   ## Scope to declared params that actually feed the Jacobian (referenced in an
   ## equation / planner objective / inlined #-define).  Falls back to all
   ## declared params for older model objects without the field.  This excludes
   ## shock-only params (e.g. a `stderr sigma_e` std), which are absent from
   ## `params` by design and never enter the decision rule.
+  params <- .params_at_ss(model, params, solved_params)
   .check_declared_params(model, params, "solve_perturbation")
 
   .check_ss_residual(model, compiled, ss, params)
@@ -584,12 +664,14 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
     }
   }
 
+  Sigma_e <- .check_sigma_e(Sigma_e, sys$exo_names, "solve_perturbation")
+
   ## Populate dr$Sigma_e so downstream compute_irfs/compute_moments always
   ## use the correct shock covariance (incl. off-diagonal correlations from the
   ## shocks block) rather than re-deriving it on each call or falling back to a
   ## diagonal-only approximation.
   ##
-  ## When the caller supplies Sigma_e, use it as-is (no change to prior behaviour).
+  ## A caller's Sigma_e has been matched to the shocks by name (above).
   ## When Sigma_e is NULL (the common default), derive it from the model's shocks
   ## block via .get_shock_cov(), which honours both stderr and corr/cov entries.
   ## The exo ordering on dr$Sigma_e is dr$exo_names (== sys$exo_names), matching
@@ -600,6 +682,8 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
     } else {
       dr$Sigma_e <- .get_shock_cov(model, dr$exo_names, params)
     }
+    ## Last step for every order: the higher orders are solved in levels.
+    if (isTRUE(loglinear)) dr <- .apply_loglinear_transform(dr, model)
     dr
   }
 
@@ -614,21 +698,6 @@ solve_perturbation <- function(model, compiled, ss, params, verbose = FALSE,
   ## callers can tell where the rule was evaluated.
   if (!is.null(center)) {
     dr1$center <- center
-  }
-
-  ## ------------------------------------------------------------------
-  ## Loglinear transform (order=1 only, FALSE by default).
-  ## When loglinear=TRUE, the decision rule is expressed in log-deviations
-  ## from steady state for each variable with a strictly positive SS value.
-  ## The levels rule dr1$ghx / dr1$ghu is converted via:
-  ##   ghx_log[i,j] = ghx_lev[i,j] * ys[j] / ys[i]   (both i,j log-transformed)
-  ##   ghu_log[i,j] = ghu_lev[i,j] / ys[i]            (row i log-transformed)
-  ## Columns (state vars) that are NOT log-transformed are NOT scaled by ys[j].
-  ## Rows (output vars) that are NOT log-transformed are NOT scaled by 1/ys[i].
-  ## This replicates Dynare's loglinear DR. Currently scoped to order=1.
-  ## ------------------------------------------------------------------
-  if (isTRUE(loglinear)) {
-    dr1 <- .apply_loglinear_transform(dr1, ss)
   }
 
   if (order >= 2L) {
@@ -720,8 +789,9 @@ solve_perturbation_fast <- function(model, compiled, ss, params,
   M   <- as.matrix(M)
   rhs <- as.matrix(rhs)
   n   <- nrow(M)
-  if (n == 0L)
-    return(list(x = matrix(0, 0L, ncol(rhs)), singular = FALSE))
+  ## No equations, or a model without shocks: ghu has a zero dimension.
+  if (n == 0L || ncol(rhs) == 0L)
+    return(list(x = matrix(0, n, ncol(rhs)), singular = FALSE))
   if (!all(is.finite(M)) || !all(is.finite(rhs))) {
     .dynhr_warn(warn_label, ": the system matrix or right-hand side is ",
                 "non-finite, so there is no shock loading ghu; returning NaN ",
@@ -740,6 +810,164 @@ solve_perturbation_fast <- function(model, compiled, ss, params,
   ## One classed warning (above, carrying warn_label) per singular solve;
   ## .safe_inv's own label-triggered warning would only repeat it.
   list(x = .safe_inv(M) %*% rhs, singular = TRUE)
+}
+
+## Units of the variables and equations of a badly scaled linear system
+##
+## The QZ step works on all variables together, so a variable whose units are
+## many orders of magnitude from the others' (a multiplier on a large
+## objective, a level next to rates) costs that many digits, and in the end the
+## Blanchard-Kahn verdict.  Returns NULL for a system with ordinary units;
+## else list(row, col), powers of two
+## that bring the non-zero coefficients row * F * col closest to 1 in the
+## least-squares sense of their logarithms (Curtis & Reid 1972).  With
+## x = col * z the system in z has the same roots.
+## @param always Skip the test and return the scales in any case.
+## @noRd
+.system_scales <- function(sys, always = FALSE) {
+  a <- abs(c(sys$f_zero, sys$f_plus, sys$f_minus))
+  if (length(a) == 0L || !all(is.finite(a))) return(NULL)
+  a <- a[a > 0]
+  if (length(a) == 0L ||
+      (!always && max(a, 1) < 1e4 * min(a, 1))) return(NULL)
+  A <- pmax(abs(sys$f_zero), abs(sys$f_plus), abs(sys$f_minus))
+  L <- A
+  L[A > 0] <- log2(A[A > 0])
+  W <- (A > 0) * 1
+  ## An entry still below 2^-30 in the balanced units is the round-off of a
+  ## zero, not a coefficient: it must not set the units.
+  for (pass in 1:10) {
+    WL <- W * L
+    nr <- pmax(rowSums(W), 1)
+    ## normal equations with the row scales eliminated; one free constant per
+    ## separate block of equations is pinned by the small ridge
+    K <- diag(colSums(W) + 1e-6, ncol(W)) - crossprod(W / nr, W)
+    col <- drop(solve(K, drop(crossprod(W / nr, rowSums(WL))) - colSums(WL)))
+    row <- -(rowSums(WL) + drop(W %*% col)) / nr
+    noise <- W > 0 & L + row + rep(col, each = nrow(L)) < -30
+    if (!any(noise)) break
+    W[noise] <- 0
+  }
+  if (!always && diff(range(col)) < 11 && max(abs(row)) < 11)
+    return(NULL)                                          # below 2^11 = 2048
+  list(row = 2^round(row), col = 2^round(col))
+}
+
+## The system in the units of .system_scales()
+## @noRd
+.scale_system <- function(sys, sc) {
+  for (f in c("f_zero", "f_plus", "f_minus"))
+    sys[[f]] <- sys[[f]] * sc$row * rep(sc$col, each = length(sc$row))
+  sys$f_exo <- sys$f_exo * sc$row
+  sys$scaled <- TRUE
+  sys
+}
+
+## Largest error of a rule x(t) = P x(t-1) + Q e(t) in any equation of the
+## system, relative to the largest terms that cancel in it, for lagged states
+## in the span of `on` (default: all)
+## @noRd
+.rule_residual <- function(sys, P, Q, on = diag(sys$n_endo)) {
+  M <- sys$f_zero + sys$f_plus %*% P
+  A <- abs(sys$f_zero) + abs(sys$f_plus) %*% abs(P)
+  res <- abs(cbind((M %*% P + sys$f_minus) %*% on, M %*% Q + sys$f_exo))
+  size <- cbind((A %*% abs(P) + abs(sys$f_minus)) %*% abs(on),
+                A %*% abs(Q) + abs(sys$f_exo))
+  if (!all(is.finite(res)) || !all(is.finite(size))) return(Inf)
+  size <- apply(size, 1L, max, 0)
+  max(apply(res, 1L, max, 0) / ifelse(size > 0, size, 1), 0)
+}
+
+## Newton steps on F+ P P + F0 P + F- = 0 from a rule `dr` found in the units
+## `col`; returns it in the units of `sys`, or NULL when they do not lead to the
+## unique stable solution.
+##
+## A step uses matrix products and one elimination with row pivoting, whose
+## result does not depend on the units of the variables and keeps the zeros of
+## the system: neither units nor the round-off of a zero coefficient (1 - .6 -
+## .3 - .1) cost accuracy, as they can in the QZ decomposition.
+## @noRd
+.polish_rule <- function(sys, dr, col) {
+  if (!isTRUE(dr$bk_satisfied)) return(NULL)
+  n <- sys$n_endo
+  s <- dr$state_idx
+  row <- 1 / pmax(apply(abs(cbind(sys$f_zero, sys$f_plus, sys$f_minus)), 1L,
+                        max), .Machine$double.xmin)
+  Fp <- sys$f_plus * row
+  F0 <- sys$f_zero * row
+  Fm <- sys$f_minus * row
+  Fe <- if (sys$n_exo > 0L) sys$f_exo * row else diag(1 / row)
+  P <- matrix(0, n, n)
+  P[, s] <- dr$ghx * col / rep(col[s], each = n)
+  ## P -> -(F0 + F+ P)^-1 F- a few times: that alone removes most round-off
+  for (pass in 1:5) {
+    lu <- .lu_units(F0 + Fp %*% P)
+    if (is.null(lu)) return(NULL)
+    P <- -lu(Fm)
+  }
+  done <- FALSE
+  for (step in 1:30) {
+    M <- F0 + Fp %*% P
+    if (!all(is.finite(M))) return(NULL)
+    lu <- .lu_units(M)
+    if (is.null(lu)) return(NULL)
+    G <- -lu(Fp)
+    E <- -lu(M %*% P + Fm)
+    E[, -s] <- 0
+    ## E = E0 + G E P, by doubling
+    A <- G
+    B <- P
+    for (k in 1:40) {
+      D <- A %*% E %*% B
+      if (!all(is.finite(D))) return(NULL)
+      E <- E + D
+      if (all(abs(D) <= 1e-17 * abs(E))) break
+      A <- A %*% A
+      B <- B %*% B
+    }
+    P <- P + E
+    ## settled: no entry moves a variable by more than 1e-10 of its largest
+    ## response to the shocks, whatever the units
+    X <- -lu(Fe)
+    move <- apply(abs(X), 1L, max)
+    for (h in 1:20) {
+      X <- P %*% X
+      move <- pmax(move, apply(abs(X), 1L, max))
+    }
+    done <- all(abs(E) * rep(move, each = n) <= 1e-10 * move)
+    if (is.na(done)) return(NULL)
+    if (done) break
+  }
+  if (!done) return(NULL)
+  M <- F0 + Fp %*% P
+  lu <- .lu_units(M)
+  if (is.null(lu)) return(NULL)
+  radius <- function(X)
+    if (length(X)) max(Mod(eigen(X, only.values = TRUE)$values)) else 0
+  if (radius(P[s, s, drop = FALSE]) > 1 + 1e-6 || radius(lu(Fp)) > 1 + 1e-6)
+    return(NULL)
+  dr$ghx[] <- P[, s]
+  if (sys$n_exo > 0L) dr$ghu[] <- -lu(Fe)
+  if (!is.null(dr$state_radius))
+    dr$state_radius$tt <- dr$ghx[s, , drop = FALSE]
+  dr
+}
+
+## X -> solve(M, X) by an elimination that treats each column in its own unit;
+## NULL for a singular M
+## @noRd
+.lu_units <- function(M) {
+  if (!all(is.finite(M))) return(NULL)
+  u <- 2^-round(log2(apply(abs(M), 2L, max)))
+  if (!all(is.finite(u))) return(NULL)
+  M <- M * rep(u, each = nrow(M))
+  if (rcond(M) == 0) return(NULL)
+  function(X) {
+    Z <- solve(M, X, tol = 0)
+    ## the residual corrects what an unlucky pivot lost
+    for (pass in 1:3) Z <- Z - solve(M, M %*% Z - X, tol = 0)
+    Z * u
+  }
 }
 
 # =====================================================================
@@ -793,6 +1021,36 @@ solve_perturbation_fast <- function(model, compiled, ss, params,
   sys <- .reconcile_endo_exo(sys, model)
   n     <- sys$n_endo
   n_exo <- sys$n_exo
+
+  ## Badly scaled: solve in balanced units, remove what that adds in round-off
+  ## and convert the rule back
+  sc <- if (!isTRUE(pencil_only) && !isTRUE(sys$scaled) &&
+            nrow(sys$f_zero) == n) .system_scales(sys)
+  if (!is.null(sc)) {
+    solve_in <- function(sys) suppressWarnings(
+      .solve_from_system(sys, model, compiled, ss, params, FALSE,
+                         qz_fail = "null"))
+    balanced <- .scale_system(sys, sc)
+    dr <- .polish_rule(sys, solve_in(balanced), sc$col)
+    if (is.null(dr))
+      dr <- .polish_rule(sys, solve_in(c(sys, scaled = TRUE)), rep(1, n))
+    if (!is.null(dr)) return(dr)
+    ## no solution, or none that could be confirmed: the balanced verdict
+    dr <- .solve_from_system(balanced, model, compiled, ss, params, verbose,
+                             qz_fail = qz_fail)
+    if (is.null(dr)) return(NULL)
+    if (isTRUE(dr$bk_satisfied))
+      .dynhr_warn("The coefficients of this model differ by many orders of ",
+                  "magnitude and the decision rule could not be confirmed; ",
+                  "it may be inaccurate. Measure the variables in units that ",
+                  "make them of similar size.",
+                  class = "dynhr_warning_rule_accuracy")
+    dr$ghu[] <- dr$ghu * sc$col
+    dr$ghx[] <- dr$ghx * sc$col / rep(sc$col[dr$state_idx], each = n)
+    if (!is.null(dr$state_radius))
+      dr$state_radius$tt <- dr$ghx[dr$state_idx, , drop = FALSE]
+    return(dr)
+  }
 
   n_eq <- nrow(sys$f_zero)
   if (n_eq != n) {

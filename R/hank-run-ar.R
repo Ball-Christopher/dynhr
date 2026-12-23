@@ -162,6 +162,7 @@ hank_ar_target <- function(data, obs_vars, model = NULL, model_fn = NULL,
          paste(missing_obs, collapse = ", "))
   ## T x n_obs (rows are periods) by the package-wide rule, once, here.
   data <- .hank_orient_data(data, obs_vars, "hank_ar_target")
+  me_variance <- .hank_me_variance(me_variance, "hank_ar_target", obs_vars)
 
   rep_named <- function(x, nm, what) {
     if (is.null(x)) return(NULL)
@@ -221,10 +222,14 @@ hank_ar_target <- function(data, obs_vars, model = NULL, model_fn = NULL,
   ## finite-difference route inside hank_loglik_ar_structural_grad().
   make_dt <- function(theta_s, mod, shock_specs) {
     if (is.null(model_fn) || is.null(dtheta_fn)) return(NULL)
-    if (identical(dtheta_fn, "auto"))
-      hank_dtheta_fn(model_fn, shock_specs, obs_vars,
-                     model = mod, theta = theta_s)
-    else dtheta_fn
+    if (!identical(dtheta_fn, "auto")) return(dtheta_fn)
+    ## The exact route needs every structural parameter declared in some
+    ## block's djac_dtheta; otherwise "auto" is the finite-difference route
+    ## (NULL) for the whole structural block.
+    declared <- unlist(lapply(mod$blocks, function(b) names(b$djac_dtheta)))
+    if (!all(s_nm %in% declared)) return(NULL)
+    hank_dtheta_fn(model_fn, shock_specs, obs_vars,
+                   model = mod, theta = theta_s)
   }
 
   ## The ONE rebuild rule: model_fn() is called only when the STRUCTURAL block

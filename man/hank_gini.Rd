@@ -13,7 +13,9 @@ hank_gini(values, mass)
 to exactly 1 — it is renormalized).}
 }
 \value{
-The Gini coefficient in \[0, 1) (0 = perfect equality).
+The Gini coefficient (0 = perfect equality; below 1 when no value is
+  negative). \code{NA} when the mean is zero or negative and the values are
+  not all zero: the coefficient is undefined there.
 }
 \description{
 Gini coefficient of a discrete distribution

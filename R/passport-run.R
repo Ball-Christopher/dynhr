@@ -306,7 +306,11 @@ run_estimation_passport <- function(model, data,
         ## semi-definite, so a "wrong-sign" eigenvalue
         ## is a POSITIVE eigenvalue here. Condition number is a ratio of
         ## |eigenvalues| either way, so it is unaffected by this convention.
-        out$hessian <- list(status = g$status, value = cond,
+        ## A wrong-sign eigenvalue (beyond round-off) means the point is not a
+        ## maximum, whatever the condition number says.
+        not_max <- any(ev > 1e-8 * max(abs(ev)))
+        out$hessian <- list(status = if (not_max) "red" else g$status,
+                            value = cond,
                             eigenvalues = sort(abs(ev)),
                             n_wrong_sign = sum(ev > 0),
                             threshold = list(amber = g$amber_at, red = g$red_at),
@@ -406,11 +410,10 @@ run_estimation_passport <- function(model, data,
     if (!is.null(mf) && !is.null(mf$Sigma_prop)) {
       r <- .passport_timed(function() {
         Sig <- mf$Sigma_prop
-        ## Sigma_prop is the tuned RWMH proposal covariance == (2.38^2/np) *
-        ## posterior covariance (standard RWMH scaling; matches
-        ## 00_diagnose_nk_small.R's use of the same object for sd_post).
-        np <- length(mf$theta_mode)
-        sd_post <- sqrt(diag(Sig)) * sqrt(np / 2.38^2)
+        ## Posterior sd: from V_mode (the covariance at the mode) when stored;
+        ## its Sigma_prop is (2.38^2/np) * V_mode. Without V_mode the matrix
+        ## comes from proposal_cov_method = "full", which is not rescaled.
+        sd_post <- sqrt(diag(mf$V_mode %||% Sig))
         names(sd_post) <- names(mf$theta_mode)
         prior_sd <- setNames(prior_spec$std, prior_spec$name)
         common <- intersect(names(sd_post), names(prior_sd))

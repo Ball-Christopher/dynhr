@@ -137,6 +137,10 @@ ast_differentiate <- function(node, var_name, var_ll = 0L, wrt = "variable") {
             # STEADY_STATE / steady_state are treated as constants here: their
             # parameter dependence (x̄(θ)) is handled by the caller's chain rule.
             if (fname %in% c("STEADY_STATE", "steady_state")) return(ast_number(0))
+            # The regime indicators of max/min derivatives are step functions:
+            # zero derivative a.e. (second and higher order reach here).
+            if (fname %in% c(".ind_ge", ".ind_gt", ".ind_le", ".ind_lt"))
+                return(ast_number(0))
 
             # For single-argument functions: d/dx[f(g(x))] = f'(g) * g'
             if (length(args) == 1) {
@@ -147,6 +151,10 @@ ast_differentiate <- function(node, var_name, var_ll = 0L, wrt = "variable") {
                     "exp"  = ast_funcall("exp", list(g)),   # exp(g)
                     "log"  = .ds_binop("/", ast_number(1), g),  # 1/g
                     "ln"   = .ds_binop("/", ast_number(1), g),
+                    "log10" = .ds_binop("/", ast_number(1),
+                                  .ds_binop("*", ast_number(log(10)), g)),
+                    "log2" = .ds_binop("/", ast_number(1),
+                                 .ds_binop("*", ast_number(log(2)), g)),
                     "sqrt" = .ds_binop("/", ast_number(1),
                                  .ds_binop("*", ast_number(2),
                                      ast_funcall("sqrt", list(g)))),
@@ -188,11 +196,18 @@ ast_differentiate <- function(node, var_name, var_ll = 0L, wrt = "variable") {
                                  ast_funcall("exp", list(
                                      .ds_unaryop("-",
                                          .ds_binop("^", g, ast_number(2)))))),
+                    "erfc" = .ds_binop("*",
+                                 ast_number(-2 / sqrt(pi)),
+                                 ast_funcall("exp", list(
+                                     .ds_unaryop("-",
+                                         .ds_binop("^", g, ast_number(2)))))),
+                    # 1/(3 cbrt(g)^2), not 1/(3 g^(2/3)): a negative number
+                    # to a fractional power is NaN in R.
                     "cbrt" = .ds_binop("/", ast_number(1),
                                  .ds_binop("*", ast_number(3),
-                                     .ds_binop("^", g,
-                                         .ds_binop("/", ast_number(2),
-                                             ast_number(3))))),
+                                     .ds_binop("^",
+                                         ast_funcall("cbrt", list(g)),
+                                         ast_number(2)))),
                     stop("ast_differentiate: unknown function '", fname, "'")
                 )
 
@@ -355,7 +370,7 @@ ast_differentiate_param <- function(node, param_name) {
 .AST_DIFF_KNOWN_FUNS <- c(
     "exp", "log", "ln", "sqrt", "abs", "sign", "sin", "cos", "tan",
     "asin", "acos", "atan", "sinh", "cosh", "tanh",
-    "normcdf", "normpdf", "erf", "cbrt"
+    "normcdf", "normpdf", "erf", "erfc", "cbrt", "log10", "log2"
 )
 
 

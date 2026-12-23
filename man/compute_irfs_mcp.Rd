@@ -42,9 +42,11 @@ deviation (default 1: one-standard-deviation impulse)}
 }
 \value{
 An object of class \code{IRFCollection}: a named list (one entry
-  per exogenous shock).  Each entry is an \code{n_periods x n_endo} matrix.
+  per exogenous shock).  Each entry is an \code{n_periods x n_endo} matrix
+  of DEVIATIONS from \code{y_ss}, as in \code{\link{compute_irfs}}.
   Attributes: \code{n_periods}, \code{endo_names}, \code{exo_names},
-  \code{mcp_specs}.
+  \code{mcp_specs}, \code{converged} (logical, named by shock; a FALSE
+  entry also warns).
 }
 \description{
 For each shock in the model, constructs a unit-impulse shock sequence

@@ -88,14 +88,16 @@ write_llm_report <- function(model_name,
     .badge_str(dx)
   }
 
-  ## D5
+  ## D5: one row per parameter (param, rhat, ess_bulk, ess_tail)
+  conv <- d5$result$convergence
+  ess_min <- if (!is.null(conv)) pmin(conv$ess_bulk, conv$ess_tail)
   d5m <- ""
-  if (!is.null(d5) && !is.null(d5$result$ess)) {
-    min_e <- min(d5$result$ess, na.rm = TRUE)
-    max_r <- if (!is.null(d5$result$rhat))
-      max(d5$result$rhat$rhat, na.rm = TRUE) else NA
-    d5m <- sprintf("min ESS=%d, max Rhat=%.3f", round(min_e),
-                   if (is.na(max_r)) NA_real_ else max_r)
+  if (!is.null(conv)) {
+    if (any(is.finite(ess_min)))
+      d5m <- sprintf("min ESS=%.0f", min(ess_min, na.rm = TRUE))
+    if (any(is.finite(conv$rhat)))
+      d5m <- paste0(d5m, sprintf(", max Rhat=%.3f",
+                                 max(conv$rhat, na.rm = TRUE)))
   }
   add("| D5 MCMC Convergence | ", .st(d5), " | ", d5m, " |")
 
@@ -188,22 +190,24 @@ write_llm_report <- function(model_name,
   }
 
   ## -- D5 detail -----------------------------------------------------
-  if (!is.null(d5) && !is.null(d5$result$ess)) {
+  d5_flag <- character(0)
+  if (!is.null(conv)) {
+    d5_flag <- vapply(seq_len(nrow(conv)), function(i) {
+      r <- conv$rhat[i]
+      e <- ess_min[i]
+      paste(c(if (is.na(r) || is.na(e)) "NOT COMPUTABLE",
+              if (!is.na(e) && e < 400) "LOW ESS",
+              if (!is.na(r) && r >= 1.05) "HIGH RHAT"), collapse = " ")
+    }, character(1))
+    num <- function(x, fmt) ifelse(is.na(x), "--", sprintf(fmt, x))
     add("## D5 MCMC Convergence Detail")
     blank()
-    add("| Parameter | ESS | R-hat | Flag |")
-    add("|---|---|---|---|")
-    ess <- d5$result$ess
-    rv  <- if (!is.null(d5$result$rhat)) d5$result$rhat$rhat else NULL
-    for (nm in names(ess)) {
-      e <- round(ess[[nm]])
-      r <- if (!is.null(rv) && nm %in% names(rv)) sprintf("%.3f", rv[[nm]]) else "--"
-      fl <- ""
-      if (e < 400) fl <- "LOW ESS"
-      if (!is.null(rv) && nm %in% names(rv) && rv[[nm]] > 1.05)
-        fl <- paste(fl, "HIGH RHAT")
-      add(sprintf("| %s | %d | %s | %s |", nm, e, r, trimws(fl)))
-    }
+    add("| Parameter | ESS bulk | ESS tail | R-hat | Flag |")
+    add("|---|---|---|---|---|")
+    for (i in seq_len(nrow(conv)))
+      add(sprintf("| %s | %s | %s | %s | %s |", conv$param[i],
+                  num(conv$ess_bulk[i], "%.0f"), num(conv$ess_tail[i], "%.0f"),
+                  num(conv$rhat[i], "%.3f"), d5_flag[i]))
     blank()
   }
 
@@ -297,19 +301,13 @@ write_llm_report <- function(model_name,
     }
   }
 
-  # Low ESS
-  if (!is.null(d5) && !is.null(d5$result$ess))
-    for (nm in names(d5$result$ess))
-      if (d5$result$ess[[nm]] < 400)
-        issues <- c(issues, sprintf(
-          "- **%s** ESS = %d (< 400). Poor mixing.", nm, round(d5$result$ess[[nm]])))
-
-  # High R-hat
-  if (!is.null(d5) && !is.null(d5$result$rhat))
-    for (nm in names(d5$result$rhat$rhat))
-      if (d5$result$rhat$rhat[[nm]] > 1.05)
-        issues <- c(issues, sprintf(
-          "- **%s** R-hat = %.3f (> 1.05). Chains not converged.", nm, d5$result$rhat$rhat[[nm]]))
+  # D5: low ESS, high R-hat, not computable
+  for (i in which(nzchar(d5_flag)))
+    issues <- c(issues, sprintf(
+      "- **%s** R-hat = %.3f, min ESS = %.0f: %s.", conv$param[i],
+      conv$rhat[i], ess_min[i], d5_flag[i]))
+  if (!is.null(d5) && .st(d5) %in% c("FAIL", "ERROR") && !any(nzchar(d5_flag)))
+    issues <- c(issues, paste0("- **D5** ", .st(d5), ": ", d5$summary))
 
   # D9 failures
   if (!is.null(d9) && !is.null(d9$result$sd_table)) {

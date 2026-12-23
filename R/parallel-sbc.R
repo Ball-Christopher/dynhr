@@ -57,7 +57,8 @@ run_sbc_mirai <- function(model, prior_spec, prior_sampler,
                           sampler, me_variance, lik_init,
                           transform_params, adapt_cov,
                           seed_base, n_cores, verbose = TRUE,
-                          likelihood = "gaussian", order = 1L) {
+                          likelihood = "gaussian", order = 1L,
+                          extra = list()) {
 
   ## ---- daemon pool -------------------------------------------------------
   ## BLAS/OpenMP pinned to 1 per daemon (env inherited at spawn, restored on
@@ -115,14 +116,15 @@ run_sbc_mirai <- function(model, prior_spec, prior_sampler,
                                      "sbc_replications"),
     .verbose          = verbose,
     .likelihood       = likelihood,
-    .order            = order
+    .order            = order,
+    .extra            = extra
   )
 
   sbc_task <- function(.i,
              .prior_spec, .obs_vars, .T_obs, .presample,
              .n_draws, .n_burn, .thin, .sampler, .me_variance, .lik_init,
              .transform_params, .adapt_cov, .seeds, .verbose,
-             .likelihood, .order) {
+             .likelihood, .order, .extra) {
       ## Force Mersenne-Twister to match the main session's RNG.
       RNGkind("Mersenne-Twister", "Inversion", "Rejection")
       set.seed(.seeds[.i])
@@ -135,7 +137,7 @@ run_sbc_mirai <- function(model, prior_spec, prior_sampler,
       ## environment is entirely local (no cross-session frame references).
       .ps <- dynhr:::.smc_make_prior_sampler(.prior_spec)
 
-      dynhr:::.sbc_one_replication(
+      do.call(dynhr:::.sbc_one_replication, c(list(
         i                = .i,
         model            = .m,
         compiled         = .cm,
@@ -155,8 +157,8 @@ run_sbc_mirai <- function(model, prior_spec, prior_sampler,
         likelihood       = .likelihood,
         order            = .order,
         seed             = .seeds[.i],
-        verbose          = .verbose
-      )
+        verbose          = .verbose),
+        .extra))
   }
   ## Sever the task env (it takes all data via .args and uses dynhr::: / daemon
   ## globals) so mirai_map does not serialise this frame's heavy locals (the

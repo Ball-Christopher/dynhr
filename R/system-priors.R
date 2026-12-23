@@ -106,6 +106,8 @@ system_prior_spec <- function(...) {
            call. = FALSE)
     if (is.null(e$density))
       stop("system_prior_spec: entry ", i, " has no $density.", call. = FALSE)
+    entries[[i]]$density <- .sp_check_density(
+      e$density, paste0("system_prior_spec: entry ", i))
   }
 
   structure(entries, class = "system_prior_spec")
@@ -146,9 +148,38 @@ system_prior_spec <- function(...) {
 #' @noRd
 .sp_entry <- function(feature, density, label = NULL) {
   structure(
-    list(feature = feature, density = density, label = label),
+    list(feature = feature, density = .sp_check_density(density, "system prior"),
+         label = label),
     class = "sp_entry"
   )
+}
+
+
+## Check a density when the entry is built: inside the posterior a misspelt
+## `type` or `sign` would otherwise accept or reject every draw.
+.sp_check_density <- function(density, where) {
+  bad <- function(...)
+    .dynhr_abort(where, ": ", ..., class = "dynhr_error_system_prior")
+  if (is.function(density)) return(density)
+  if (!is.list(density))
+    bad("`density` must be a function or a list with `dist` or `type`.")
+  if (is.null(density$type)) {
+    if (is.null(density$dist)) bad("`density` has neither `dist` nor `type`.")
+    return(density)
+  }
+  if (identical(density$type, "hard_predicate")) {
+    if (!is.function(density$predicate)) bad("`predicate` must be a function.")
+    return(density)
+  }
+  if (!identical(density$type, "hard_sign"))
+    bad("unknown density type `", format(density$type),
+        "`; use \"hard_sign\" or \"hard_predicate\".")
+  sign <- tolower(as.character(density$sign %||% "positive"))
+  if (length(sign) != 1L || !sign %in% c("positive", "+", "negative", "-"))
+    bad("`sign` must be \"positive\" or \"negative\"; got `",
+        paste(sign, collapse = ", "), "`.")
+  density$sign <- if (sign %in% c("positive", "+")) "positive" else "negative"
+  density
 }
 
 
@@ -267,8 +298,10 @@ sp_variance_share <- function(var, shock, density) {
 #'
 #' Creates a system-prior entry whose feature value is the angular frequency
 #' \eqn{\omega^* \in (0, \pi)} (radians per period) at which the marginal
-#' spectral density of variable \code{var} is maximised.  A flat spectrum
-#' (typical of white-noise processes) peaks at \eqn{\omega = 0}; a business-
+#' spectral density of variable \code{var} is maximised.  Frequency zero is not
+#' on the grid: a persistent series, whose spectrum peaks there, gives the
+#' lowest grid point.  A flat spectrum (white noise) has no peak, and the value
+#' returned for one means nothing; a business-
 #' cycle component peaks somewhere around \eqn{2\pi/32 \approx 0.196}
 #' radians.
 #'
@@ -377,13 +410,8 @@ sp_custom <- function(feature, density, label = NULL) {
 .eval_sp_density <- function(density, x) {
   ## Hard sign restriction
   if (is.list(density) && identical(density$type, "hard_sign")) {
-    sign_req <- density$sign %||% "positive"
-    if (identical(sign_req, "positive") || identical(sign_req, "+"))
-      return(if (x > 0) 0 else -Inf)
-    if (identical(sign_req, "negative") || identical(sign_req, "-"))
-      return(if (x < 0) 0 else -Inf)
-    ## zero: exact zero is unlikely, so we treat it as feasible
-    return(if (x == 0) 0 else -Inf)
+    positive <- (density$sign %||% "positive") %in% c("positive", "+")
+    return(if (if (positive) x > 0 else x < 0) 0 else -Inf)
   }
 
   ## Hard predicate restriction
@@ -423,9 +451,8 @@ sp_custom <- function(feature, density, label = NULL) {
     return(val)
   }
 
-  .dynhr_warn(".eval_sp_density: unrecognised density specification; returning 0.",
-          call. = FALSE)
-  0
+  .dynhr_abort("system prior: unrecognised density specification.",
+               class = "dynhr_error_system_prior")
 }
 
 

@@ -186,6 +186,9 @@ hank_kalman_loglik <- function(data, ss, me_variance = 0,
     stop("hank_kalman_loglik: `ss` must be a hank_state_space()/dsge_ss object.")
   data <- .hank_orient_data(data, ss$obs_names %||% ss$n_obs,
                             "hank_kalman_loglik")
+  me_variance <- .hank_me_variance(me_variance, "hank_kalman_loglik",
+                                   ss$obs_names %||% colnames(data),
+                                   ncol(data))
   n_state <- ss$n_state
   q       <- ss$q
   n_shock <- ss$n_shock
@@ -308,6 +311,8 @@ make_log_posterior_hank <- function(model, data, obs_vars, q = NULL,
   ## T x n_obs (rows are periods), resolved ONCE at build time: inside the
   ## per-draw tryCatch a refusal would be scored as an infeasible draw.
   data <- .hank_orient_data(data, obs_vars, "make_log_posterior_hank")
+  me_variance <- .hank_me_variance(me_variance, "make_log_posterior_hank",
+                                   obs_vars)
   rep_named <- function(x, nm) {
     if (is.null(names(x))) setNames(rep(x, length.out = length(nm)), nm)
     else x[nm]

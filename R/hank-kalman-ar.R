@@ -366,6 +366,8 @@ hank_loglik_aggregate_ar <- function(data, Theta, rho, sigma_eps, me_variance = 
 
   G <- sigma_eps^2 *
     .hank_ar_autocov_slab("shock", Theta, rho, nrow(data) - 1L, q, cache)
+  me_variance <- .hank_me_variance(me_variance, "hank_loglik_aggregate_ar",
+                                   colnames(Theta) %||% colnames(data), n_obs)
   G[, , 1L] <- G[, , 1L] + diag(me_variance, n_obs)
   .hank_stacked_loglik(data, G, cache = cache)
 }
@@ -434,7 +436,8 @@ hank_loglik_ar <- function(data, ss, rho = NULL, sigma = NULL, me_variance = 0,
                            q = NULL, check_boundary = TRUE,
                            boundary_tol = 1e-3, cache = NULL) {
   data <- .hank_orient_data(data, ss, "hank_loglik_ar")
-  me_sd <- .hank_me_sd(me_variance, "hank_loglik_ar")
+  me_sd <- .hank_me_sd(me_variance, "hank_loglik_ar", .hank_obs_names(ss),
+                       ncol(data))
   p <- .hank_ar_prepare(data, ss, rho = rho, sigma = sigma, me_sd = me_sd, q = q,
                         check_boundary = check_boundary,
                         boundary_tol = boundary_tol, cache = cache)
@@ -448,13 +451,50 @@ hank_loglik_ar <- function(data, ss, rho = NULL, sigma = NULL, me_variance = 0,
 ## public variance is square-rooted ONCE, here, at the API boundary -- the
 ## numbers downstream are bit-identical to the pre-rename `me_sd = sqrt(v)`
 ## call.
-.hank_me_sd <- function(me_variance, where) {
+.hank_me_sd <- function(me_variance, where, obs_names = NULL, n_obs = NULL) {
+  sqrt(.hank_me_variance(me_variance, where, obs_names, n_obs))
+}
+
+
+## `me_variance` checked and put in the order of the observables: named ->
+## matched by name, unnamed -> one value (all observables) or one per
+## observable. With `n_obs` NULL only the values are checked.
+#' @noRd
+.hank_me_variance <- function(me_variance, where, obs_names = NULL,
+                              n_obs = length(obs_names)) {
   if (!is.numeric(me_variance) || length(me_variance) == 0L ||
       anyNA(me_variance) || any(!is.finite(me_variance)) ||
       any(me_variance < 0))
     stop(where, ": `me_variance` must be a non-negative finite numeric ",
          "scalar or vector (a VARIANCE, not a standard deviation).")
-  sqrt(me_variance)
+  nm <- names(me_variance)
+  ## one variance for all observables may carry a parameter's name
+  ## (theta["me_var"]), but not a misspelt observable
+  if (length(me_variance) == 1L && !(nm %||% "") %in% obs_names) {
+    .refuse_near_name(nm, obs_names, "me_variance", where)
+    nm <- NULL
+  }
+  if (!is.null(nm) && any(nzchar(nm), na.rm = TRUE)) {
+    if (is.null(obs_names))
+      .dynhr_abort(where, ": `me_variance` is named but the observables are ",
+                   "not; drop the names or name the observables.",
+                   class = "dynhr_error_names")
+    return(unname(.match_by_name(me_variance, obs_names, "me_variance", where)))
+  }
+  if (length(me_variance) != 1L && !is.null(n_obs) && n_obs > 0L &&
+      length(me_variance) != n_obs)
+    .dynhr_abort(where, ": `me_variance` must have length 1 or ", n_obs,
+                 " (one per observable); got ", length(me_variance), ".",
+                 class = "dynhr_error_names")
+  as.numeric(me_variance)
+}
+
+
+## Observable names of the `ss` argument of hank_loglik_ar() (or NULL).
+#' @noRd
+.hank_obs_names <- function(ss) {
+  if (inherits(ss, "dsge_ss")) ss$obs_names
+  else if (is.list(ss) && length(ss)) colnames(as.matrix(ss[[1L]]))
 }
 
 

@@ -255,6 +255,8 @@
   if (!is.null(d)) return(d)
   pp <- params; pp[[pnm]] <- params[[pnm]] + h
   pm <- params; pm[[pnm]] <- params[[pnm]] - h
+  pp <- .ssm_consistent_params(model, pp)
+  pm <- .ssm_consistent_params(model, pm)
   Sp <- .get_shock_cov(model, exo, pp)
   Sm <- .get_shock_cov(model, exo, pm)
   (Sp - Sm) / (2 * h)

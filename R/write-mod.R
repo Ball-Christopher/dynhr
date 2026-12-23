@@ -825,6 +825,13 @@
 }
 
 
+## An estimated_params bound or prior field: `inf` / `-inf` are ordinary there
+## (an inv_gamma prior with infinite sd, an open bound).
+.wm_ep_num <- function(x, what) {
+  if (length(x) == 1L && is.infinite(x)) return(if (x > 0) "inf" else "-inf")
+  .wm_num(x, what)
+}
+
 ## One `estimated_params` / `estimated_params_init` row -> a .mod statement.
 .wm_ep_row <- function(r, i) {
   nm <- switch(as.character(r$type),
@@ -856,8 +863,8 @@
   before <- character(0)
   if (has_init) before <- .wm_num(r$init, "estimated_params init")
   if (has_lb)
-    before <- c(before, .wm_num(r$lb, "estimated_params lb"),
-                .wm_num(r$ub, "estimated_params ub"))
+    before <- c(before, .wm_ep_num(r$lb, "estimated_params lb"),
+                .wm_ep_num(r$ub, "estimated_params ub"))
 
   ps <- c(r$p1, r$p2, r$p3, r$p4)
   keep <- which(!is.na(ps))
@@ -868,7 +875,7 @@
   ## round trip reproduces the original positions exactly.
   after <- if (n_after == 0L) character(0)
            else vapply(ps[seq_len(n_after)], function(v)
-             if (is.na(v)) "" else .wm_num(v, "estimated_params prior parameter"),
+             if (is.na(v)) "" else .wm_ep_num(v, "estimated_params prior parameter"),
              character(1))
 
   if (.wm_na(r$prior)) {

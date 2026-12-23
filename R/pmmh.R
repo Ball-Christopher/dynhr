@@ -59,10 +59,13 @@
 #' \code{pmmh()} is a thin convenience wrapper. It is \emph{identical} to
 #' \preformatted{run_posterior_estimation(mode_result, methods = "RWMH", ...)}
 #' when \code{mode_result$ctx$likelihood} is one of the unbiased particle
-#' filters (\code{"tpf"}, \code{"ppf"}, \code{"copf"}). The likelihood is
-#' chosen when the posterior mode is found (e.g. \code{find_mode(...,
-#' likelihood = "tpf")}); \code{pmmh()} reads it from \code{mode_result} and
-#' fixes the sampler to RWMH.
+#' filters (\code{"tpf"}, \code{"ppf"}, \code{"copf"}, \code{"sv_rbpf"}).
+#' \code{pmmh()} reads it from \code{mode_result} and fixes the sampler to
+#' RWMH. \code{run_mode_finding()} does not optimise a noisy likelihood: find
+#' the mode under a deterministic one (e.g. \code{"gaussian"}), then put the
+#' particle likelihood into the result, as in the example (both
+#' \code{log_post_fn}, which the sampler evaluates, and
+#' \code{ctx$likelihood}).
 #'
 #' @section Particle count and the variance preflight:
 #' PMMH performance hinges on the Monte-Carlo variance of the log-likelihood
@@ -73,9 +76,10 @@
 #' computation. \code{run_posterior_estimation} runs a preflight
 #' (\code{\link{tpf_loglik_sd_preflight}} / the internal
 #' \code{.tpf_pmcmc_preflight}) before sampling and \strong{warns with an
-#' N-recommendation} when the SD exceeds 1. Set the particle count via
-#' \code{n_particles} (and/or the filter's own option list:
-#' \code{tpf_options$n_particles} for TPF, \code{obc_options$N} for OBC). Use
+#' N-recommendation} when the SD exceeds 1. The particle count belongs to the
+#' likelihood: set it when \code{log_post_fn} is built
+#' (\code{n_particles} of \code{\link{make_log_posterior}}); an
+#' \code{n_particles} passed to \code{pmmh()} does not change it. Use
 #' \code{seed = NULL} in the likelihood closure (the default): each proposal
 #' must draw a \emph{fresh, independent} particle-filter estimate; a fixed seed
 #' would reuse one pseudo-likelihood draw and break the PMMH invariance.
@@ -92,7 +96,7 @@
 #'   \code{mode_result} would run ordinary exact-likelihood RWMH, not PMMH;
 #'   \code{pmmh()} warns in that case.)
 #' @param ... Passed through to \code{\link{run_posterior_estimation}} (e.g.
-#'   \code{n_draws}, \code{n_warmup}, \code{n_chains}, \code{n_particles},
+#'   \code{n_draws}, \code{n_warmup}, \code{n_chains},
 #'   \code{Sigma_prop}, \code{parallel}, \code{checkpoint_dir}). The
 #'   \code{methods} argument is fixed to \code{"RWMH"} and must not be passed.
 #'
@@ -126,20 +130,24 @@
 #'
 #' @examples
 #' \dontrun{
-#' ## 1. Find the mode under a particle likelihood:
-#' mode_res <- run_mode_finding(solve_model(model), data = data,
-#'                              obs_vars = obs_vars, likelihood = "tpf",
-#'                              me_variance = 0.01,
-#'                              posterior_options = list(n_particles = 2000L))
+#' ## 1. Find the mode under the exact Gaussian likelihood:
+#' solved   <- solve_model(model)
+#' mode_res <- run_mode_finding(solved, data = data, obs_vars = obs_vars,
+#'                              me_variance = 0.01)
 #'
-#' ## 2. Run PMMH (RWMH over the unbiased TPF loglik). The variance preflight
+#' ## 2. Replace the target by the particle likelihood:
+#' mode_res$log_post_fn <- make_log_posterior(
+#'   solved$model, data, mode_res$prior_spec, obs_vars, solved$compiled,
+#'   me_variance = 0.01, likelihood = "tpf", n_particles = 2000L)
+#' mode_res$ctx$likelihood <- "tpf"
+#'
+#' ## 3. Run PMMH (RWMH over the unbiased TPF loglik). The variance preflight
 #' ##    runs automatically and warns if more particles are needed.
-#' post <- pmmh(mode_res, n_draws = 20000L, n_warmup = 5000L, n_chains = 4L,
-#'              n_particles = 2000L)
+#' post <- pmmh(mode_res, n_draws = 20000L, n_warmup = 5000L, n_chains = 4L)
 #'
 #' ## Equivalent long form:
 #' post <- run_posterior_estimation(mode_res, methods = "RWMH",
-#'                                  n_draws = 20000L, n_particles = 2000L)
+#'                                  n_draws = 20000L)
 #' }
 #' @export
 pmmh <- function(mode_result, ...) {

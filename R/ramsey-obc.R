@@ -40,11 +40,13 @@
 #' Ramsey model (via \code{\link{ramsey_model}}) and the perfect-foresight
 #' Newton path solver (\code{\link{pf_newton_solve}}) on the augmented system.
 #'
-#' The OBC constraint is applied to the specific equation in the AUGMENTED
-#' system.  Since the augmented system preserves the original equations in
-#' their original positions (1..n) and appends the FOCs as equations (n+1..2n),
-#' OBC specs that target an original equation (e.g. the Taylor rule for ZLB)
-#' operate on the same equation index in the augmented model.
+#' A bound restricts the planner: every equation of the model holds in every
+#' period, and the bound is complementary to the Ramsey first-order condition
+#' with respect to the bounded variable, which then carries the multiplier of
+#' the bound.  This holds for an \code{mcp} tag (on whichever equation it is
+#' written), for \code{obc_specs} and for \code{ramsey_constraints}.  The
+#' planner objective is maximised; an objective with a positive semidefinite
+#' Hessian is read as a loss and minimised.
 #'
 #' @param model             A dynhr_mod object.
 #' @param planner_objective Character string: the planner objective expression.
@@ -56,11 +58,11 @@
 #'   have \code{$eq_idx}, \code{$var_idx}, \code{$var_name}, \code{$op}, \code{$bound}.
 #'   If NULL, the specs come from the model: its MCP tags / complementarity
 #'   conditions (\code{\link{obc_parse_tags}}) and its
-#'   \code{ramsey_constraints} block.  A \code{ramsey_constraints} bound on
-#'   \code{x} (in levels) is complementary to the Ramsey first-order
-#'   condition with respect to \code{x}, as in Dynare 7's
-#'   \code{perfect_foresight_solver(lmmcp)}: in a binding period the FOC is
-#'   replaced by \code{x = bound}.
+#'   \code{ramsey_constraints} block.  A bound on \code{x} (in levels) is
+#'   complementary to the Ramsey first-order condition with respect to
+#'   \code{x}, as in Dynare 7's \code{perfect_foresight_solver(lmmcp)}: in a
+#'   binding period the FOC is replaced by \code{x = bound}.  The
+#'   \code{eq_idx} of a spec is not used.
 #' @param params            Named numeric parameter vector. Defaults to
 #'   \code{model$param_values}.
 #' @param order             Perturbation order for Ramsey solution (default 1).
@@ -114,6 +116,12 @@ ramsey_obc_pf <- function(model,
     stop("model must be a dynhr_mod object.")
   }
   if (is.null(params)) params <- model$param_values
+  ## steady_state_model values, not the calibrated placeholders
+  at_ss  <- .ramsey_at_ss(model, params,
+                          objective = .nonblank(planner_objective),
+                          discount = list(...)$discount)
+  model  <- at_ss$model
+  params <- at_ss$params
   T_horizon <- as.integer(T_horizon)
 
   obj_text <- planner_objective %||% model$planner_objective$text %||% NULL
@@ -145,13 +153,18 @@ ramsey_obc_pf <- function(model,
     ...
   )
 
-  aug_model <- ramsey_result$augmented_model
+  # ---- 3b. The bounds, as complementarity conditions of the planner ----
+  bounded   <- .ramsey_bound_specs(model, ramsey_result, params, obc_specs,
+                                   use_rc, obj_text)
+  aug_model <- bounded$aug_model
+  aug_specs <- bounded$specs
+  obc_specs <- aug_specs
+
   aug_ss    <- ramsey_result$ramsey_steady$values
   n_orig    <- length(model$var_names)
   n_aug     <- length(aug_model$var_names)
-  n_mult    <- n_aug - n_orig
+  n_mult    <- length(ramsey_result$multiplier_map)  # n_aug also counts AUX_*
 
-  # Compile the augmented model if not already compiled
   aug_compiled <- compile_model(aug_model, verbose = FALSE)
 
   # ---- 4. Build shock path ----
@@ -174,18 +187,6 @@ ramsey_obc_pf <- function(model,
     if (nrow(shock_path) != T_horizon)
       stop("ramsey_obc_pf: `shock_path` has ", nrow(shock_path), " rows ",
            "(periods); T_horizon is ", T_horizon, ".", call. = FALSE)
-  }
-
-  # ---- 5. Map OBC specs to augmented model ----
-  # OBC specs reference original eq/var indices. In the augmented model:
-  #   - Original equations 1..n_orig are unchanged
-  #   - Original variable indices 1..n_orig are unchanged
-  # So the specs are already valid for the augmented system.
-  aug_specs <- obc_specs  # Same eq_idx and var_idx for original equations/vars
-  if (use_rc) {
-    aug_specs <- c(aug_specs,
-                   .ramsey_constraint_specs(model, ramsey_result, params))
-    obc_specs <- aug_specs
   }
 
   # ---- 6. Run perfect-foresight solver on augmented system ----
@@ -235,10 +236,10 @@ ramsey_obc_pf <- function(model,
     var_names = c(model$var_names, model$varexo_names),
     param_names = model$param_names)
 
-  obj_t <- apply(Y_orig, 1L, function(row) {
-    vals <- setNames(as.numeric(row), model$var_names)
-    .eval_planner_ast(obj_ast, vals, params, aug_ss[seq_len(n_orig)])
-  })
+  ## Lags at t = 1 and leads at t = T come from the steady state the path
+  ## starts from and ends in.
+  obj_t <- .ramsey_objective_path(obj_ast, Y_orig, params,
+                                  aug_ss[seq_len(n_orig)], pad = ss_orig)
 
   disc_weights <- discount ^ (seq_len(T_horizon) - 1)
   welfare_path <- sum(obj_t * disc_weights, na.rm = TRUE)
@@ -284,54 +285,116 @@ ramsey_obc_pf <- function(model,
   }, logical(1)))
 }
 
-#' OBC specs on the augmented Ramsey system from a ramsey_constraints block
+#' Does the planner maximise or minimise the objective?
 #'
-#' Dynare 7 pairs a `ramsey_constraints` bound on variable x with the Ramsey
-#' first-order condition with respect to x
-#' (`+<fname>/dynamic_complementarity_conditions.m`: lb/ub on x, the FOC
-#' "Ramsey FOC w.r.t. x" as its complementary equation).  In the augmented
-#' model of ramsey_augment_mod() the FOCs follow the original equations in
-#' variable order, skipping identically-zero ones, so the FOC of x is equation
-#' n_eq + (number of nonzero FOCs up to x).  Bounds are LEVELS (the path
-#' solver works in levels), evaluated at `params`.
-#' @return list of OBC specs (eq_idx, var_idx, var_name, op, bound).
+#' planner_objective is maximised (Dynare).  A loss written with a positive
+#' sign has the same first-order conditions and is minimised; it is recognised
+#' by a positive semidefinite, non-zero Hessian at the steady state.  The sense
+#' fixes the sign of the multiplier on a bound.
+#' @return 1 (maximise) or -1 (minimise).
 #' @noRd
-.ramsey_constraint_specs <- function(model, ramsey_result, params) {
-  rc <- model$ramsey_constraints
-  focs <- ramsey_result$augmented_result$foc_equations
+.ramsey_objective_sense <- function(model, obj_text, params, ss) {
+  obj_ast <- parse_expression(obj_text,
+    var_names = c(model$var_names, model$varexo_names),
+    param_names = model$param_names)
+  obj <- .objective_timing(obj_ast)
+  timed <- obj$timed[obj$timed$name %in% model$var_names, , drop = FALSE]
+  if (nrow(timed) == 0L) return(1)
+  at <- c(as.list(ss), stats::setNames(as.list(unname(ss[timed$name])),
+                                       timed$key)[timed$lead_lag != 0L])
+  at[model$varexo_names] <- 0
+  H <- .objective_grad_hess(obj$ast, at, params, timed$key)$H
+  if (!all(is.finite(H))) return(1)
+  ev <- eigen(H, symmetric = TRUE, only.values = TRUE)$values
+  tol <- 1e-6 * max(abs(ev))
+  if (all(ev >= -tol) && any(ev > tol)) -1 else 1
+}
+
+#' Bounds on a Ramsey problem, as complementarity conditions of the planner
+#'
+#' A bound on variable x (an MCP tag, a `obc_specs` entry or a
+#' ramsey_constraints row) constrains the planner, not the private sector:
+#' every structural equation holds, and the bound is complementary to the
+#' first-order condition with respect to x, which carries the bound's
+#' multiplier (Dynare 7, ramsey_constraints).  In the augmented model of
+#' ramsey_augment_mod() the FOCs follow the original equations in variable
+#' order, skipping identically-zero ones.  Where the planner maximises, the
+#' FOC is written with the opposite sign, so that in both cases a binding
+#' lower bound has a positive residual.  Bounds are LEVELS.
+#' @param obc_specs List with `var_name`, `op`, `bound` per bound (the
+#'   `eq_idx` of a tagged structural equation is not used).
+#' @return list(specs, aug_model): specs on the returned augmented model.
+#' @noRd
+.ramsey_bound_specs <- function(model, ramsey_result, params, obc_specs,
+                                use_rc, obj_text) {
+  obc_specs <- .obc_specs_at(obc_specs, params, "ramsey_obc")
+  bounds <- lapply(obc_specs, function(s)
+    list(var = s$var_name %||% model$var_names[s$var_idx], op = s$op,
+         bound = s$bound))
+  if (use_rc) {
+    rc <- model$ramsey_constraints
+    env <- .dynhr_param_eval_env(params)
+    bounds <- c(bounds, lapply(seq_len(nrow(rc)), function(k) {
+      bx <- gsub("(?<![A-Za-z0-9_])inf(?![A-Za-z0-9_])", "Inf", rc$bound[k],
+                 perl = TRUE)
+      b <- .dynhr_sandbox_eval(bx, env,
+                               context = "the ramsey_constraints bound")
+      if (!is.numeric(b) || length(b) != 1L || is.na(b))
+        .dynhr_abort("ramsey_constraints: the bound `", rc$bound[k], "` of ",
+                     rc$var[k], " does not evaluate to a number at the ",
+                     "parameters.", class = "dynhr_error_ramsey_constraints")
+      list(var = rc$var[k], op = rc$op[k], bound = as.numeric(b))
+    }))
+  }
   aug_model <- ramsey_result$augmented_model
+  if (length(bounds) == 0L) return(list(specs = list(), aug_model = aug_model))
+
+  focs <- ramsey_result$augmented_result$foc_equations
   if (is.null(focs) || length(focs) != length(model$var_names))
-    .dynhr_abort("ramsey_constraints need the augmented Ramsey system ",
+    .dynhr_abort("bounds on a Ramsey problem need the augmented Ramsey system ",
                  "(ramsey_model(method = \"augmented\")).",
                  class = "dynhr_error_ramsey_constraints")
   nonzero <- !vapply(focs, ast_is_zero, logical(1))
-  env <- .dynhr_param_eval_env(params)
-  lapply(seq_len(nrow(rc)), function(k) {
-    v <- rc$var[k]
+  sense <- .ramsey_objective_sense(model, obj_text, params,
+    ramsey_result$ramsey_steady$values[model$var_names])
+  flipped <- integer(0)
+  specs <- vector("list", length(bounds))
+  for (k in seq_along(bounds)) {
+    v <- bounds[[k]]$var
     j <- match(v, model$var_names)
+    if (is.na(j))
+      .dynhr_abort("the bounded variable '", v, "' is not an endogenous ",
+                   "variable of the model.",
+                   class = "dynhr_error_ramsey_constraints")
     if (!nonzero[j])
-      .dynhr_abort("ramsey_constraints: the Ramsey first-order condition ",
-                   "with respect to ", v, " is identically zero, so there is ",
-                   "no equation to pair with its bound.",
-                   class = "dynhr_error_ramsey_constraints")
-    bx <- gsub("(?<![A-Za-z0-9_])inf(?![A-Za-z0-9_])", "Inf", rc$bound[k],
-               perl = TRUE)
-    b <- .dynhr_sandbox_eval(bx, env, context = "the ramsey_constraints bound")
-    if (!is.numeric(b) || length(b) != 1L || is.na(b))
-      .dynhr_abort("ramsey_constraints: the bound `", rc$bound[k], "` of ", v,
-                   " does not evaluate to a number at the parameters.",
-                   class = "dynhr_error_ramsey_constraints")
+      .dynhr_abort("the Ramsey first-order condition with respect to ", v,
+                   " is identically zero, so there is no equation to pair ",
+                   "with its bound.", class = "dynhr_error_ramsey_constraints")
     eq_idx <- length(model$equations) + sum(nonzero[seq_len(j)])
     if (eq_idx > length(aug_model$equations))
-      .dynhr_abort("ramsey_constraints: cannot locate the Ramsey first-order ",
-                   "condition with respect to ", v, " in the augmented model.",
+      .dynhr_abort("cannot locate the Ramsey first-order condition with ",
+                   "respect to ", v, " in the augmented model.",
                    class = "dynhr_error_ramsey_constraints")
-    list(eq_idx   = eq_idx,
-         var_idx  = match(v, aug_model$var_names),
-         var_name = v,
-         op       = rc$op[k],
-         bound    = as.numeric(b))
-  })
+    if (sense > 0 && !eq_idx %in% flipped) {
+      eq <- ramsey_result$augmented_model$equations[[eq_idx]]
+      aug_model$equations[[eq_idx]]$lhs <- eq$rhs
+      aug_model$equations[[eq_idx]]$rhs <- eq$lhs
+      flipped <- c(flipped, eq_idx)
+    }
+    specs[[k]] <- list(eq_idx = eq_idx,
+                       var_idx = match(v, aug_model$var_names),
+                       var_name = v, op = bounds[[k]]$op,
+                       bound = bounds[[k]]$bound)
+  }
+  list(specs = specs, aug_model = aug_model)
+}
+
+
+#' The ramsey_constraints block alone, as specs on the augmented system
+#' @noRd
+.ramsey_constraint_specs <- function(model, ramsey_result, params) {
+  .ramsey_bound_specs(model, ramsey_result, params, list(), TRUE,
+                      ramsey_result$augmented_result$planner_objective)$specs
 }
 
 
@@ -370,8 +433,9 @@ print.dynhr_ramsey_obc_pf <- function(x, ...) {
 #' The algorithm:
 #'   1. Build the augmented Ramsey system via \code{\link{ramsey_model}}.
 #'   2. Extract the linear system matrices from the augmented compiled model.
-#'   3. For each OBC spec, construct the binding-regime system by replacing
-#'      the constrained equation with the binding constraint.
+#'   3. For each bound on \code{x}, construct the binding-regime system by
+#'      replacing the planner's first-order condition with respect to \code{x}
+#'      with \code{x = bound}.
 #'   4. Run the OccBin guess-and-verify iteration of
 #'      \code{\link{boehl_solve_regime_path}} on the impulse path: each
 #'      candidate regime path is solved with its time-varying rules (the
@@ -418,6 +482,7 @@ print.dynhr_ramsey_obc_pf <- function(x, ...) {
 #'   \item{regime_path}{Integer vector: optimal regime path (bitfield encoding).}
 #'   \item{irf}{T x n_aug matrix (rows = periods) of deviations from the Ramsey steady state
 #'     under the Ramsey OBC policy.}
+#'   \item{converged}{Logical: the regime path satisfies complementarity.}
 #'   \item{meta}{Metadata.}
 #' @export
 ramsey_obc_pwlinear <- function(model,
@@ -441,6 +506,12 @@ ramsey_obc_pwlinear <- function(model,
     stop("No planner objective provided.")
   }
   if (is.null(params)) params <- model$param_values
+  ## steady_state_model values, not the calibrated placeholders
+  at_ss  <- .ramsey_at_ss(model, params,
+                          objective = .nonblank(planner_objective),
+                          discount = list(...)$discount)
+  model  <- at_ss$model
+  params <- at_ss$params
 
   # ---- 2. Get OBC specs ----
   # With obc_specs = NULL the specs are the model's MCP tags plus its
@@ -473,12 +544,16 @@ ramsey_obc_pwlinear <- function(model,
     ...
   )
 
-  aug_model    <- ramsey_result$augmented_model
+  # The bounds, as complementarity conditions of the planner
+  bounded      <- .ramsey_bound_specs(model, ramsey_result, params, obc_specs,
+                                      use_rc, obj_text)
+  aug_model    <- bounded$aug_model
+  aug_specs    <- bounded$specs
   aug_compiled <- compile_model(aug_model, verbose = FALSE)
   aug_ss       <- ramsey_result$ramsey_steady$values
   n_aug        <- length(aug_model$var_names)
   n_orig       <- length(model$var_names)
-  n_mult       <- n_aug - n_orig
+  n_mult       <- length(ramsey_result$multiplier_map)
 
   # ---- 4. Extract augmented system matrices ----
   if (verbose) .dynhr_cat("[ramsey_obc_pwlinear] Extracting augmented system matrices...\n")
@@ -499,21 +574,6 @@ ramsey_obc_pwlinear <- function(model,
   )
 
   # ---- 6. Build binding-regime system ----
-  # Map OBC specs to augmented model indices
-  aug_specs <- lapply(obc_specs, function(s) {
-    list(
-      eq_idx   = s$eq_idx,    # Same equation index in augmented system
-      var_idx  = s$var_idx,   # Same variable index in augmented system
-      var_name = s$var_name,
-      op       = s$op,
-      bound    = s$bound
-    )
-  })
-  if (use_rc) {
-    obc_specs <- c(obc_specs,
-                   .ramsey_constraint_specs(model, ramsey_result, params))
-    aug_specs <- obc_specs
-  }
   n_spec <- length(aug_specs)
 
   # The rule of a period in which every spec binds and the NEXT period is
@@ -585,6 +645,7 @@ ramsey_obc_pwlinear <- function(model,
     dr_bind       = dr_bind,
     regime_path   = regime_path,
     irf           = irf_paths,
+    converged     = regime_search$converged,
     welfare       = list(
       steady_value = welfare_steady,
       discount     = discount
@@ -644,6 +705,8 @@ print.dynhr_ramsey_obc_pwl <- function(x, ...) {
 #' @param params            Parameter vector.
 #' @param verbose           Print progress.
 #' @return List with welfare comparison and both result objects.
+#'   \code{welfare$obc_constrained} is the discounted value of the 40-period
+#'   path plus the steady-state continuation value.
 #' @export
 ramsey_obc_welfare_cost <- function(model,
                                     planner_objective = NULL,
@@ -654,6 +717,11 @@ ramsey_obc_welfare_cost <- function(model,
   obj_text <- planner_objective %||% model$planner_objective$text %||% NULL
   if (is.null(obj_text)) stop("No planner objective provided.")
   if (is.null(params)) params <- model$param_values
+  ## steady_state_model values, not the calibrated placeholders
+  at_ss  <- .ramsey_at_ss(model, params,
+                          objective = .nonblank(planner_objective))
+  model  <- at_ss$model
+  params <- at_ss$params
   discount <- .ramsey_discount(NULL, model, params,
                                "ramsey_obc_welfare_cost")$value
 
@@ -681,7 +749,10 @@ ramsey_obc_welfare_cost <- function(model,
   welfare_uncon <- .extract_welfare(ramsey_uncon, "steady")
   # Use the shock-path welfare (not steady_value, which is shock-independent
   # by construction) so that the comparison is sensitive to shock_std.
-  welfare_obc   <- ramsey_obc$welfare$path_value
+  # The path ends in the steady state (terminal condition), so its
+  # continuation value is added: both numbers are infinite-horizon sums.
+  welfare_obc   <- ramsey_obc$welfare$path_value +
+    discount^T_horizon * ramsey_obc$welfare$steady_value
 
   consumption_equiv <- if (is.finite(welfare_uncon - welfare_obc) &&
                            abs(welfare_uncon) > 1e-12) {

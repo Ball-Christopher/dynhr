@@ -454,7 +454,13 @@ validate_prior_spec <- function(prior_spec, where = "prior_spec") {
   nm <- as.character(prior_spec$name)
   if (anyNA(nm) || any(!nzchar(trimws(nm))))
     stop(where, ": every prior must have a non-empty name.", call. = FALSE)
-  dup <- unique(nm[duplicated(nm)])
+  ## "corr a,b" and "corr b,a" are the same parameter.
+  canon <- vapply(nm, function(k) {
+    if (!startsWith(k, "corr ")) return(k)
+    paste("corr", paste(sort(trimws(strsplit(substring(k, 6L), ",")[[1L]]),
+                             method = "radix"), collapse = ","))
+  }, character(1), USE.NAMES = FALSE)
+  dup <- unique(nm[duplicated(canon)])
   if (length(dup) > 0L)
     stop(where, ": duplicate prior name(s): ", paste(dup, collapse = ", "),
          ".", call. = FALSE)

@@ -260,6 +260,21 @@
 }
 
 
+## The one warning of a path solver that did not converge, and the muffler for
+## callers that collect the outcome over several solves (IRFs, extended path).
+## @noRd
+.pf_warn_noconv <- function(caller, max_res, why = NULL) {
+  .dynhr_warn(caller, ": did not converge (max|residual| = ",
+              format(max_res, digits = 3), "); the returned path does not ",
+              "solve the model (converged = FALSE).", why,
+              class = "dynhr_warning_pf_noconv")
+}
+
+.pf_quiet_noconv <- function(expr) {
+  withCallingHandlers(expr, dynhr_warning_pf_noconv = function(w)
+    invokeRestart("muffleWarning"))
+}
+
 ## Newton stop.  RELATIVE part, as occbin_solve_path() since Every
 ## stacked equation's residual within tol times the magnitude of its own
 ## terms (.pf_term_mag()), plus a round-off floor relative to the largest one
@@ -275,9 +290,24 @@
 ## their results, at 1e-10) -- with both, none moved.  The price: in units
 ## so large that the round-off of the biggest terms exceeds tol (terms
 ## ~ 1e5 at tol = 1e-10) the absolute part cannot pass, as before.
-.pf_newton_stop <- function(R, mag, tol) {
-  max(abs(R)) < tol &&
-    all(abs(R) <= tol * mag + 64 * .Machine$double.eps * max(mag))
+## `mag` cannot see the constants of an equation (they cancel in J dy): the
+## two terms of 1 = beta * exp(r - log(beta)) are of size 1, but with r near 0
+## `mag` is near 0 too, and one ulp of 1 failed the relative part for ever. So
+## a residual below `tol` that has stopped falling is accepted as well: `hist`
+## holds max|R| of the earlier iterates of the same Newton run. A path that is
+## NOT solved but has a small residual (small units) does fall at the next
+## step.
+.pf_newton_stop <- function(R, mag, tol, hist = numeric(0)) {
+  max_res <- max(abs(R))
+  max_res < tol &&
+    (all(abs(R) <= tol * mag + 64 * .Machine$double.eps * max(mag)) ||
+       .pf_newton_stalled(max_res, hist))
+}
+
+## No improvement on the best of the three iterates before.
+.pf_newton_stalled <- function(max_res, hist) {
+  n <- length(hist)
+  n >= 3L && max_res >= 0.9 * min(hist[(n - 2L):n])
 }
 
 
@@ -339,6 +369,9 @@
 #'                    matrix must have exactly n_exo columns (an unnamed
 #'                    n_exo x T or square matrix is an error; a matrix named
 #'                    by shock on its ROWS is transposed with a message).
+#'                    NULL (default): \code{n_periods} of the path the .mod file
+#'                    describes, as in \code{\link{perfect_foresight_solve}}; an
+#'                    explicit path wins.
 #' @param params    Named numeric parameter vector.
 #' @param obc_specs List of OBC specs from obc_parse_tags() or
 #'                  obc_collect_specs() (empty list = no OBCs). Each spec must
@@ -363,10 +396,13 @@
 #'                        problems or strong nonlinearities).
 #' @param method    Linear algebra method: \code{"auto"} (default — selects
 #'                  sparse when T*n_endo >= 100), \code{"sparse"} (always use
-#'                  dgCMatrix + Matrix::solve with LU reuse), or \code{"dense"}
+#'                  dgCMatrix + sparse LU, refactorised at every Newton
+#'                  iteration), or \code{"dense"}
 #'                  (original base::solve on a dense matrix).
 #' @param verbose   Logical (default FALSE): print per-iteration Newton residuals
 #'                  and regime-switch progress (matches perfect_foresight_solve()).
+#' @param n_periods Number of periods when \code{shock_path} is NULL (default
+#'   100).
 #' @return List with:
 #'   \itemize{
 #'     \item \code{Y} — T x n_endo solution matrix (rows = periods, cols = variables)
@@ -375,6 +411,7 @@
 #'     \item \code{irf} — T x n_endo deviation from steady state
 #'     \item \code{converged} — Logical: TRUE if Newton converged on the final
 #'       regime AND that regime satisfies complementarity in every period
+#'       (a warning is also raised when Newton does not converge)
 #'     \item \code{n_iter} — Integer: Newton iterations on the final regime
 #'     \item \code{endo_names} — Character: variable ordering of Y columns
 #'   }
@@ -382,7 +419,7 @@
 pf_newton_solve <- function(compiled,
                             y0,
                             y_ss,
-                            shock_path,
+                            shock_path     = NULL,
                             params,
                             obc_specs      = list(),
                             max_iter       = 50L,
@@ -390,12 +427,14 @@ pf_newton_solve <- function(compiled,
                             max_regime_iter = 30L,
                             step_size      = 1.0,
                             method         = c("auto", "sparse", "dense"),
-                            verbose        = FALSE) {
+                            verbose        = FALSE,
+                            n_periods      = 100L) {
 
   dyn    <- compiled$dynamic
   n_endo <- length(dyn$endo_names)
   n_eq   <- dyn$n_eq
   n_exo  <- length(dyn$exo_names)
+  obc_specs <- .obc_specs_at(obc_specs, params, "pf_newton_solve")
   n_spec <- length(obc_specs)
 
   if (n_eq != n_endo) stop(sprintf(
@@ -407,13 +446,20 @@ pf_newton_solve <- function(compiled,
   # rows = periods rule (R/time-orientation.R): named columns may be a subset
   # (missing shocks are zero); an unnamed matrix must carry one column per
   # shock -- an n_exo x T matrix used to run silently as an n_exo-period path.
-  eps_mat <- .kf_time_in(shock_path, dyn$exo_names, "shock_path",
-                         "pf_newton_solve", subset = TRUE, fill = 0)
+  # NULL: the path the .mod file describes, as in perfect_foresight_solve().
+  eps_mat <- .pf_exo_or_model(compiled, shock_path, n_periods,
+                              "pf_newton_solve")
   T <- nrow(eps_mat)
 
   # Align y0 and y_ss to endo_names order
-  y0_num  <- as.numeric(y0[dyn$endo_names])
-  y_ss_num <- as.numeric(y_ss[dyn$endo_names])
+  y0_num  <- as.numeric(.pf_match_state(y0, dyn$endo_names, dyn$exo_names,
+                                        "y0", "pf_newton_solve"))
+  y_ss_num <- as.numeric(.pf_match_state(y_ss, dyn$endo_names, dyn$exo_names,
+                                         "y_ss", "pf_newton_solve"))
+
+  ## the value of a shock lead after the last period (.pf_make_dy_exo())
+  attr(eps_mat, "after") <- .pf_exo_term(compiled, params, y_ss_num, eps_mat,
+                                         shock_path, "pf_newton_solve")
 
   # Precompute dy column metadata once
   meta <- .pf_col_meta(dyn)
@@ -473,6 +519,7 @@ pf_newton_solve <- function(compiled,
   regime <- matrix(FALSE, nrow = max(n_spec, 1L), ncol = T)
 
   converged_newton <- FALSE
+  newton_warned    <- FALSE
   n_iter_final     <- 0L
   regime_converged <- n_spec == 0L
   regime_seen      <- paste(as.integer(regime), collapse = "")
@@ -486,11 +533,8 @@ pf_newton_solve <- function(compiled,
     # ------------------------------------------------------------------
     converged_newton <- FALSE
     n_iter_final     <- 0L
-
-    # LU factor cache: computed at iter==1, reused on subsequent iters,
-    # invalidated on regime change.
-    lu_cache <- NULL
-    lu_valid <- FALSE
+    newton_warned    <- FALSE
+    res_hist         <- numeric(0)
 
     for (iter in seq_len(max_iter)) {
 
@@ -515,30 +559,29 @@ pf_newton_solve <- function(compiled,
                   " (the initial path left the model domain, e.g. log/sqrt of a ",
                   "non-positive value). Supply a feasible initial path or use ",
                   "perfect_foresight_solve(line_search = TRUE).")
+          newton_warned <- TRUE
           break
         }
-        if (.pf_newton_stop(R_full, mag_full, tol)) {
+        if (.pf_newton_stop(R_full, mag_full, tol, res_hist)) {
           converged_newton <- TRUE; break
         }
+        res_hist <- c(res_hist, res_norm)
 
-        # Compute (or reuse) LU factorisation.
-        # Always recompute on iter == 1 (start of each Newton loop).
-        if (iter == 1L || !lu_valid) {
-          lu_cache <- Matrix::lu(J_sparse)
-          lu_valid <- TRUE
+        # The Jacobian changes with the path, so it is factorised at every
+        # iteration (a factorisation kept from the first iterate turns Newton
+        # into a chord method that stalls far from the initial path).
+        # errSing = FALSE returns NA for a singular matrix.
+        lu_J <- Matrix::lu(J_sparse, errSing = FALSE)
+        ## an ill-conditioned LU passes errSing but Matrix::solve() refuses it
+        piv <- if (isS4(lu_J)) abs(Matrix::diag(lu_J@U))
+        delta_vec <- if (!isS4(lu_J)) {
+          rep(NA_real_, length(R_full))
+        } else if (min(piv) >
+                     length(piv) * .Machine$double.eps * max(piv)) {
+          as.numeric(Matrix::solve(lu_J, -R_full))
+        } else {
+          .pf_robust_solve(J_sparse, R_full)$delta %||% NA_real_
         }
-
-        delta_vec <- tryCatch(
-          as.numeric(Matrix::solve(lu_cache, -R_full)),
-          error = function(e) {
-            # Stale factorisation: recompute and retry once
-            lu_cache <<- Matrix::lu(J_sparse)
-            tryCatch(
-              as.numeric(Matrix::solve(lu_cache, -R_full)),
-              error = function(e2) rep(NA_real_, length(R_full))
-            )
-          }
-        )
 
       } else {
         # ---- Dense path (byte-for-byte identical to original) ----
@@ -600,19 +643,27 @@ pf_newton_solve <- function(compiled,
                   " (the initial path left the model domain, e.g. log/sqrt of a ",
                   "non-positive value). Supply a feasible initial path or use ",
                   "perfect_foresight_solve(line_search = TRUE).")
+          newton_warned <- TRUE
           break
         }
-        if (.pf_newton_stop(R_full, mag_full, tol)) {
+        if (.pf_newton_stop(R_full, mag_full, tol, res_hist)) {
           converged_newton <- TRUE; break
         }
+        res_hist <- c(res_hist, res_norm)
 
         # Newton step: J * delta = -R
-        delta_vec <- solve(J_full, -R_full)
+        delta_vec <- if (rcond(J_full) > .Machine$double.eps) {
+          solve(J_full, -R_full)
+        } else {
+          .pf_robust_solve(Matrix::Matrix(J_full, sparse = TRUE),
+                           R_full)$delta %||% NA_real_
+        }
       }
 
       if (anyNA(delta_vec)) {
         .dynhr_warn("pf_newton_solve: singular Jacobian at iter ", iter,
                 "; aborting Newton.")
+        newton_warned <- TRUE
         break
       }
 
@@ -640,6 +691,7 @@ pf_newton_solve <- function(compiled,
                 iter, " even after backtracking; aborting Newton. Try ",
                 "perfect_foresight_solve(line_search = TRUE) or a feasible ",
                 "initial path.")
+        newton_warned <- TRUE
         break
       }
     }
@@ -675,9 +727,6 @@ pf_newton_solve <- function(compiled,
       break
     }
 
-    # Regime changed: invalidate LU cache
-    lu_cache <- NULL
-    lu_valid <- FALSE
     regime <- new_regime
   }
 
@@ -688,6 +737,13 @@ pf_newton_solve <- function(compiled,
       .dynhr_cat(sprintf("  pf_newton_solve did NOT converge (max_iter=%d, max_regime_iter=%d).\n",
                   max_iter, max_regime_iter))
   }
+
+  if (!converged_newton && !newton_warned)
+    .dynhr_warn("pf_newton_solve: Newton did not converge in max_iter = ",
+                max_iter, " iterations (max|residual| = ",
+                format(res_norm, digits = 3), "); the returned path does not ",
+                "solve the model (converged = FALSE).",
+                class = "dynhr_warning_pf_noconv")
 
   y_ss_mat <- matrix(rep(y_ss_num, T), nrow = T, byrow = TRUE)
   colnames(Y) <- dyn$endo_names

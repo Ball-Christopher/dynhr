@@ -13,7 +13,7 @@ osr(
   loss_weights = NULL,
   lower = NULL,
   upper = NULL,
-  recompile = TRUE,
+  recompile = FALSE,
   max_iter = 10000L,
   sigma0 = NULL,
   ramsey_result = NULL,
@@ -30,8 +30,8 @@ osr(
 \arguments{
 \item{model}{A \code{dynhr_mod} object.}
 
-\item{compiled}{Optional pre-compiled model (will be recompiled
-each iteration if \code{recompile = TRUE}).}
+\item{compiled}{Optional pre-compiled model (ignored if
+\code{recompile = TRUE}).}
 
 \item{params}{Named parameter vector. Defaults to
 \code{model$param_values}.}
@@ -61,9 +61,9 @@ scalar (recycled), a vector along \code{free_params}, or a named vector
 the \code{.mod}'s \code{osr_params_bounds}, and are otherwise unbounded
 (\code{-Inf}, \code{Inf}), as in Dynare.}
 
-\item{recompile}{If \code{TRUE} (default), recompiles the model
-at each candidate vector. Set to \code{FALSE} if the free parameters
-do not affect the Jacobian structure (only parameter values change).}
+\item{recompile}{If \code{TRUE}, recompiles the model at each
+candidate vector.  The compiled derivatives are functions of the
+parameters, so the default \code{FALSE} gives the same loss, faster.}
 
 \item{max_iter}{CMA-ES generation budget.}
 
@@ -112,7 +112,9 @@ An object of class \code{dynhr_osr_result} with components:
     \item{discount}{Planner discount of the \code{"planner_objective"} loss
       (\code{NA} otherwise).}
     \item{free_params}{Character: names of optimised parameters.}
-    \item{loss_vars}{Loss variables.}
+    \item{loss_vars}{Loss variables; with lags in the model's
+      \code{planner_objective}, also terms such as \code{i(-1)}, whose
+      entries of \eqn{V} are autocovariances.}
     \item{loss_weights}{The symmetric weight matrix \eqn{W} over
       \code{loss_vars} (the loss is \code{sum(W * V)}).}
     \item{loss_offset}{Constant added to \code{sum(W * V)} (nonzero only

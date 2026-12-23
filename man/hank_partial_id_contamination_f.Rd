@@ -65,8 +65,8 @@ e.g. a household grid's thin extreme-wealth cells).
   \item{\code{"random"}}{A fixed mean-zero smooth-ish random cell
     distortion: iid noise, mildly smoothed across cells sorted by asset
     level, scaled proportional to each cell's own \code{D0} mass (the
-    natural "misreporting" shape), then mean-zeroed. Seeded by
-    \code{seed}.}
+    natural "misreporting" shape), then mean-zeroed in proportion to the
+    cells' mass. Seeded by \code{seed}.}
   \item{\code{"adversarial"}}{The WORST-CASE direction: proportional to
     \code{d(D0)/d(spread)} (by central FD) -- the cell-space SIGNATURE of
     a spread change, i.e. the fixed distortion that is maximally

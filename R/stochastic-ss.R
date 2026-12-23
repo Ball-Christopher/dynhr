@@ -21,7 +21,8 @@
 ## 1. STOCHASTIC STEADY STATE
 ## ============================================================================
 
-#' Stochastic (ergodic / risky) steady state for a pruned order-2 DSGE model
+#' Stochastic (ergodic / risky) steady state for a pruned order-2 or order-3
+#' DSGE model
 #'
 #' Returns the fixed point of \eqn{E[y_t]} under the ergodic distribution of
 #' the pruned second-order state-space system with Gaussian shocks (Andreasen,
@@ -38,11 +39,14 @@
 #' This equals \code{compute_moments_order2(dr, model)$mean} to machine
 #' precision (Gate 3 in the test suite verifies this).
 #'
-#' Non-Gaussian shocks (PSKF skewness): the Gaussian ergodic mean formula is
-#' approximate under skewness; a warning is emitted via
-#' \code{.order2_stationary_moments} in that case (inherited verbatim).
+#' Order 3: with Gaussian shocks the pruned mean has no third-order term, so it
+#' equals the order-2 value computed from the same rule.  With skewed shocks
+#' the third-order term \code{ghs3} and the shocks' third moments enter the
+#' mean; both are included exactly.  Orders 4 and 5 are refused (no analytic
+#' pruned mean).
 #'
-#' @param dr DecisionRules2 object returned by \code{solve_perturbation(order=2)}
+#' @param dr DecisionRules2 or DecisionRules3 object returned by
+#'   \code{solve_perturbation(order = 2)} or \code{(order = 3)}
 #' @param model dynhr_mod object
 #' @param params Named numeric parameter vector, or \code{NULL} (default).
 #'   The shock covariance comes from \code{params} when supplied, else from
@@ -64,16 +68,62 @@ stochastic_steady_state <- function(dr, model, params = NULL) {
       paste(class(dr), collapse = ", ")
     )
   }
+  order <- .dr_pruning_order(dr)
+  if (order > 3L)
+    .dynhr_abort("stochastic_steady_state: the rule has order ", order,
+                 " and the pruned ergodic mean is implemented up to order 3 ",
+                 "only. Use the order-3 solution, or average a long ",
+                 "simulate_model() path.", class = "dynhr_error_bad_argument")
   Sigma_e <- .resolve_sigma_e(dr, model, params)
-  ## ghxu contracted as (e %x% x): see MIXED-BLOCK LAYOUT CONVENTION
-  dr <- .with_mixed_layout(dr, "u_slow")
-  sys     <- .order2_aug_system(dr, Sigma_e)
-  st      <- .order2_stationary_moments(sys)
-
-  sss <- st$mean
-  names(sss) <- dr$endo_names
+  sss <- .pruned_ergodic_mean(dr, model, params, Sigma_e, order)
   attr(sss, "risk_correction") <- sss - dr$ys
   sss
+}
+
+## Perturbation order of a decision rule (DecisionRules2 and higher).
+## @noRd
+.dr_pruning_order <- function(dr) {
+  for (k in 5:3) if (inherits(dr, paste0("DecisionRules", k))) return(k)
+  2L
+}
+
+## Exact ergodic mean E[y] of the pruned order-2 or order-3 system, shocks
+## i.i.d. with mean zero and covariance Sigma_e.
+##
+## Order 3 adds y3 to the order-2 mean.  E[y3] involves only the rule's
+## constant ghs3 and third moments, so it is zero for Gaussian shocks:
+##   k3x = E[x1 (x) x1 (x) x1]   (hx^(x)3 recursion, driven by E[e^(x)3])
+##   m12 = E[x1 (x) x2]          (hxx k3x / 2 and huu E[e^(x)3] / 2)
+##   E[x3] = (I - hx)^{-1} (hxx m12 + hxxx k3x / 6 + huuu E[e^(x)3] / 6 + hs3 / 6)
+## (every term with one power of e and one of x1 has mean zero).
+## @noRd
+.pruned_ergodic_mean <- function(dr, model, params, Sigma_e, order) {
+  ## ghxu contracted as (e %x% x): see MIXED-BLOCK LAYOUT CONVENTION
+  dr  <- .with_mixed_layout(dr, "u_slow")
+  sss <- .order2_stationary_moments(.order2_aug_system(dr, Sigma_e))$mean
+  names(sss) <- dr$endo_names
+  if (order < 3L) return(sss)
+
+  if (!is.null(dr$ghs3)) sss <- sss + as.numeric(dr$ghs3) / 6
+  alpha <- .cumulant_shock_skew(model, dr$exo_names,
+                                params %||% model$param_values, Sigma_e)
+  if (is.null(alpha)) return(sss)
+
+  sidx <- dr$state_idx
+  n_s  <- length(sidx)
+  rows <- function(G) G[sidx, , drop = FALSE]
+  hx <- rows(dr$ghx); hu <- rows(dr$ghu)
+  e3 <- as.numeric(t(.csn_third_cumulant(Sigma_e, alpha)))  # E[e (x) e (x) e]
+  k3x <- solve(diag(n_s^3) - hx %x% hx %x% hx, (hu %x% hu %x% hu) %*% e3)
+  m12 <- solve(diag(n_s^2) - hx %x% hx,
+               0.5 * (hx %x% rows(dr$ghxx)) %*% k3x +
+                 0.5 * (hu %x% rows(dr$ghuu)) %*% e3)
+  hs3 <- if (is.null(dr$ghs3)) numeric(n_s) else as.numeric(dr$ghs3)[sidx]
+  x3  <- solve(diag(n_s) - hx,
+               rows(dr$ghxx) %*% m12 + rows(dr$ghxxx) %*% k3x / 6 +
+                 rows(dr$ghuuu) %*% e3 / 6 + hs3 / 6)
+  sss + as.numeric(dr$ghx %*% x3 + dr$ghxx %*% m12 +
+                     dr$ghxxx %*% k3x / 6 + dr$ghuuu %*% e3 / 6)
 }
 
 
@@ -84,7 +134,7 @@ stochastic_steady_state <- function(dr, model, params = NULL) {
 #' Generalized Impulse Response Functions (GIRFs) from the stochastic SS
 #'
 #' Computes the Koop-Pesaran-Potter (1996) GIRF from the stochastic steady
-#' state (SSS) of a pruned second-order DSGE model, or from a caller-supplied
+#' state (SSS) of a pruned DSGE model (order 2 to 5), or from a caller-supplied
 #' initial state for state-dependent GIRF exercises:
 #' \deqn{\text{GIRF}_h(k) = E[y_{t+h-1} \mid x_{t-1} = x_0,\;
 #'   \varepsilon_t = e_k]
@@ -120,7 +170,19 @@ stochastic_steady_state <- function(dr, model, params = NULL) {
 #' pruned order-2 solution itself is involved.  At order 1 (all quadratic
 #' terms zero), GIRFs equal standard IRFs from the deterministic SS.
 #'
-#' @param dr DecisionRules2 object returned by \code{solve_perturbation(order=2)}
+#' Order of the rule.  The GIRF is computed at the order of \code{dr}, with the
+#' pruned recursion of \code{\link{compute_irfs_order3}} at orders 3 to 5.
+#' The pruned layers start at \eqn{x^{(1)} = x_0 - y^*} and all higher layers
+#' at zero.  At order 3 the analytic path uses the augmented system of
+#' \code{\link{pruned_state_space3}} (its size grows with the cube of the
+#' number of states) and is exact for skewed shocks as well: for h >= 2 the
+#' GIRF depends on the future shocks only through their mean (zero) and
+#' covariance.  Orders 4 and 5 have no analytic system: set
+#' \code{n_replications}, and supply \code{initial_state} (no stochastic steady
+#' state is computed at these orders).
+#'
+#' @param dr DecisionRules2, 3, 4 or 5 object returned by
+#'   \code{solve_perturbation(order = 2)} (to \code{order = 5})
 #' @param model dynhr_mod object
 #' @param n_periods Horizon length (default 40)
 #' @param shock_size Shock magnitude in units of the shock's standard
@@ -131,9 +193,11 @@ stochastic_steady_state <- function(dr, model, params = NULL) {
 #'   The shock covariance comes from \code{params} when supplied, else from
 #'   \code{dr$Sigma_e} (set by \code{\link{solve_perturbation}}), else from
 #'   the model's shocks block at \code{model$param_values}.
-#' @param initial_state Optional named numeric vector over the state variables
-#'   (names matching \code{dr$endo_names[dr$state_idx]}, in level units) from
-#'   which the GIRF is computed.  When \code{NULL} (default), the function
+#' @param initial_state Optional numeric vector, in level units, over either the
+#'   state variables \code{dr$endo_names[dr$state_idx]} or all of
+#'   \code{dr$endo_names}, from which the GIRF is computed.  A named vector is
+#'   matched by name (unknown, missing or duplicated names are an error); an
+#'   unnamed one is read in that order.  When \code{NULL} (default), the function
 #'   starts from the stochastic steady state, reproducing the standard ergodic
 #'   GIRF.  Supply a different state to obtain a state-dependent GIRF (the
 #'   RBC_state_dependent_GIRF use case): the GIRF then measures the response
@@ -145,13 +209,12 @@ stochastic_steady_state <- function(dr, model, params = NULL) {
 #'   a single entry.  \code{NULL} (default) computes all shocks.
 #' @param n_replications Optional integer.  \code{NULL} (default) uses the
 #'   analytic pruned-state-space GIRF, which integrates future shocks out
-#'   exactly (exact under Gaussianity at order 2).  An integer \code{>= 1}
+#'   exactly (orders 2 and 3).  An integer \code{>= 1}
 #'   instead estimates the GIRF by Monte Carlo (Koop-Pesaran-Potter): the
 #'   pruned simulation is averaged over \code{n_replications} future shock
 #'   paths for both the shocked and the (shock-free-impact) baseline
-#'   expectation.  The MC path is slower but assumption-light -- use it when
-#'   the analytic integration does not apply (order 3+, non-Gaussian shocks,
-#'   occasionally-binding-constraint / regime models).
+#'   expectation.  The MC path is slower; it is required at orders 4 and 5.
+#'   Its future shocks are Gaussian with covariance \eqn{\Sigma_\varepsilon}.
 #' @param seed Optional integer seed for the Monte-Carlo path
 #'   (\code{n_replications} non-\code{NULL}); makes the MC GIRF reproducible.
 #'   Ignored on the analytic path.
@@ -162,7 +225,7 @@ stochastic_steady_state <- function(dr, model, params = NULL) {
 #'   Extra attributes: \code{type = "GIRF"},
 #'   \code{sss} = the stochastic steady state vector,
 #'   \code{initial_state} = the state used as the GIRF starting point,
-#'   \code{order = 2L}, \code{n_periods}, \code{endo_names}, \code{exo_names}.
+#'   \code{order} (that of \code{dr}), \code{n_periods}, \code{endo_names}, \code{exo_names}.
 #'   The object is accepted by any downstream code that consumes an
 #'   \code{IRFCollection}.
 #' @seealso \code{\link{stochastic_steady_state}},
@@ -200,11 +263,20 @@ compute_girf <- function(dr, model, n_periods = 40L, shock_size = 1,
     }
   }
 
+  order <- .dr_pruning_order(dr)
+  if (order > 3L && !use_mc)
+    .dynhr_abort("compute_girf: there is no analytic GIRF for an order-", order,
+                 " rule. Set n_replications (Monte-Carlo GIRF).",
+                 class = "dynhr_error_bad_argument")
+  if (order > 3L && is.null(initial_state))
+    .dynhr_abort("compute_girf: supply initial_state for an order-", order,
+                 " rule: the stochastic steady state is computed up to order 3 ",
+                 "only.", class = "dynhr_error_bad_argument")
+
   Sigma_e <- .resolve_sigma_e(dr, model, params)
-  sys     <- .order2_aug_system(dr, Sigma_e)
-  st      <- .order2_stationary_moments(sys)
-  sss     <- st$mean
-  names(sss) <- dr$endo_names
+  sys     <- if (order == 2L) .order2_aug_system(dr, Sigma_e)
+  sss     <- if (order <= 3L)
+    .pruned_ergodic_mean(dr, model, params, Sigma_e, order)
 
   state_idx  <- dr$state_idx
   state_names <- dr$endo_names[state_idx]
@@ -217,30 +289,15 @@ compute_girf <- function(dr, model, n_periods = 40L, shock_size = 1,
   } else {
     ## Caller supplied a state in level units.  Accept either a full n_endo
     ## vector (named over endo_names) or a length-n_s vector over state vars.
+    ## A named vector is matched by name; an unnamed one is taken to be in
+    ## endo_names / state_idx order.
     if (!is.numeric(initial_state)) {
       stop("compute_girf: initial_state must be a numeric vector.")
     }
     if (length(initial_state) == length(state_idx)) {
-      ## Compact form: treat as the state-variable subvector directly.
-      if (!is.null(names(initial_state))) {
-        if (!all(names(initial_state) %in% state_names)) {
-          stop(
-            "compute_girf: initial_state names must be state variable names. ",
-            "Expected subset of: ", paste(state_names, collapse = ", ")
-          )
-        }
-        ## Reorder to match state_idx ordering.
-        x1_start <- initial_state[state_names] - dr$ys[state_idx]
-      } else {
-        x1_start <- initial_state - dr$ys[state_idx]
-      }
+      target <- state_names
     } else if (length(initial_state) == length(dr$endo_names)) {
-      ## Full n_endo vector: extract state subvector.
-      if (!is.null(names(initial_state))) {
-        x1_start <- (initial_state - dr$ys)[state_idx]
-      } else {
-        x1_start <- (initial_state - dr$ys)[state_idx]
-      }
+      target <- dr$endo_names
     } else {
       stop(
         "compute_girf: initial_state has length ", length(initial_state),
@@ -248,6 +305,30 @@ compute_girf <- function(dr, model, n_periods = 40L, shock_size = 1,
         ") or n_endo (", length(dr$endo_names), ")."
       )
     }
+    nm <- names(initial_state)
+    if (!is.null(nm)) {
+      ## Equal lengths, so no unknown and no duplicate name implies none missing.
+      unknown <- setdiff(nm, target)
+      dup     <- unique(nm[duplicated(nm)])
+      if (length(unknown) || length(dup)) {
+        stop(
+          "compute_girf: initial_state names must be exactly: ",
+          paste(target, collapse = ", "), ". ",
+          if (length(unknown))
+            paste0("Unknown: '", paste(unknown, collapse = "', '"), "'. "),
+          if (length(dup))
+            paste0("Duplicated: '", paste(dup, collapse = "', '"), "'. "),
+          "Missing: '", paste(setdiff(target, nm), collapse = "', '"), "'."
+        )
+      }
+      initial_state <- initial_state[target]
+    }
+    if (length(target) == length(state_idx)) {
+      x1_start <- initial_state - dr$ys[state_idx]
+    } else {
+      x1_start <- (initial_state - dr$ys)[state_idx]
+    }
+    names(x1_start) <- state_names
   }
 
   endo   <- dr$endo_names
@@ -280,17 +361,20 @@ compute_girf <- function(dr, model, n_periods = 40L, shock_size = 1,
 
   ## Cholesky factor for shock scaling (same convention as compute_irfs):
   ## IRF for shock k uses the k-th column of chol(Sigma_e) (lower triangular).
-  L_chol <- tryCatch(
-    t(chol(Sigma_e)),
-    error = function(e) {
-      diag(sqrt(pmax(diag(Sigma_e), 0)), nrow = n_exo)
-    }
-  )
+  ## Keeps the correlations of a singular (PSD) Sigma_e too.
+  L_chol <- .sigma_e_chol_lower(Sigma_e)
 
   irfs <- vector("list", length(shock_idx))
   names(irfs) <- exo[shock_idx]
 
-  if (use_mc) {
+  if (order > 2L) {
+    E_imp <- L_chol[, shock_idx, drop = FALSE] * shock_size
+    irfs[] <- if (use_mc)
+      .girf_pruned_mc(dr, order, x1_start, E_imp, L_chol, n_periods,
+                      n_replications, seed)
+    else
+      .girf_order3_analytic(dr, Sigma_e, x1_start, E_imp, n_periods)
+  } else if (use_mc) {
     ## ======================================================================
     ## Monte-Carlo (Koop-Pesaran-Potter) GIRF path.
     ## GIRF(h) = E[y_{t+h} | x_t = x_start, eps_t = e_k]
@@ -457,11 +541,99 @@ compute_girf <- function(dr, model, n_periods = 40L, shock_size = 1,
   attr(irfs, "n_periods")     <- n_periods
   attr(irfs, "endo_names")    <- endo
   attr(irfs, "exo_names")     <- exo[shock_idx]
-  attr(irfs, "order")         <- 2L
+  attr(irfs, "order")         <- order
   attr(irfs, "type")          <- "GIRF"
   attr(irfs, "method")        <- if (use_mc) "monte-carlo" else "analytic"
   if (use_mc) attr(irfs, "n_replications") <- n_replications
   attr(irfs, "sss")           <- sss
   attr(irfs, "initial_state") <- x1_start + dr$ys[state_idx]
   irfs
+}
+
+
+## Monte-Carlo GIRF of an order-K pruned rule (K = 3, 4, 5): the package's
+## layer recursion (.pruned_layer_step), zero impact shock in the baseline,
+## future shocks shared by both paths.  Returns one n_periods x n_endo matrix
+## per column of E_imp (the impact shocks).
+## @noRd
+.girf_pruned_mc <- function(dr, K, x1_start, E_imp, L_chol, n_periods,
+                            n_replications, seed) {
+  if (!is.null(seed)) .local_seed(as.integer(seed))
+  blocks <- .pruned_policy_blocks(dr, K)
+  endo   <- dr$endo_names
+  sidx   <- dr$state_idx
+  n      <- length(endo)
+  n_exo  <- length(dr$exo_names)
+  X0     <- c(list(as.numeric(x1_start)),
+              rep(list(numeric(length(sidx))), K - 1L))
+  acc <- rep(list(matrix(0, n_periods, n,
+                         dimnames = list(paste0("t", seq_len(n_periods)), endo))),
+             ncol(E_imp))
+  path <- function(E) {   # E: n_periods x n_exo
+    X <- X0
+    out <- matrix(0, n_periods, n)
+    for (h in seq_len(n_periods)) {
+      Y <- .pruned_layer_step(blocks, X, E[h, ], K, n)
+      out[h, ] <- Reduce(`+`, Y)
+      X <- lapply(Y, function(y) y[sidx])
+    }
+    out
+  }
+  for (rep in seq_len(n_replications)) {
+    E <- matrix(stats::rnorm(n_periods * n_exo), n_periods, n_exo) %*% t(L_chol)
+    E[1L, ] <- 0
+    base <- path(E)
+    for (k in seq_len(ncol(E_imp))) {
+      E[1L, ] <- E_imp[, k]
+      acc[[k]] <- acc[[k]] + (path(E) - base)
+    }
+  }
+  lapply(acc, function(m) m / n_replications)
+}
+
+## Analytic order-3 GIRF.  Augmented state
+##   xi = (x1, x2, x1 (x) x1, x3, x1 (x) x2, x1 (x) x1 (x) x1)
+## (.order3_aug_system).  Its innovation r is correlated with xi through a
+## linear conditional mean E[r | xi] = A xi + b, so
+##   E[xi_{t+1} | xi_t] = (Tlin + G A) xi_t + const,
+##   E[y_t | xi_t]      = (Dxi + Gv A) xi_t + const,
+## and, the constants cancelling between the shocked and the baseline path,
+##   GIRF_h = (Dxi + Gv A) (Tlin + G A)^(h-2) (xi_shock - xi_base), h >= 2.
+## h = 1 is the rule evaluated at the impact shock and at zero.  Only the mean
+## (zero) and covariance of the future shocks enter the difference.
+## @noRd
+.girf_order3_analytic <- function(dr, Sigma_e, x1_start, E_imp, n_periods) {
+  blocks <- .pruned_policy_blocks(dr, 3L)
+  sys  <- .order3_aug_system(dr, Sigma_e)
+  A    <- .order3_cond_mean_r_coef(sys$Sigma_e, sys$jn, sys$d, sys$Dr,
+                                   sys$ix1, sys$n_s)[, sys$ix1, drop = FALSE]
+  Ttil <- sys$Tlin
+  Ttil[, sys$ix1] <- Ttil[, sys$ix1] + sys$G %*% A
+  Dtil <- sys$Dxi
+  Dtil[, sys$ix1] <- Dtil[, sys$ix1] + sys$Gv %*% A
+
+  endo <- dr$endo_names
+  sidx <- dr$state_idx
+  X0   <- list(as.numeric(x1_start), numeric(sys$n_s), numeric(sys$n_s))
+  ## output and augmented state one period after the impact shock e
+  impact <- function(e) {
+    Y <- .pruned_layer_step(blocks, X0, e, 3L, length(endo))
+    x <- lapply(Y, function(y) y[sidx])
+    list(y = Reduce(`+`, Y),
+         xi = c(x[[1L]], x[[2L]], x[[1L]] %x% x[[1L]], x[[3L]],
+                x[[1L]] %x% x[[2L]], x[[1L]] %x% x[[1L]] %x% x[[1L]]))
+  }
+  base <- impact(numeric(length(dr$exo_names)))
+  lapply(seq_len(ncol(E_imp)), function(k) {
+    hit <- impact(E_imp[, k])
+    out <- matrix(0, n_periods, length(endo),
+                  dimnames = list(paste0("t", seq_len(n_periods)), endo))
+    out[1L, ] <- hit$y - base$y
+    dxi <- hit$xi - base$xi
+    for (h in seq_len(n_periods)[-1L]) {
+      out[h, ] <- as.numeric(Dtil %*% dxi)
+      dxi <- as.numeric(Ttil %*% dxi)
+    }
+    out
+  })
 }

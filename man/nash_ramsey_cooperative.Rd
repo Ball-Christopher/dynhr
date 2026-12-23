@@ -23,8 +23,8 @@ should be character strings (e.g., \code{list(fiscal = "log(c)",
 monetary = "-pi^2")}).}
 
 \item{weights}{Numeric vector of weights for each player's objective.
-Recycled if shorter than \code{length(objectives)}.  If NULL, equal
-weights are used.}
+Named weights are matched to the players; unnamed ones are recycled if
+shorter than \code{length(objectives)}.  If NULL, equal weights are used.}
 
 \item{params}{Named parameter vector. Defaults to
 \code{model$param_values}.}

@@ -159,6 +159,7 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
   # last row of eps_mat. The fallback is WRONG for a non-constant terminal exo
   # (a growing deterministic path, e.g. Solow's A=(1+g)^t, where A(T+1) differs
   # from A(T)=eps_mat[T,]); such callers must supply exo_terminal.
+  if (is.null(exo_terminal)) exo_terminal <- attr(eps_mat, "after")
   exo_term_vec <- if (!is.null(exo_terminal)) {
     as.numeric(exo_terminal[exo_names])
   } else {
@@ -253,8 +254,9 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
     setNames(y_term_num, dyn$endo_names)
   }
 
-  # Preallocate residual
+  # Preallocate residual, and each equation's term magnitude (Newton stop)
   R <- numeric(n_total)
+  mag <- numeric(n_total)
 
   # Preallocate sparse triplet storage using jac_triplets NNZ budget.
   # Falls back to growing vectors when jac_triplets is NULL.
@@ -293,6 +295,7 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
 
     # Store residual
     R[row_off + seq_len(n_endo)] <- Rt
+    mag[row_off + seq_len(n_endo)] <- .pf_term_mag(Jt, dy)
 
     # Route Jacobian columns to global sparse block-tridiagonal entries
     # Uses pf_col_meta: kind = "lag"/"cur"/"lead"/"exo"
@@ -382,7 +385,7 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
     )
   }
 
-  list(J = J, R = R)
+  list(J = J, R = R, mag = mag)
 }
 
 
@@ -610,6 +613,158 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
 }
 
 
+#' The exogenous path the .mod file describes (Dynare's perfect_foresight_setup)
+#'
+#' Every period starts at the terminal level (`endval`, else `initval`, else 0;
+#' a variable `endval` omits keeps its `initval` value), so an `endval` entry is
+#' a permanent change; the `shocks` / `shock_paths` periods/values then
+#' overwrite, in the order written.
+#'
+#' @return list(eps = T x n_exo, init = period-0 levels, term = levels after T,
+#'   det = does the model carry periods/values entries).
+#' @noRd
+.pf_model_exo <- function(model, exo_names, T, caller, det = TRUE) {
+  init <- stats::setNames(numeric(length(exo_names)), exo_names)
+  given <- intersect(exo_names, names(model$initval))
+  init[given] <- model$initval[given]
+  term <- init
+  given <- intersect(exo_names, names(model$endval))
+  term[given] <- model$endval[given]
+  eps <- matrix(rep(term, each = T), nrow = T, ncol = length(exo_names),
+                dimnames = list(NULL, exo_names))
+  dt <- model$det_shocks
+  has_det <- is.data.frame(dt) && nrow(dt) > 0L
+  if (det && has_det) {
+    bad <- function(...) .dynhr_abort(caller, ": the model's shocks ",
+                                      "periods/values ", ...,
+                                      class = "dynhr_error_input")
+    unk <- setdiff(dt$name, exo_names)
+    if (length(unk))
+      bad("name(s) ", paste(unk, collapse = ", "), ", not exogenous in the ",
+          "compiled model.")
+    if (max(dt$period) > T)
+      bad("reach period ", max(dt$period), "; set n_periods to at least that.")
+    if (any(!is.finite(dt$value)))
+      bad("have no finite value (a parameter without a value?).")
+    for (k in seq_len(nrow(dt))) eps[dt$period[k], dt$name[k]] <- dt$value[k]
+  }
+  list(eps = eps, init = init, term = term, det = has_det)
+}
+
+#' Exogenous values after the last period of a path given by the caller
+#'
+#' A lead in the last period reads them.  They are the last row (a permanent
+#' change, a level that stays), unless the terminal steady state `y_term`
+#' solves the equations the exogenous variables enter at their usual values
+#' `base` and not at the last row: then the path ends with a passing shock.
+#' When that fails for all of them together, each is judged by itself.
+#' @noRd
+.pf_exo_after <- function(compiled, params, y_term, last, base) {
+  f <- compiled$static$residuals_fn
+  exo <- compiled$dynamic$exo_names
+  last <- stats::setNames(as.numeric(last), exo)
+  base <- stats::setNames(as.numeric(base), exo)
+  if (is.null(f) || identical(last, base)) return(last)
+  y <- stats::setNames(as.numeric(y_term), compiled$dynamic$endo_names)
+  y <- y[compiled$static$endo_names]
+  passing <- function(from, to) {
+    r_from <- suppressWarnings(f(y, from, params, y))
+    r_to   <- suppressWarnings(f(y, to, params, y))
+    if (!all(is.finite(r_from)) || !all(is.finite(r_to))) return(FALSE)
+    moved <- r_from != r_to
+    any(moved) && all(abs(r_to[moved]) < 1e-3 * abs(r_from[moved]))
+  }
+  if (passing(last, base)) return(base)
+  ## some may have changed for good and others not
+  for (nm in exo[last != base]) {
+    to <- replace(last, nm, base[[nm]])
+    if (passing(last, to)) last <- to
+  }
+  last
+}
+
+#' .pf_exo_after() for a `shock_path`, or the model's own terminal levels
+#' @noRd
+.pf_exo_term <- function(compiled, params, y_ss_num, eps_mat, shock_path,
+                         caller) {
+  T <- nrow(eps_mat)
+  if (is.null(shock_path))
+    .pf_model_exo(compiled$model, compiled$dynamic$exo_names, T, caller)$term
+  else
+    .pf_exo_after(compiled, params, y_ss_num, eps_mat[T, ], 0 * eps_mat[T, ])
+}
+
+#' The T x n_exo shock path of a solver: the caller's, else the model's
+#'
+#' `shock_path = NULL` is the path the .mod file describes (.pf_model_exo()),
+#' over `n_periods`.  An explicit path wins, with a note when the model has
+#' deterministic shocks of its own.
+#' @noRd
+.pf_exo_or_model <- function(compiled, shock_path, n_periods, caller) {
+  exo <- compiled$dynamic$exo_names
+  if (is.null(shock_path))
+    return(.pf_model_exo(compiled$model, exo, as.integer(n_periods),
+                         caller)$eps)
+  dt <- compiled$model$det_shocks
+  if (is.data.frame(dt) && nrow(dt) > 0L)
+    .dynhr_inform(caller, ": `shock_path` was given, so the model's shocks ",
+                  "periods/values entries are not used.", once = TRUE,
+                  key = paste0(caller, ":shock_path_wins"))
+  .kf_time_in(shock_path, exo, "shock_path", caller, subset = TRUE, fill = 0)
+}
+
+#' An endogenous state vector in the order of `endo`
+#'
+#' Exogenous entries (an initval / endval vector carries them) are dropped;
+#' every other name must be an endogenous variable.
+#' @noRd
+.pf_match_state <- function(x, endo, exo, arg, caller) {
+  if (!is.null(names(x))) x <- x[!(names(x) %in% exo)]
+  out <- .match_by_name(x, endo, arg, caller)
+  out <- stats::setNames(as.numeric(unlist(out)), endo)
+  if (anyNA(out))
+    .dynhr_abort(caller, ": `", arg, "` missing values for: ",
+                 paste(endo[is.na(out)], collapse = ", "), ".",
+                 class = "dynhr_error_input")
+  out
+}
+
+#' Boundary values of the exogenous variables: by name, gaps from `default`
+#' @noRd
+.pf_match_exo_level <- function(x, endo, exo, default, arg, caller) {
+  if (!is.null(names(x))) x <- x[!(names(x) %in% endo)]
+  if (length(x) == 0L) return(stats::setNames(as.numeric(default), exo))
+  out <- .match_by_name(x, exo, arg, caller, fill = NA_real_)
+  out <- stats::setNames(as.numeric(unlist(out)), exo)
+  out[is.na(out)] <- default[is.na(out)]
+  out
+}
+
+#' A user exogenous path as T x n_exo
+#'
+#' A vector is a time path when there is one exogenous variable, else one
+#' constant level per variable.  Variables a named matrix leaves out keep
+#' `level`.
+#' @noRd
+.pf_user_exo <- function(exo_path, exo_names, T, level, caller) {
+  n_exo <- length(exo_names)
+  if (is.null(dim(exo_path)) && !(n_exo == 1L && length(exo_path) == T)) {
+    exo_path <- .match_by_name(exo_path, exo_names, "exo_path", caller)
+    exo_path <- matrix(rep(as.numeric(unlist(exo_path)), each = T), nrow = T,
+                       dimnames = list(NULL, exo_names))
+  }
+  x <- .orient_time_matrix(exo_path, exo_names, "exo_path", caller,
+                           subset = TRUE, n_periods = T)
+  eps <- matrix(rep(level, each = T), nrow = T, ncol = n_exo,
+                dimnames = list(NULL, exo_names))
+  eps[, colnames(x)] <- x
+  if (anyNA(eps))
+    .dynhr_abort(caller, ": `exo_path` has missing values.",
+                 class = "dynhr_error_input")
+  eps
+}
+
+
 #' Perfect-foresight stacked Newton path solver for non-stationary models
 #'
 #' Solves the T-period deterministic transition path for DSGE models that
@@ -637,7 +792,8 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
 #'
 #' @param compiled    dynhr_compiled (from \code{\link{compile_model}})
 #' @param y0          Named numeric vector: endogenous state at t=0 (from
-#'   \code{initval} block). Length must equal \code{n_endo}.
+#'   \code{initval} block), matched by name; exogenous entries are ignored and
+#'   any other unknown name is an error (the same holds for \code{y_terminal}).
 #'   May be \code{NULL} when the model carries a \code{histval} block: the
 #'   history is then taken from \code{compiled$model$histval} (lag 1, i.e. the
 #'   \code{y(0)} entries), with any variable the block does not mention
@@ -645,8 +801,19 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
 #' @param y_terminal  Named numeric vector: terminal condition at t=T+1 (from
 #'   \code{endval} block). Length must equal \code{n_endo}.
 #' @param exo_path    T × n_exo numeric matrix: time path of exogenous variables.
-#'   Column names must match \code{varexo_names} of the compiled model. Each
-#'   row t gives the exogenous state for period t.
+#'   Column names must match \code{varexo_names} of the compiled model (an
+#'   unknown name is an error; a variable left out keeps its \code{endval} /
+#'   \code{initval} level). Each row t gives the exogenous state for period t.
+#'   When \code{NULL} (default) the path is the one the .mod file describes:
+#'   the \code{endval} (else \code{initval}, else 0) level in every period,
+#'   overwritten by the \code{periods}/\code{values} entries of the
+#'   \code{shocks} or \code{shock_paths} block, and \code{exo_init} /
+#'   \code{exo_terminal} then default to the \code{initval} / \code{endval}
+#'   levels.  An explicit \code{exo_path} wins over the model's entries, with a
+#'   message.
+#'   These levels and values are the numbers computed when the file was read:
+#'   one written with a parameter does not follow \code{params}. For another
+#'   path, change the file or pass \code{exo_path}.
 #' @param params      Named numeric parameter vector.
 #' @param n_periods   Integer: number of simulation periods T (default 100).
 #' @param max_iter    Maximum Newton iterations (default 50).
@@ -677,7 +844,9 @@ pf_boundary_exo <- function(model, which = c("init", "terminal")) {
 #'   auxiliary variables. Required for a non-constant terminal exogenous path
 #'   (e.g. a growing deterministic trend A=(1+g)^t, where A(T+1) differs from
 #'   A(T)); if NULL, falls back to the last row of \code{exo_path} (= A(T)),
-#'   which mis-states the terminal-period growth rates in such models.
+#'   which mis-states the terminal-period growth rates in such models, or to
+#'   the usual level when \code{y_terminal} is the steady state at that level
+#'   and not at the last row (a shock in the last period only).
 #' @param controlled_paths Controlled paths (Dynare 7's
 #'   \code{perfect_foresight_controlled_paths} block, or the
 #'   \code{exogenize}/\code{endogenize} stanzas of a \code{shock_paths}
@@ -753,14 +922,47 @@ perfect_foresight_solve <- function(compiled,
       stop("perfect_foresight_solve: params must be provided.")
   }
 
+  T <- as.integer(n_periods)
+  if (T < 2L) stop("perfect_foresight_solve: n_periods must be >= 2.")
+  caller <- "perfect_foresight_solve"
+  endo <- dyn$endo_names
+  exo  <- dyn$exo_names
+
+  # ---- Normalize y_terminal and y0 ----
+  y_terminal <- .pf_match_state(y_terminal, endo, exo, "y_terminal", caller)
+
   ## `histval` as the default initial history (an explicit `y0` always wins).
   if (is.null(y0)) {
     hv <- compiled$model$histval
     if (is.null(hv) || length(hv) == 0L)
       stop("perfect_foresight_solve: `y0` is missing and the model has no ",
            "histval block to take the initial history from.", call. = FALSE)
-    y0 <- .pf_y0_from_histval(hv, dyn$endo_names, dyn$exo_names, y_terminal)
+    y0 <- .pf_y0_from_histval(hv, endo, exo, y_terminal)
   }
+  y0 <- .pf_match_state(y0, endo, exo, "y0", caller)
+
+  # ---- Normalize exo_path ----
+  mx <- .pf_model_exo(compiled$model, exo, T, caller, det = is.null(exo_path))
+  if (is.null(exo_path)) {
+    eps_mat <- mx$eps
+    if (is.null(exo_init))     exo_init     <- mx$init
+    if (is.null(exo_terminal)) exo_terminal <- mx$term
+  } else {
+    if (mx$det)
+      .dynhr_inform(caller, ": `exo_path` was given, so the model's shocks ",
+                    "periods/values entries are not used.", once = TRUE,
+                    key = "pf:exo_path_wins")
+    eps_mat <- .pf_user_exo(exo_path, exo, T, mx$term, caller)
+    if (is.null(exo_terminal))
+      exo_terminal <- .pf_exo_after(compiled, params, y_terminal, eps_mat[T, ],
+                                    mx$term)
+  }
+  if (!is.null(exo_init))
+    exo_init <- .pf_match_exo_level(exo_init, endo, exo, eps_mat[1L, ],
+                                    "exo_init", caller)
+  if (!is.null(exo_terminal))
+    exo_terminal <- .pf_match_exo_level(exo_terminal, endo, exo, eps_mat[T, ],
+                                        "exo_terminal", caller)
 
   if (n_eq != n_endo) {
     if (is.data.frame(controlled_paths) && nrow(controlled_paths) > 0L)
@@ -777,35 +979,7 @@ perfect_foresight_solve <- function(compiled,
         n_eq, n_endo),
         "delegating to occbin_solve_path() for regime-switching simulation.")
 
-      T_pf <- as.integer(n_periods)
-      if (T_pf < 2L) stop("perfect_foresight_solve: n_periods must be >= 2.")
-
-      # Build shock path matrix (T x n_exo)
-      n_exo_pf <- length(dyn$exo_names)
-      if (is.null(exo_path)) {
-        shock_path_pf <- matrix(0, nrow = T_pf, ncol = n_exo_pf)
-        colnames(shock_path_pf) <- dyn$exo_names
-      } else {
-        if (!is.matrix(exo_path)) {
-          shock_path_pf <- matrix(exo_path, nrow = T_pf, ncol = n_exo_pf, byrow = TRUE)
-          ## named, so occbin_solve_path()'s rows = periods rule never has to
-          ## read the orientation of a square (T == n_exo) path from its shape
-          colnames(shock_path_pf) <- dyn$exo_names
-        } else {
-          shock_path_pf <- matrix(0, nrow = T_pf, ncol = n_exo_pf)
-          colnames(shock_path_pf) <- dyn$exo_names
-          if (!is.null(colnames(exo_path))) {
-            for (nm in intersect(colnames(exo_path), dyn$exo_names))
-              shock_path_pf[seq_len(min(nrow(exo_path), T_pf)), nm] <-
-                exo_path[seq_len(min(nrow(exo_path), T_pf)), nm]
-          } else {
-            nc_pf <- min(ncol(exo_path), n_exo_pf)
-            nr_pf <- min(nrow(exo_path), T_pf)
-            shock_path_pf[seq_len(nr_pf), seq_len(nc_pf)] <-
-              exo_path[seq_len(nr_pf), seq_len(nc_pf)]
-          }
-        }
-      }
+      T_pf <- T
 
       # Extract constraints from compiled$occbin
       # compiled$occbin$parse_result$constraints is the named list from
@@ -818,7 +992,7 @@ perfect_foresight_solve <- function(compiled,
         compiled         = compiled,
         y0               = y0,
         y_ss             = y_terminal,
-        shock_path       = shock_path_pf,
+        shock_path       = eps_mat,
         params           = params,
         constraints      = pf_constraints,
         max_iter         = max_iter,
@@ -849,42 +1023,9 @@ perfect_foresight_solve <- function(compiled,
       "For bind/relax models (n_eq > n_endo), use occbin_solve_path().")
   }
 
-  T <- as.integer(n_periods)
-  if (T < 2L) stop("perfect_foresight_solve: n_periods must be >= 2.")
-
-  # ---- Normalize y0 and y_terminal ----
-  y0_num <- as.numeric(y0[dyn$endo_names])
-  y_term_num <- as.numeric(y_terminal[dyn$endo_names])
-
-  if (anyNA(y0_num)) {
-    stop("perfect_foresight_solve: y0 missing values for: ",
-         paste(dyn$endo_names[is.na(y0_num)], collapse = ", "))
-  }
-  if (anyNA(y_term_num)) {
-    stop("perfect_foresight_solve: y_terminal missing values for: ",
-         paste(dyn$endo_names[is.na(y_term_num)], collapse = ", "))
-  }
-
-  # ---- Normalize exo_path ----
-  n_exo <- length(dyn$exo_names)
-  if (is.null(exo_path)) {
-    # No exogenous path: all zeros
-    eps_mat <- matrix(0, nrow = T, ncol = n_exo)
-    colnames(eps_mat) <- dyn$exo_names
-  } else {
-    if (!is.matrix(exo_path)) {
-      exo_path <- matrix(exo_path, nrow = T, ncol = n_exo, byrow = TRUE)
-    }
-    eps_mat <- matrix(0, nrow = T, ncol = n_exo)
-    colnames(eps_mat) <- dyn$exo_names
-    if (!is.null(colnames(exo_path))) {
-      for (nm in intersect(colnames(exo_path), dyn$exo_names))
-        eps_mat[, nm] <- exo_path[, nm]
-    } else {
-      nc <- min(ncol(exo_path), n_exo)
-      eps_mat[, seq_len(nc)] <- exo_path[, seq_len(nc)]
-    }
-  }
+  y0_num <- as.numeric(y0)
+  y_term_num <- as.numeric(y_terminal)
+  n_exo <- length(exo)
 
   # ---- Precompute column metadata ----
   meta <- .pf_col_meta(dyn)
@@ -894,12 +1035,7 @@ perfect_foresight_solve <- function(compiled,
 
   # ---- Initialize path ----
   if (!is.null(Y_init)) {
-    if (nrow(Y_init) != T || ncol(Y_init) != n_endo) {
-      stop(sprintf("Y_init must be %d x %d (T x n_endo), got %d x %d",
-                   T, n_endo, nrow(Y_init), ncol(Y_init)))
-    }
-    Y <- Y_init
-    colnames(Y) <- dyn$endo_names
+    Y <- .orient_time_matrix(Y_init, endo, "Y_init", caller, n_periods = T)
   } else {
     # Initialize via linear interpolation from y0 to y_terminal.
     # A flat initial path can lead to large Newton steps that produce
@@ -953,6 +1089,7 @@ perfect_foresight_solve <- function(compiled,
     n_iter_loc    <- 0L
     max_res_loc   <- Inf
     merit_loc     <- numeric(0)
+    res_hist      <- numeric(0)
 
     for (iter in seq_len(max_iter)) {
       n_iter_loc <- iter
@@ -977,11 +1114,14 @@ perfect_foresight_solve <- function(compiled,
                     iter, max_res, theta_cur))
       }
 
-      if (max_res < tol) {
+      ## max|R| < tol AND relative to each equation's own terms, so that the
+      ## units of the model do not decide convergence (.pf_newton_stop()).
+      if (.pf_newton_stop(sys$R, sys$mag, tol, res_hist)) {
         conv_loc <- TRUE
         if (verbose) .dynhr_cat("  PF Newton converged.\n")
         break
       }
+      res_hist <- c(res_hist, max_res)
 
       # Robust Newton step: plain solve, then LM damping on singular Jacobian.
       sol <- .pf_robust_solve(sys$J, sys$R, sparse_fallback = sparse_fallback)
@@ -1011,7 +1151,9 @@ perfect_foresight_solve <- function(compiled,
           # No tried step reduced the merit. Do NOT take a blind half step
           # (the old behaviour blew the path up and singularised the next
           # Jacobian). Stop this Newton run cleanly; the homotopy
-          # driver can retry with continuation.
+          # driver can retry with continuation. With max|R| < tol already,
+          # only round-off is left (.pf_newton_stop()).
+          conv_loc <- max_res < tol
           if (verbose) .dynhr_cat("  Line search found no descent; stopping run.\n")
           break
         }
@@ -1130,9 +1272,8 @@ perfect_foresight_solve <- function(compiled,
   colnames(eps_out) <- dyn$exo_names
   rownames(eps_out) <- paste0("t", seq_len(T))
 
-  if (!result$converged && verbose) {
-    .dynhr_cat(sprintf("  PF Newton did NOT converge. max|R| = %.2e\n", result$max_res))
-  }
+  if (!result$converged)
+    .pf_warn_noconv("perfect_foresight_solve", result$max_res)
 
   list(
     Y             = Y,

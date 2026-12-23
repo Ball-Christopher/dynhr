@@ -76,6 +76,10 @@
          inherits = FALSE, mode = "function")
 }
 
+## Doublings solve_lyapunov() tries after its max-norm test holds, to settle
+## the small-scale entries (LYAP_EXTRA in src/lyapunov.cpp).
+.LYAP_EXTRA <- 60L
+
 ## Distance from 1 beyond which the QZ eigenvalue radius stands in for the
 ## explicit eigen() of the state block (see the post-solve stability guard).
 .STATE_RADIUS_BAND <- 1e-4
@@ -94,6 +98,7 @@
 .state_radius <- function(TT, dr) {
   sr <- dr$state_radius
   if (is.list(sr) && identical(sr$tt, TT)) return(sr$radius)
+  if (nrow(TT) == 0L) return(0)   # a model with no lags: nothing to diverge
   max(Mod(eigen(TT, symmetric = FALSE, only.values = TRUE)$values))
 }
 
@@ -134,6 +139,19 @@
 
 # ---- The single discrete-Lyapunov solver ----------------------------------
 #
+## Did the doubling "converge" only because rounding put a unit root just below
+## one (1 - 3e-16 gives a variance of order 1e15)? Doubling needs about
+## log2(32 / d) steps for a driven root at 1 - d: 38 at the margin 1e-10, 25 at
+## 1e-6. So a solve that took `iter` <= 30 steps has no driven unit root and
+## the eigenvalues are only computed after a longer one. `iter = NULL`: no
+## convergence, always look.
+.lyap_on_unit_root <- function(A, iter = NULL) {
+  nrow(A) > 0L && (is.null(iter) || iter > 30L) &&
+    max(Mod(eigen(A, symmetric = FALSE, only.values = TRUE)$values)) >=
+      1 - .UNIT_ROOT_MARGIN
+}
+
+#
 # Consolidation note. dynhr used to carry FOUR discrete
 # Lyapunov solvers:
 #   * solve_lyapunov()               R/stochsimul-monolith.R  (doubling, the
@@ -158,12 +176,17 @@
 #' @param A Square matrix
 #' @param B Symmetric positive semi-definite matrix
 #' @param max_iter Maximum iterations
-#' @param tol Convergence tolerance, RELATIVE to \code{max(abs(X))}: the
-#'   doubling iteration stops once the largest change in \code{X} is at most
-#'   \code{tol * max(abs(X))}, so the solution is scale-equivariant
-#'   (\code{solve_lyapunov(A, c * B) = c * solve_lyapunov(A, B)} to round-off
-#'   for any \code{c > 0}).
-#' @return Solution matrix X
+#' @param tol Convergence tolerance, relative to each entry's own scale: the
+#'   doubling iteration stops once the change in \code{X[i, j]} is at most
+#'   \code{tol * sqrt(X[i, i] * X[j, j])}, so the solution is
+#'   scale-equivariant (\code{solve_lyapunov(A, c * B) = c *
+#'   solve_lyapunov(A, B)} to round-off for any \code{c > 0}) and states
+#'   measured in small units are solved as accurately as the others.
+#' @return Solution matrix X, or a matrix of \code{NaN} when there is none:
+#'   \code{B} drives a root of \code{A} on or outside the unit circle. A root
+#'   within \code{1e-10} of the circle counts as being on it, because a unit
+#'   root computed in floating point can come out just below one. A unit root
+#'   that \code{B} does not drive leaves a finite solution.
 #' @export
 solve_lyapunov <- function(A, B, max_iter = 500L, tol = 1e-14) {
   n <- nrow(A)
@@ -184,6 +207,7 @@ solve_lyapunov <- function(A, B, max_iter = 500L, tol = 1e-14) {
   if (.HAS_RCPP_LYAPUNOV()) {
     out <- lyapunov_doubling_cpp(A, B, as.integer(max_iter), tol)
     if (isTRUE(out$converged)) {
+      if (.lyap_on_unit_root(A, out$iter)) return(matrix(NaN, n, n))
       X <- out$X
       ## The R loop's dimnames: B's if it has any, else (rownames(A) twice)
       ## once the first product has been added; none when the very first
@@ -199,31 +223,40 @@ solve_lyapunov <- function(A, B, max_iter = 500L, tol = 1e-14) {
     X <- B
     A_pow <- A
     converged <- FALSE
+    X_max <- NULL; iter_max <- 0L   # where the max-norm test first held
     for (iter in seq_len(max_iter)) {
+      if (converged && iter > iter_max + .LYAP_EXTRA) break
       X_new <- X + A_pow %*% X %*% t(A_pow)
       if (any(!is.finite(X_new))) break
       diff <- max(abs(X_new - X))
       if (!is.finite(diff)) break
-      ## RELATIVE convergence: a near-unit root gives a huge stationary
-      ## covariance (entries ~ 1/(1-rho^2)), so the per-step increment can never
-      ## fall below an ABSOLUTE 1e-14 (it plateaus at ~max|X| * machine-eps). An
-      ## absolute test therefore never converges for near-unit-root systems ->
-      ## the loop runs all max_iter steps and falls through to the O(n^6)
-      ## kronecker solve (~0.5 s for n = 37). Scaling by max|X| makes it converge
-      ## in the proper ~log2(mixing) steps for ANY stable A.
-      ## Purely relative -- no max(1, .) floor. With the floor the test was
-      ## ABSOLUTE whenever max|X| < 1, so a small-scale model stopped early:
-      ## art_zlb_mcp with every shock std x 1e-3 (P ~1e-15) got a P0 3.3e-4 off
-      ## in relative terms (~6e-6 nats of loglik), breaking the rescale identity
-      ## loglik(c y, c sigma) + N log(c) = const. Relative, the solve is
-      ## scale-equivariant: X(c^2 B) = c^2 X(B) to round-off. (`<=`: an all-zero
-      ## X_new -- only reachable through underflow -- stops at once.)
-      if (diff <= tol * max(abs(X_new))) { converged <- TRUE; break }
+      ## RELATIVE convergence, in two steps. The max-norm test (no absolute
+      ## floor, so the solution is scale-equivariant; a near-unit root gives
+      ## entries ~ 1/(1-rho^2) that an absolute test would never satisfy) is
+      ## reached first. It says nothing about a block whose variances are many
+      ## orders smaller than the largest one, so the doubling goes on until
+      ## every entry has settled at its OWN scale,
+      ##   |dX_ij| <= tol * max(sqrt(|X_ii X_jj|), |X_ij|).
+      ## Entries whose variances are round-off (a unit root that B does not
+      ## drive) may never pass: then the max-norm iterate is returned.
+      ## (`<=`: an all-zero X_new -- only through underflow -- stops at once.)
+      if (diff <= tol * max(abs(X_new))) {
+        if (!converged) {
+          if (.lyap_on_unit_root(A, iter)) return(matrix(NaN, n, n))
+          converged <- TRUE
+          X_max <- X; iter_max <- iter
+        }
+        sd <- sqrt(abs(diag(X_new)))
+        if (all(abs(X_new - X) <= tol * pmax(outer(sd, sd), abs(X_new)))) {
+          X_max <- X
+          break
+        }
+      }
       A_pow <- A_pow %*% A_pow
       if (any(!is.finite(A_pow))) break
       X <- X_new
     }
-    if (converged) return(X)
+    if (converged) return(X_max)
   }
 
   ## Stability gate before the O(n^6) vec/kronecker fallback.
@@ -243,8 +276,7 @@ solve_lyapunov <- function(A, B, max_iter = 500L, tol = 1e-14) {
   ## simulation-based moments. This is the dominant hot path when an estimation
   ## sampler probes BK-boundary draws whose decision rule is near-explosive
   ## (verified on NZSIM: ~473 ms/eval of wasted kronecker solves).
-  if (max(Mod(eigen(A, only.values = TRUE)$values)) >= 1)
-    return(matrix(NaN, n, n))
+  if (.lyap_on_unit_root(A)) return(matrix(NaN, n, n))
 
   ## Fallback: vec method  vec(X) = (I - A (x) A)^{-1} vec(B)
   I_n2 <- diag(n^2)

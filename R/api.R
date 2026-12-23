@@ -63,7 +63,7 @@ print.dynhr_chains <- function(x, ...) {
     cat(sprintf("  Screen rate     : %.1f%% (stage-1 rejects; %d expensive evals)\n",
                 x$screen_rate * 100, x$n_expensive %||% NA_integer_))
 
-  if (!is.null(x$n_divergent) && x$n_divergent > 0)
+  if (isTRUE(x$n_divergent > 0))
     cat(sprintf("  Divergences     : %d\n", x$n_divergent))
 
   if (!is.null(x$log_marginal_lik))
@@ -80,6 +80,18 @@ print.dynhr_chains <- function(x, ...) {
 }
 
 
+#' Weighted inverse-CDF quantile (smallest x with cumulative weight >= p)
+#' @noRd
+.weighted_quantile <- function(x, w, probs) {
+  o  <- order(x)
+  cw <- cumsum(w[o]) / sum(w)
+  xs <- x[o]
+  q <- vapply(probs, function(p) xs[min(which(cw >= p - 1e-12))], numeric(1))
+  names(q) <- paste0(format(100 * probs, trim = TRUE, digits = 7), "%")
+  q
+}
+
+
 #' Posterior summary table for a dynhr_chains object
 #'
 #' @param object A \code{dynhr_chains} object
@@ -90,9 +102,28 @@ print.dynhr_chains <- function(x, ...) {
 #' @export
 summary.dynhr_chains <- function(object, probs = c(0.05, 0.50, 0.95), ...) {
   ch     <- object$chain
-  means  <- colMeans(ch)
-  sds    <- apply(ch, 2, sd)
-  qmat   <- t(apply(ch, 2, quantile, probs = probs))
+  ## An SMC cloud that ended without a resample is a WEIGHTED
+  ## sample; unweighted moments report (close to) the prior. Weight it unless
+  ## the draws were already resampled ($resample_idx), as .interop_draws() does.
+  w <- object$smc_weights
+  weighted <- is.null(object$resample_idx) && is.matrix(ch) &&
+    length(w) == nrow(ch) && length(w) >= 2L && !all(w == w[1L])
+  if (weighted) {
+    w     <- as.numeric(w) / sum(w)
+    means <- as.numeric(w %*% ch); names(means) <- colnames(ch)
+    sds   <- sqrt(vapply(seq_len(ncol(ch)), function(j)
+      sum(w * (ch[, j] - means[j])^2) / (1 - sum(w^2)), numeric(1)))
+    names(sds) <- colnames(ch)
+    qmat  <- t(vapply(seq_len(ncol(ch)), function(j)
+      .weighted_quantile(ch[, j], w, probs), numeric(length(probs))))
+    if (length(probs) == 1L) qmat <- matrix(qmat, ncol = 1L)
+    dimnames(qmat) <- list(colnames(ch), paste0(format(100 * probs, trim = TRUE,
+                                                      digits = 7), "%"))
+  } else {
+    means  <- colMeans(ch)
+    sds    <- apply(ch, 2, sd)
+    qmat   <- t(apply(ch, 2, quantile, probs = probs))
+  }
 
   out <- data.frame(
     mean = round(means, 4),

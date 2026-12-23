@@ -73,6 +73,25 @@
     x <- t(x)
     col_hit <- TRUE
   }
+  ## Duplicate series labels (e.g. from a botched join) are never "unnamed":
+  ## they fail named_by() above and, being members of the expected set, would
+  ## also evade the unknown-name check below, so the shape fallback silently
+  ## relabelled them by POSITION. Refuse them -- on whichever
+  ## side carries the series names. Empty / NA labels still count as unnamed.
+  dup_label <- function(labels) {
+    if (is.null(labels) || is.null(nm)) return(character(0))
+    lab <- labels[!is.na(labels) & nzchar(labels)]
+    unique(lab[duplicated(lab) & lab %in% nm])
+  }
+  if (!col_hit) {
+    dups <- dup_label(cn)
+    if (!length(dups) && !row_hit) dups <- dup_label(rn)
+    if (length(dups))
+      .dynhr_abort(caller, ": `", arg, "` repeats the series label(s) ",
+                   paste(dups, collapse = ", "), "; each series must appear ",
+                   "exactly once (expected ", paste(nm, collapse = ", "), ").",
+                   class = "dynhr_error_orientation")
+  }
   if (col_hit) {
     keep <- if (is.null(nm)) colnames(x) else nm[nm %in% colnames(x)]
     x <- x[, keep, drop = FALSE]

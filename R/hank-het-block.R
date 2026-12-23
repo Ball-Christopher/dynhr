@@ -620,6 +620,17 @@ hank_incidence_earnings <- function(e, Pi) {
 }
 
 
+## Labour income is w * e: a wage path must be positive.
+#' @noRd
+.hank_check_wage_path <- function(w_path, caller) {
+  if (!is.numeric(w_path) || any(!is.finite(w_path)) || any(w_path <= 0))
+    .dynhr_abort(caller, ": `w_path` holds wage LEVELS and must be finite and ",
+                 "positive (got a minimum of ",
+                 format(suppressWarnings(min(w_path, na.rm = TRUE))), ").",
+                 class = "dynhr_error_invalid_argument")
+}
+
+
 #' Nonlinear perfect-foresight transition of a het block
 #'
 #' Given aggregate input PATHS \code{r_path}, \code{w_path} over horizon
@@ -703,6 +714,7 @@ hank_td_nonlinear <- function(block, r_path = NULL, w_path = NULL, T_h = NULL,
   if (is.null(Tr_path)) Tr_path <- rep(.hank_block_tr(block), T_h)
   if (is.null(r_minus_path) && !is.null(block$r_minus))
     r_minus_path <- rep(block$r_minus, T_h)
+  .hank_check_wage_path(w_path, "hank_td_nonlinear")
   stopifnot(length(r_path) == T_h, length(w_path) == T_h,
             length(Tr_path) == T_h,
             is.null(r_minus_path) || length(r_minus_path) == T_h)

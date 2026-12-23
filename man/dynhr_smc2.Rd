@@ -53,7 +53,7 @@ for \code{"sv_rbpf"} (default 0, matching
 \code{make_log_posterior_sv_rbpf}'s own default).}
 
 \item{system_priors}{Optional system priors list forwarded to
-\code{make_log_posterior_tpf} (ignored for \code{"sv_rbpf"}, which has no
+\code{make_log_posterior_tpf} (refused for \code{"sv_rbpf"}, which has no
 such argument).}
 
 \item{likelihood_args}{Named list of extra arguments forwarded to the

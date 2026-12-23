@@ -351,6 +351,7 @@ solve_perturbation_order3 <- function(model, compiled, ss, params, dr2,
   if (!inherits(dr2, "DecisionRules2")) {
     stop("dr2 must be a DecisionRules2 object from solve_perturbation_order2().")
   }
+  .refuse_loglinear_rule(dr2, "solve_perturbation_order3")
   if (!isTRUE(dr2$bk_satisfied)) {
     stop("First-order Blanchard-Kahn not satisfied; cannot solve to third order.")
   }
@@ -1408,6 +1409,8 @@ simulate_model_order3 <- function(dr3, n_periods = 200L, shocks = NULL,
   # ---- Shocks ------------------------------------------------------------
   total_periods <- n_periods + burn_in
 
+  if (!is.null(shocks))
+    shocks <- .sim_shocks(shocks, exo, total_periods, "simulate_model_order3")
   if (is.null(shocks)) {
     ## Covariance rule of simulate_model(): dr3$Sigma_e, else the model.
     Sigma_e_sim  <- .resolve_sigma_e(dr3, model)
@@ -1445,11 +1448,7 @@ simulate_model_order3 <- function(dr3, n_periods = 200L, shocks = NULL,
   x2 <- numeric(n_s)   # second-order state component
   x3 <- numeric(n_s)   # third-order state component (x^rd)
 
-  if (!is.null(init_state)) {
-    idx <- match(endo[state_idx], names(init_state))
-    ok  <- !is.na(idx)
-    if (any(ok)) x1[ok] <- as.numeric(init_state[idx[ok]])
-  }
+  x1 <- .init_state_dev(init_state, endo, "simulate_model_order3")[state_idx]
 
   # ---- Simulation loop ---------------------------------------------------
   # Kronecker conventions (inherited from solve-perturbation-order2.R):

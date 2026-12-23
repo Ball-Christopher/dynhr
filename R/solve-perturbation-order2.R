@@ -411,6 +411,9 @@ solve_perturbation_order2 <- function(model, compiled, ss, params,
     stop("First-order Blanchard-Kahn conditions not satisfied; cannot proceed to second order.")
   }
 
+  .refuse_loglinear_rule(dr1, "solve_perturbation_order2")
+  Sigma_e <- .check_sigma_e(Sigma_e, dr1$exo_names, "solve_perturbation_order2")
+
   dyn        <- compiled$dynamic
   n          <- dr1$n_state + length(which(!dr1$endo_names %in% dr1$state_vars))
   n          <- length(dr1$endo_names)   # n_endo
@@ -876,7 +879,7 @@ compute_irfs_order2 <- function(dr2, model, n_periods = 40L,
     irf_mat[1, ] <- y1 + y2
 
     # Periods 2..n_periods: no further shocks (pure propagation)
-    for (t in 2:n_periods) {
+    for (t in seq_len(n_periods)[-1L]) {
       x1_prev <- x1
       x2_prev <- x2
 
@@ -981,6 +984,8 @@ simulate_model_order2 <- function(dr2, n_periods = 200L, shocks = NULL,
 
   total_periods <- n_periods + burn_in
 
+  if (!is.null(shocks))
+    shocks <- .sim_shocks(shocks, exo, total_periods, "simulate_model_order2")
   if (is.null(shocks)) {
     ## Honour cross-shock correlations, exactly as simulate_model()
     ## does, with its covariance rule (.resolve_sigma_e(): dr2$Sigma_e, else
@@ -1016,11 +1021,7 @@ simulate_model_order2 <- function(dr2, n_periods = 200L, shocks = NULL,
   ## Condition on a custom starting state: load the initial deviation into the
   ## first-order pruned component x1 (ordered as endo[state_idx]); the second-
   ## order correction x2 starts at its steady value 0.  Pair with burn_in = 0.
-  if (!is.null(init_state)) {
-    idx <- match(endo[state_idx], names(init_state))
-    ok  <- !is.na(idx)
-    if (any(ok)) x1[ok] <- as.numeric(init_state[idx[ok]])
-  }
+  x1 <- .init_state_dev(init_state, endo, "simulate_model_order2")[state_idx]
 
   if (pruning) {
     for (t in seq_len(total_periods)) {

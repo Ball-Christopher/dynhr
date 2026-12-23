@@ -11,7 +11,10 @@ hank_welfare_response(block, r_path = NULL, w_path = NULL, T_h = NULL)
 
 \item{r_path, w_path}{Numeric length-\code{T_h} paths of the aggregate
 return/wage LEVEL (not deviation).  Missing entries default to the
-steady-state constant \code{block$r} / \code{block$w}.}
+steady-state constant \code{block$r} / \code{block$w}.  For a
+borrowing-wedge block (\code{r_minus} set), \code{r_path} is the rate on
+non-negative assets only; debt stays at \code{block$r_minus}, as in
+\code{\link{hank_value_transition}}.}
 
 \item{T_h}{Integer horizon (default \code{max(length(r_path),
 length(w_path))}; if both paths are \code{NULL}, defaults to 1).}

@@ -110,6 +110,24 @@
 ## Core serial sampler
 ## --------------------------------------------------------------------------
 
+#' First feasible prior draw of one walker, or an abort after `tries` draws
+#'
+#' An error in the log-posterior counts as an infeasible draw; the last one is
+#' quoted by the abort.
+#' @return list(theta, logpost).
+#' @noRd
+.dime_start_walker <- function(prior_sampler, log_post_fn, walker, tries) {
+  last_error <- NULL
+  for (k in seq_len(tries)) {
+    th <- prior_sampler()
+    lp <- tryCatch(log_post_fn(th)$logpost,
+                   error = function(e) .dynhr_reraise_bug(e, e))
+    if (inherits(lp, "error")) last_error <- conditionMessage(lp)
+    else if (is.finite(lp)) return(list(theta = th, logpost = lp))
+  }
+  .dime_abort_no_feasible_start(walker, tries, last_error)
+}
+
 #' Abort: a walker found no feasible start in its prior draws
 #'
 #' Walkers are initialised from the prior and REDRAWN until the log-posterior
@@ -118,13 +136,16 @@
 #' log-posterior that is -Inf everywhere, or a prior almost entirely outside
 #' the region where the model solves).
 #' @noRd
-.dime_abort_no_feasible_start <- function(walker, tries) {
+.dime_abort_no_feasible_start <- function(walker, tries, last_error = NULL) {
   .dynhr_abort(sprintf(paste0("DIME: walker %d found no finite log-posterior in %d ",
                               "draws from the prior. The initial ensemble is drawn ",
                               "from the prior and every walker needs a feasible ",
                               "start; check that the log-posterior is finite on ",
-                              "a non-negligible part of the prior support."),
-                       as.integer(walker), as.integer(tries)),
+                              "a non-negligible part of the prior support.%s"),
+                       as.integer(walker), as.integer(tries),
+                       if (is.null(last_error)) "" else
+                         paste0(" The log-posterior raised an error, the last ",
+                                "one: ", last_error)),
                class = "dynhr_error_dime_no_feasible_start")
 }
 
@@ -255,6 +276,15 @@
 #'   \code{write_meta} (logical, default TRUE),
 #'   \code{return_chain} (logical, default TRUE). When NULL (default), the
 #'   non-checkpoint path runs byte-identically to before.
+#' @section Effective sample size:
+#'   The rows of \code{chain} run over walkers within iterations and are
+#'   labelled \code{dime_w<walker>_t<iteration>}. R-hat and ESS
+#'   (\code{sampler_diagnostics()}, \code{chain_diagnostics()}, D5) treat each
+#'   walker as a chain. The walkers propose from each other's positions, so
+#'   they are NOT independent runs: R-hat then says whether the walkers agree,
+#'   not whether independent runs would, and the ESS is an approximation
+#'   (within a factor of 2 of the variance of the mean over 25 independent
+#'   runs on the Gaussian targets tested, correlation 0 and 0.95).
 #' @return List: chain, full_chain, logpost_trace, post_logpost,
 #'   acceptance_rate, n_draws, n_burn, n_walkers, n_iter, elapsed_secs,
 #'   n_eval, sampler = "dime", checkpoint_dir
@@ -330,17 +360,9 @@ run_dime <- function(log_post_fn,
   max_tries <- 200L
   if (!ckpt_resume) {
     for (i in seq_len(n_chain)) {
-      tries <- 0L
-      repeat {
-        th  <- prior_sampler()
-        lp  <- tryCatch(log_post_fn(th)$logpost, error = function(e) .dynhr_reraise_bug(e, -Inf))
-        tries <- tries + 1L
-        if (is.finite(lp) || tries >= max_tries) break
-      }
-      if (!is.finite(lp))
-        .dime_abort_no_feasible_start(i, max_tries)
-      ensemble[i, ] <- th
-      lp_vec[i]     <- lp
+      start <- .dime_start_walker(prior_sampler, log_post_fn, i, max_tries)
+      ensemble[i, ] <- start$theta
+      lp_vec[i]     <- start$logpost
     }
   }
   colnames(ensemble) <- par_names
@@ -366,6 +388,7 @@ run_dime <- function(log_post_fn,
   }
   t_start    <- Sys.time()
   total_iter <- n_burn + n_iter
+  stored_only <- FALSE   # resume that asks for no new iterations
 
   ## ---- Fresh-vs-resume branch --------------------------------------------
   if (ckpt) {
@@ -393,9 +416,10 @@ run_dime <- function(log_post_fn,
       n_eval       <- st$n_eval
       t_start_iter <- st$n_done + 1L        # resume from the next iteration
       ## n_done is in ITERATIONS; truncate draws/lp files to n_done * n_chain rows
-      .ckpt_truncate(ckpt_paths, st$n_done * n_chain, n_par)
-      assign(".Random.seed", st$rng, envir = .GlobalEnv)
       total_iter <- n_burn + n_iter           # n_burn was restored above
+      stored_only <- .ckpt_resume_history(ckpt_paths, st$n_done * n_chain,
+                                          total_iter * n_chain, n_par)
+      assign(".Random.seed", st$rng, envir = .GlobalEnv)
     } else {
       ## Fresh checkpoint run: clear stale files and write meta once.
       unlink(c(ckpt_paths$draws, ckpt_paths$lp))
@@ -421,7 +445,8 @@ run_dime <- function(log_post_fn,
   }
 
   ## ---- Main sampling loop -------------------------------------------------
-  for (t in t_start_iter:total_iter) {
+  for (t in seq_len(max(0L, total_iter - t_start_iter + 1L)) +
+             t_start_iter - 1L) {
 
     ## Proposals for all walkers this iteration
     proposals  <- matrix(NA_real_, nrow = n_chain, ncol = n_par)
@@ -544,9 +569,11 @@ run_dime <- function(log_post_fn,
   if (ckpt) {
     ## Materialize the full chain + lp from the streamed files.
     ## checkpoint$return_chain = FALSE skips the draw read-back (draws stay on disk).
-    lp_full <- .ckpt_read_lp(ckpt_paths$lp)  # length total_iter * n_chain
+    lp_full <- .ckpt_read_lp(ckpt_paths$lp, total_iter * n_chain,  # length total_iter * n_chain
+                             head = stored_only)
     full_chain <- if (isFALSE(checkpoint$return_chain)) NULL else
-      .ckpt_read_draws(ckpt_paths$draws, n_par, par_names)
+      .ckpt_read_draws(ckpt_paths$draws, n_par, par_names,
+                       total_iter * n_chain, head = stored_only)
   } else {
     ## Non-checkpoint: assemble from the in-memory 3-D array exactly as before.
     post_idx <- seq(n_burn + 1L, total_iter)
@@ -559,6 +586,9 @@ run_dime <- function(log_post_fn,
     }
     lp_full <- as.numeric(t(lp_store))   # length total_iter * n_chain
   }
+  ## Walker labels: what R-hat / ESS need to keep the walkers apart
+  if (!is.null(full_chain))
+    rownames(full_chain) <- .dime_row_names(total_iter, n_chain)
 
   ## Post-burn slice: rows corresponding to iterations (n_burn+1):total_iter.
   ## In the flat layout each iteration occupies n_chain consecutive rows.
@@ -568,9 +598,12 @@ run_dime <- function(log_post_fn,
     full_chain[post_row_start:post_row_end, , drop = FALSE]
   post_logpost <- lp_full[post_row_start:post_row_end]
 
-  accept_rate <- n_accept / max(1L, n_iter * n_chain)
+  ## n_accept covers every post-burn-in iteration run, incl. stored ones beyond
+  ## the n_iter asked for
+  accept_rate <- n_accept /
+    max(1L, (max(total_iter, t_start_iter - 1L) - n_burn) * n_chain)
 
-  list(
+  out <- list(
     chain           = post_chain,
     full_chain      = full_chain,
     logpost_trace   = lp_full,
@@ -585,6 +618,9 @@ run_dime <- function(log_post_fn,
     sampler         = "dime",
     checkpoint_dir  = if (ckpt) checkpoint$dir else NULL
   )
+  ## for marginal_likelihoods()' renormalised-prior convention
+  out$prior_spec <- prior_spec
+  out
 }
 
 
@@ -670,17 +706,9 @@ run_dime <- function(log_post_fn,
   lp_vec   <- rep(-Inf, n_chain)
   if (!ckpt_resume) {
     for (i in seq_len(n_chain)) {
-      tries <- 0L
-      repeat {
-        th  <- prior_sampler()
-        lp  <- tryCatch(log_post_fn(th)$logpost, error = function(e) .dynhr_reraise_bug(e, -Inf))
-        tries <- tries + 1L
-        if (is.finite(lp) || tries >= 200L) break
-      }
-      if (!is.finite(lp))
-        .dime_abort_no_feasible_start(i, 200L)
-      ensemble[i, ] <- th
-      lp_vec[i]     <- lp
+      start <- .dime_start_walker(prior_sampler, log_post_fn, i, 200L)
+      ensemble[i, ] <- start$theta
+      lp_vec[i]     <- start$logpost
     }
   }
   colnames(ensemble) <- par_names
@@ -702,6 +730,7 @@ run_dime <- function(log_post_fn,
   }
 
   ## ---- Fresh-vs-resume branch --------------------------------------------
+  stored_only <- FALSE   # resume that asks for no new iterations
   if (ckpt) {
     if (ckpt_resume) {
       ## Verify everything BEFORE any file is touched (see run_dime()).
@@ -722,7 +751,8 @@ run_dime <- function(log_post_fn,
       n_burn       <- st$n_burn
       n_eval       <- st$n_eval
       t_start_iter <- st$n_done + 1L
-      .ckpt_truncate(ckpt_paths, st$n_done * n_chain, n_par)
+      stored_only <- .ckpt_resume_history(ckpt_paths, st$n_done * n_chain,
+                                          (n_burn + n_iter) * n_chain, n_par)
       assign(".Random.seed", st$rng, envir = .GlobalEnv)
     } else {
       unlink(c(ckpt_paths$draws, ckpt_paths$lp))
@@ -748,7 +778,8 @@ run_dime <- function(log_post_fn,
   t_start <- Sys.time()
 
   ## ---- Main loop ----------------------------------------------------------
-  for (t in t_start_iter:total_iter) {
+  for (t in seq_len(max(0L, total_iter - t_start_iter + 1L)) +
+             t_start_iter - 1L) {
     ## Build proposals on host (deterministic given RNG state)
     proposals <- matrix(NA_real_, nrow = n_chain, ncol = n_par)
     factors   <- numeric(n_chain)
@@ -865,9 +896,11 @@ run_dime <- function(log_post_fn,
   elapsed <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
 
   if (ckpt) {
-    lp_full <- .ckpt_read_lp(ckpt_paths$lp)
+    lp_full <- .ckpt_read_lp(ckpt_paths$lp, total_iter * n_chain,
+                             head = stored_only)
     full_chain <- if (isFALSE(checkpoint$return_chain)) NULL else
-      .ckpt_read_draws(ckpt_paths$draws, n_par, par_names)
+      .ckpt_read_draws(ckpt_paths$draws, n_par, par_names,
+                       total_iter * n_chain, head = stored_only)
   } else {
     post_idx  <- seq(n_burn + 1L, total_iter)
     full_chain <- matrix(NA_real_, nrow = total_iter * n_chain, ncol = n_par)
@@ -878,6 +911,8 @@ run_dime <- function(log_post_fn,
     }
     lp_full <- as.numeric(t(lp_store))
   }
+  if (!is.null(full_chain))
+    rownames(full_chain) <- .dime_row_names(total_iter, n_chain)
 
   post_row_start <- n_burn * n_chain + 1L
   post_row_end   <- total_iter * n_chain
@@ -890,7 +925,8 @@ run_dime <- function(log_post_fn,
     full_chain      = full_chain,
     logpost_trace   = lp_full,
     post_logpost    = lp_post,
-    acceptance_rate = n_accept / max(1L, n_iter * n_chain),
+    acceptance_rate = n_accept /
+      max(1L, (max(total_iter, t_start_iter - 1L) - n_burn) * n_chain),
     n_draws         = if (is.null(post_chain)) n_iter * n_chain else nrow(post_chain),
     n_burn          = n_burn,
     n_walkers       = n_chain,

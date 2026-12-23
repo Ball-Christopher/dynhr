@@ -6,6 +6,51 @@
 ## Phase-1 split from parser-monolith.R (no logic changes).
 ## --------------------------------------------------------------------------
 
+## Text that LOOKS like a comment opener but is not one: a quoted string or a
+## `$...$` TeX name, closed on its own line (`long_name='pct %'`). A `'` right
+## after a name, a closing bracket, a dot or another quote is MATLAB transpose
+## (verbatim blocks), not the start of a string. Matched first and skipped
+## ((*SKIP)(*F)), so whichever of string / comment STARTS first wins -- an
+## apostrophe inside a comment does not open a string.
+.dynhr_protected_re <- paste0(
+  "(?:\"[^\"\n]*\"|(?<![A-Za-z0-9_)\\]}.'])'[^'\n]*'|\\$[^$\n]*\\$)",
+  "(*SKIP)(*F)")
+
+## A quoted string closed on its own line (transpose excluded, as above).
+.dynhr_quoted_re <- "\"[^\"\n]*\"|(?<![A-Za-z0-9_)\\]}.'])'[^'\n]*'"
+
+## `;`, `[` and `]` inside the quoted values of equation tags (and of the
+## model_remove / model_replace lists that select them) would end the statement
+## or the tag for every later split. They are swapped for private-use
+## characters here and swapped back in the parsed equations.
+.dynhr_tag_chars <- c(";" = "\uE001", "[" = "\uE002", "]" = "\uE003")
+
+.dynhr_mask_tags <- function(txt) {
+  value <- "(?:'[^'\n]*'|\"[^\"\n]*\")"
+  item  <- paste0("\\s*[A-Za-z_]\\w*\\s*(?:=\\s*", value, ")?\\s*")
+  re <- paste0("\\[", item, "(?:,", item, ")*\\]",
+               "|\\bmodel_(?:remove|replace)\\b\\s*\\((?:", value,
+               "|[^)'\"])*\\)")
+  m <- gregexpr(re, txt, perl = TRUE)
+  regmatches(txt, m) <- lapply(regmatches(txt, m), function(seg) {
+    vapply(seg, function(s) {
+      q <- gregexpr(value, s, perl = TRUE)
+      regmatches(s, q) <- lapply(regmatches(s, q), function(v)
+        chartr(";[]", paste(.dynhr_tag_chars, collapse = ""), v))
+      s
+    }, character(1), USE.NAMES = FALSE)
+  })
+  txt
+}
+
+.dynhr_unmask_tags <- function(x) {
+  if (is.character(x))
+    x[] <- chartr(paste(.dynhr_tag_chars, collapse = ""), ";[]", x)
+  else if (is.list(x))
+    x[] <- lapply(x, .dynhr_unmask_tags)
+  x
+}
+
 #' Remove C-style and line comments, and macro directives from .mod text
 #'
 #' Handles:
@@ -13,20 +58,15 @@
 #'   - Block comments:        /* ... */
 #'   - Dynare macro lines:    @#...
 #'   - MATLAB-style comments: % ... (anywhere on a line)
+#' None of these counts inside a quoted string or TeX name.
 #'
 #' @param txt Character string (full .mod file content).
 #' @return Cleaned character string.
 #' @noRd
 strip_comments_and_macros <- function(txt) {
-  # Block comments (non-greedy, DOTALL via (?s))
-  txt <- gsub("(?s)/\\*.*?\\*/", " ", txt, perl = TRUE)
-  # Single-line comments: // ...
-  txt <- gsub("//[^\n]*", " ", txt, perl = TRUE)
-  # MATLAB-style comments: % ... (anywhere on line)
-  txt <- gsub("%[^\n]*", " ", txt, perl = TRUE)
-  # Dynare macro directives: @#...
-  txt <- gsub("@#[^\n]*", " ", txt, perl = TRUE)
-  txt
+  gsub(paste0(.dynhr_protected_re,
+              "|/\\*[\\s\\S]*?\\*/|//[^\n]*|%[^\n]*|@#[^\n]*"),
+       " ", txt, perl = TRUE)
 }
 
 ## The ONE list of `keyword[(options)]; ... end;` blocks known to the parser.
@@ -103,11 +143,8 @@ strip_comments_and_macros <- function(txt) {
 }
 
 .strip_mod_comments <- function(txt) {
-  # Remove block comments /* ... */ (non-greedy, handles multiline)
-  txt <- gsub("/\\*.*?\\*/", " ", txt, perl = TRUE)
-  # Remove line comments // ... (but not inside strings)
-  txt <- gsub("//[^\n]*", " ", txt, perl = TRUE)
-  # Remove line comments % ... (Dynare also supports %)
-  txt <- gsub("%[^\n]*", " ", txt, perl = TRUE)
-  txt
+  # Block comments, // and % line comments, but not inside strings.
+  gsub(paste0(.dynhr_protected_re,
+              "|/\\*[\\s\\S]*?\\*/|//[^\n]*|%[^\n]*"),
+       " ", txt, perl = TRUE)
 }
